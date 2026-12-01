@@ -1,11 +1,20 @@
 import AMRKit
+import AppIntents
 import SwiftUI
 import UIKit
+
+struct AMRAppIntentsPackageRegistration: AppIntentsPackage {
+    static var includedPackages: [any AppIntentsPackage.Type] {
+        [AMRKitAppIntentsPackage.self]
+    }
+}
 
 @main
 struct AMRClientApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @State private var session: AMRSessionStore
+    @State private var liveActivityController = AMRLiveActivityController()
+    @State private var remoteMediaController = AMRRemoteMediaController()
 
     init() {
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
@@ -13,15 +22,50 @@ struct AMRClientApp: App {
             deviceName: UIDevice.current.name,
             deviceType: isPad ? .tablet : .mobile
         )
+        AMRPlaybackIntentDispatcher.shared.bind(to: store)
         _session = State(initialValue: store)
+    }
+
+    private struct SystemSyncTrigger: Equatable {
+        let connectionState: AMRConnectionState
+        let preferLockScreen: Bool
+        let preferHardwareVolume: Bool
+        let serverAllowsLockScreen: Bool
+        let trackId: String?
+        let trackName: String?
+        let artistName: String?
+        let isFavorited: Bool
+        let qualityPill: String
+        let isPlaying: Bool
+        let isVolumeAvailable: Bool
+    }
+
+    private var systemSyncTrigger: SystemSyncTrigger {
+        SystemSyncTrigger(
+            connectionState: session.connectionState,
+            preferLockScreen: session.preferLockScreenControls,
+            preferHardwareVolume: session.preferHardwareVolumeControls,
+            serverAllowsLockScreen: session.deviceAuth?.lockScreenControls ?? true,
+            trackId: session.playerStatus.track?.id,
+            trackName: session.playerStatus.track?.name,
+            artistName: session.playerStatus.track?.artist,
+            isFavorited: session.playerStatus.track?.favorited ?? false,
+            qualityPill: session.playerStatus.shortQualityPill,
+            isPlaying: session.playerStatus.isPlaying,
+            isVolumeAvailable: session.playerStatus.isVolumeControlAvailable
+        )
     }
 
     var body: some Scene {
         WindowGroup {
             RootRouterView(session: session)
+                .id(session.uiLanguageRevision)
                 .preferredColorScheme(.dark)
                 .tint(.primary)
                 .task {
+                    AMRPlaybackIntentDispatcher.shared.bind(to: session)
+                    remoteMediaController.bind(to: session)
+                    await liveActivityController.cleanupStaleActivitiesOnLaunch()
                     #if DEBUG
                     if ProcessInfo.processInfo.arguments.contains("--landscape"),
                        let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
@@ -32,6 +76,8 @@ struct AMRClientApp: App {
                     }
                     if ProcessInfo.processInfo.arguments.contains("--demo") {
                         await session.startDemoMode()
+                        await liveActivityController.sync(with: session)
+                        remoteMediaController.sync(with: session, isSceneActive: scenePhase == .active)
                         return
                     }
                     if let connectIdx = ProcessInfo.processInfo.arguments.firstIndex(of: "--connect"),
@@ -44,6 +90,14 @@ struct AMRClientApp: App {
                     if !session.isInitialStartupComplete {
                         await session.bootstrapOnLaunch()
                     }
+                    await liveActivityController.sync(with: session)
+                    remoteMediaController.sync(with: session, isSceneActive: scenePhase == .active)
+                }
+                .onChange(of: systemSyncTrigger) { _, _ in
+                    remoteMediaController.sync(with: session, isSceneActive: scenePhase == .active)
+                    Task {
+                        await liveActivityController.sync(with: session)
+                    }
                 }
                 .onOpenURL { url in
                     Task {
@@ -53,6 +107,7 @@ struct AMRClientApp: App {
                     }
                 }
                 .onChange(of: scenePhase) { _, newPhase in
+                    remoteMediaController.sync(with: session, isSceneActive: newPhase == .active)
                     if newPhase == .active {
                         Task {
                             await session.handleScenePhaseActive()

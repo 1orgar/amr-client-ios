@@ -94,11 +94,21 @@ private struct AMRBottomDockInsetKey: EnvironmentKey {
     static let defaultValue: CGFloat = 0
 }
 
+private struct AMRTabVisibleKey: EnvironmentKey {
+    static let defaultValue: Bool = true
+}
+
 public extension EnvironmentValues {
     /// Measured height of the floating bottom tab dock in portrait iPhone/iPad shell (0 in sheets & split view).
     var amrBottomDockInset: CGFloat {
         get { self[AMRBottomDockInsetKey.self] }
         set { self[AMRBottomDockInsetKey.self] = newValue }
+    }
+
+    /// Indicates whether the enclosing tab layer is currently visible to the user.
+    var amrIsTabVisible: Bool {
+        get { self[AMRTabVisibleKey.self] }
+        set { self[AMRTabVisibleKey.self] = newValue }
     }
 }
 

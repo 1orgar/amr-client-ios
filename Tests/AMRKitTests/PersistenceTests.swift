@@ -77,11 +77,35 @@ struct PersistenceTests {
         clock.synchronize(position: 95.0, duration: 200, isPlaying: true, trackChanged: false, at: tPlus4)
         #expect(abs(clock.position(at: tPlus4) - 95.0) < 0.01)
 
-        // User scrubbing overrides position until committed
+        // User scrubbing overrides position until committed, while keeping play state updated
         clock.beginScrubbing(at: 95.0, now: tPlus4)
         clock.updateScrubbing(to: 150.0)
+        clock.synchronize(position: 95.0, duration: 200, isPlaying: false, trackChanged: false, at: tPlus4)
+        #expect(clock.isPlaying == false)
         #expect(clock.position(at: tPlus4) == 150.0)
+        clock.synchronize(position: 95.0, duration: 200, isPlaying: true, trackChanged: false, at: tPlus4)
+        #expect(clock.isPlaying == true)
         clock.commitScrubbing(at: 150.0, now: tPlus4)
         #expect(clock.isScrubbing == false)
+
+        // In-flight pre-seek packet arriving <1.25s after commit must NOT snap scrubber backward
+        let tAfterCommit = tPlus4.addingTimeInterval(0.3)
+        clock.synchronize(position: 95.3, duration: 200, isPlaying: true, trackChanged: false, at: tAfterCommit)
+        #expect(abs(clock.position(at: tAfterCommit) - 150.3) < 0.05)
+
+        // Authoritative server confirmation near seek target clears grace and tracks cleanly
+        let tConfirmed = tPlus4.addingTimeInterval(0.5)
+        clock.synchronize(position: 150.5, duration: 200, isPlaying: true, trackChanged: false, at: tConfirmed)
+        #expect(abs(clock.position(at: tConfirmed) - 150.5) < 0.05)
+    }
+
+    @Test("HostProfileStore persists preferLockScreenControls preference")
+    func lockScreenPreferencePersistence() async {
+        let store = HostProfileStore.inMemory()
+        #expect(await store.preferLockScreenControls() == true)
+        await store.setPreferLockScreenControls(false)
+        #expect(await store.preferLockScreenControls() == false)
+        await store.setPreferLockScreenControls(true)
+        #expect(await store.preferLockScreenControls() == true)
     }
 }

@@ -85,4 +85,16 @@ struct QRInviteParserTests {
         )
         #expect(alreadyEscaped.webSocketURL?.absoluteString == "ws://[fe80::1%25en0]:8080/")
     }
+
+    @Test("Detects explicit port across IPv4, IPv6, and scheme URLs")
+    func detectsExplicitPort() {
+        #expect(QRInviteParser.hasExplicitPort(in: "10.0.0.5") == false)
+        #expect(QRInviteParser.hasExplicitPort(in: "10.0.0.5:9090") == true)
+        #expect(QRInviteParser.hasExplicitPort(in: "fe80::1") == false)
+        #expect(QRInviteParser.hasExplicitPort(in: "[fe80::1]:9090") == true)
+        #expect(QRInviteParser.hasExplicitPort(in: "http://192.168.1.5") == false)
+        #expect(QRInviteParser.hasExplicitPort(in: "http://192.168.1.5:9090") == true)
+        #expect(QRInviteParser.hasExplicitPort(in: "amr://connect?host=mac.local") == false)
+        #expect(QRInviteParser.hasExplicitPort(in: "amr://connect?host=mac.local&port=9090") == true)
+    }
 }

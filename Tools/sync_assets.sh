@@ -16,10 +16,14 @@ rm -rf "$DST_ASSETS"
 mkdir -p "$DST_ASSETS"
 cp -R "$SRC_ASSETS/"* "$DST_ASSETS/"
 
-# Remove macOS-only icon PNGs and filter Contents.json to iOS/universal entries
+# Remove macOS-only and obsolete pre-iOS-10 @1x icon PNGs, and keep clean iphone/ipad/ios-marketing entries
 APPICON_DIR="$DST_ASSETS/AppIcon.appiconset"
 if [ -d "$APPICON_DIR" ]; then
-    rm -f "$APPICON_DIR"/mac_icon_*.png
+    rm -f "$APPICON_DIR"/mac_icon_*.png \
+          "$APPICON_DIR"/icon_20pt@1x.png \
+          "$APPICON_DIR"/icon_29pt@1x.png \
+          "$APPICON_DIR"/icon_40pt@1x.png \
+          "$APPICON_DIR"/icon_76pt@1x.png
     python3 - "$APPICON_DIR/Contents.json" << 'PYEOF'
 import json
 import sys
@@ -28,7 +32,16 @@ path = sys.argv[1]
 with open(path, "r", encoding="utf-8") as f:
     data = json.load(f)
 
-images = [img for img in data.get("images", []) if img.get("idiom") != "mac"]
+images = []
+for img in data.get("images", []):
+    idiom = img.get("idiom")
+    if idiom == "mac":
+        continue
+    if idiom == "universal" and img.get("platform") == "ios":
+        continue
+    if idiom in ("iphone", "ipad") and img.get("scale") == "1x":
+        continue
+    images.append(img)
 data["images"] = images
 
 with open(path, "w", encoding="utf-8") as f:

@@ -1,13 +1,20 @@
 import AMRKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Authentic AMR Signal Path & Playback Pipeline Inspector matching `AMRMac` Desktop/Web:
 /// Bit-Perfect Verified Card -> Source Specs -> CoreAudio DSP & Playback Engine Controls -> Output DAC ->
-/// External Amp -> Room Auto-PEQ 64-Bit Frequency Curve -> vDSP FFT RTA -> EBU R128 / Phase Correlation Meter.
+/// External Amp -> WLED Ambilight -> Room Auto-PEQ 64-Bit (with Live Mic Calibration) -> vDSP FFT RTA -> EBU R128 / Phase Meter.
 public struct SignalPathSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Bindable var session: AMRSessionStore
+
+    @State private var calibrator = RoomMicrophoneCalibrator()
+    @State private var showAudioFileImporter = false
+    @State private var showRenameProfileAlert = false
+    @State private var renameProfileDraft = ""
+    @State private var showDeleteProfileConfirm = false
 
     public init(session: AMRSessionStore) {
         self.session = session
@@ -15,6 +22,26 @@ public struct SignalPathSheetView: View {
 
     private var isBitPerfect: Bool {
         session.playerStatus.isBitPerfect ?? true
+    }
+
+    private var canSelectDAC: Bool {
+        session.deviceAuth?.allowDACSelection ?? true
+    }
+
+    private var canSelectDSP: Bool {
+        session.deviceAuth?.allowDSPPresetSelection ?? true
+    }
+
+    private var canMeasureRoom: Bool {
+        session.deviceAuth?.allowRoomMeasurement ?? true
+    }
+
+    private var canControlLateNight: Bool {
+        session.deviceAuth?.allowLateNightMode ?? true
+    }
+
+    private var canModifySettings: Bool {
+        session.deviceAuth?.allowLibraryModification ?? true
     }
 
     public var body: some View {
@@ -43,10 +70,61 @@ public struct SignalPathSheetView: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(AMRLocalization.string("common.done", en: "Done", ru: "Готово")) {
+                        if calibrator.isRunning {
+                            calibrator.cancelCalibration(using: session)
+                        }
                         dismiss()
                     }
                 }
             }
+        }
+        .amrObserveSpectralRTA(session: session)
+        .onDisappear {
+            if calibrator.isRunning {
+                calibrator.cancelCalibration(using: session)
+            }
+        }
+        .fileImporter(
+            isPresented: $showAudioFileImporter,
+            allowedContentTypes: [.audio],
+            allowsMultipleSelection: false
+        ) { result in
+            guard case .success(let urls) = result, let fileURL = urls.first else { return }
+            Task {
+                let accessed = fileURL.startAccessingSecurityScopedResource()
+                defer { if accessed { fileURL.stopAccessingSecurityScopedResource() } }
+                if let data = try? Data(contentsOf: fileURL), !data.isEmpty {
+                    _ = await session.uploadRoomMeasurementAudioFile(
+                        data: data,
+                        filename: fileURL.lastPathComponent
+                    )
+                }
+            }
+        }
+        .alert(
+            AMRLocalization.string("room.rename.title", en: "Rename Room Profile", ru: "Переименовать профиль АЧХ"),
+            isPresented: $showRenameProfileAlert
+        ) {
+            TextField(AMRLocalization.string("room.rename.placeholder", en: "Profile Name", ru: "Название профиля"), text: $renameProfileDraft)
+            Button(AMRLocalization.string("common.cancel", en: "Cancel", ru: "Отмена"), role: .cancel) {}
+            Button(AMRLocalization.string("common.save", en: "Save", ru: "Сохранить")) {
+                if let profId = session.roomAcousticState?.activeProfile?.id {
+                    let targetName = renameProfileDraft
+                    Task { await session.renameRoomProfile(id: profId, newName: targetName) }
+                }
+            }
+        }
+        .confirmationDialog(
+            AMRLocalization.string("room.delete.confirm", en: "Delete active Room Auto-PEQ profile?", ru: "Удалить выбранный профиль Room Auto-PEQ?"),
+            isPresented: $showDeleteProfileConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(AMRLocalization.string("common.delete", en: "Delete Profile", ru: "Удалить профиль"), role: .destructive) {
+                if let profId = session.roomAcousticState?.activeProfile?.id {
+                    Task { await session.deleteRoomProfile(id: profId) }
+                }
+            }
+            Button(AMRLocalization.string("common.cancel", en: "Cancel", ru: "Отмена"), role: .cancel) {}
         }
     }
 
@@ -69,6 +147,11 @@ public struct SignalPathSheetView: View {
                 nodeConnector(activeColor: OLEDTheme.emerald)
                 amplifierNodeCard(name: ampName)
             }
+
+            if session.wledSettings != nil {
+                nodeConnector(activeColor: OLEDTheme.brandPink)
+                wledAmbilightCard
+            }
         }
     }
 
@@ -86,8 +169,8 @@ public struct SignalPathSheetView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(
                     isBitPerfect
-                        ? "Bit-Perfect Verified"
-                        : "64-Bit Studio Processing Active"
+                        ? AMRLocalization.string("signal.banner.bitperfect", en: "Bit-Perfect Verified", ru: "Bit-Perfect подтверждён")
+                        : AMRLocalization.string("signal.banner.dsp", en: "64-Bit Studio Processing Active", ru: "Активна 64-битная студийная обработка")
                 )
                 .font(.subheadline.weight(.bold))
                 .foregroundStyle(isBitPerfect ? OLEDTheme.emerald : OLEDTheme.amberWarn)
@@ -118,16 +201,34 @@ public struct SignalPathSheetView: View {
         let rate = session.playerStatus.sourceSampleRate ?? Int(session.playerStatus.audioDeviceSampleRate ?? 48000)
         let bits = session.playerStatus.sourceBitDepth ?? session.playerStatus.audioDeviceBitDepth ?? 24
         let kbps = session.playerStatus.sourceBitRate
+        let qualityRaw = session.playerStatus.audioQuality
+        let isLossy = qualityRaw.localizedCaseInsensitiveContains("AAC") || qualityRaw.localizedCaseInsensitiveContains("MP3")
+        let formatLabel: String = {
+            if qualityRaw.localizedCaseInsensitiveContains("FLAC") { return "FLAC Lossless" }
+            if qualityRaw.localizedCaseInsensitiveContains("WAV") { return "WAV PCM" }
+            if qualityRaw.localizedCaseInsensitiveContains("AIFF") { return "AIFF PCM" }
+            if qualityRaw.localizedCaseInsensitiveContains("DSD") { return "DSD" }
+            if qualityRaw.localizedCaseInsensitiveContains("AAC") { return "AAC" }
+            if qualityRaw.localizedCaseInsensitiveContains("MP3") { return "MP3" }
+            return "ALAC Lossless"
+        }()
+        let sourceTitle = (session.playerStatus.track?.isLocal == true)
+            ? AMRLocalization.string("signal.source.local_or_am", en: "Music Library", ru: "Медиатека Music")
+            : "Apple Music"
 
         return signalNodeCard(
             badge: AMRLocalization.string("signal.node.source", en: "SOURCE", ru: "ИСТОЧНИК"),
-            formatTag: "ALAC Lossless",
-            formatColor: OLEDTheme.emerald,
-            dotColor: OLEDTheme.emerald,
-            title: "Apple Music"
+            formatTag: formatLabel,
+            formatColor: isLossy ? OLEDTheme.amberWarn : OLEDTheme.emerald,
+            dotColor: isLossy ? OLEDTheme.amberWarn : OLEDTheme.emerald,
+            title: sourceTitle
         ) {
             WrappingPillsLayout(spacing: 6) {
-                specPill("LOSSLESS", fg: OLEDTheme.emerald, bg: OLEDTheme.emerald.opacity(0.13))
+                specPill(
+                    isLossy ? "LOSSY" : "LOSSLESS",
+                    fg: isLossy ? OLEDTheme.amberWarn : OLEDTheme.emerald,
+                    bg: (isLossy ? OLEDTheme.amberWarn : OLEDTheme.emerald).opacity(0.13)
+                )
                 specPill(String(format: "%d-bit / %.1f kHz", bits, Double(rate) / 1000.0), fg: OLEDTheme.primaryText, bg: OLEDTheme.cyanICE.opacity(0.14), mono: true)
                 if let kbps, kbps > 0 {
                     specPill("\(kbps) kbps", fg: OLEDTheme.primaryText.opacity(0.86), bg: OLEDTheme.subtleFill, mono: true)
@@ -182,7 +283,6 @@ public struct SignalPathSheetView: View {
 
             Divider().background(OLEDTheme.hairlineBorder).padding(.vertical, 4)
 
-            // DSP Preset Picker
             if let dsp = session.dspSettings, !dsp.presets.isEmpty {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(AMRLocalization.string("signal.dsp_preset", en: "DSP Preset", ru: "Пресет DSP"))
@@ -191,20 +291,24 @@ public struct SignalPathSheetView: View {
 
                     Menu {
                         ForEach(dsp.presets) { preset in
+                            let eligible = session.canSelectDSPPreset(preset)
                             Button {
                                 HapticsManager.selection()
-                                Task { await session.selectDSPPreset(name: preset.name) }
+                                Task { await session.selectDSPPreset(preset) }
                             } label: {
-                                if preset.name == dsp.activePresetName {
+                                if preset.id == dsp.activePresetId || preset.name == dsp.activePresetName {
                                     Label(preset.name, systemImage: "checkmark")
                                 } else {
                                     Text(preset.name)
                                 }
                             }
+                            .disabled(!eligible)
                         }
                     } label: {
                         selectorLabel(text: dsp.activePresetName)
                     }
+                    .disabled(!canSelectDSP || dsp.isDlnaActive)
+                    .opacity((canSelectDSP && !dsp.isDlnaActive) ? 1.0 : 0.55)
 
                     if !dsp.activePresetSubtitle.isEmpty {
                         Text(dsp.activePresetSubtitle)
@@ -214,14 +318,14 @@ public struct SignalPathSheetView: View {
                 }
             }
 
-            // 64-Bit De-Clipper
             if let mastering = session.masteringRestoration {
                 masteringPickerRow(
                     title: AMRLocalization.string("signal.declipper", en: "⚡️ De-Clipper Restoration", ru: "⚡️ Реставратор клиппинга (De-Clipper)"),
                     badge: mastering.declipEnabled ? mastering.declipMode.uppercased() : "100% Bit-Perfect",
                     badgeActive: mastering.declipEnabled,
                     currentId: mastering.declipMode,
-                    options: mastering.declipModes
+                    options: mastering.declipModes,
+                    isEnabled: canSelectDSP
                 ) { chosenId in
                     Task { await session.setMasteringDeclipMode(chosenId) }
                 }
@@ -231,20 +335,21 @@ public struct SignalPathSheetView: View {
                     badge: mastering.deesserEnabled ? mastering.deesserMode.uppercased() : "100% Bit-Perfect",
                     badgeActive: mastering.deesserEnabled,
                     currentId: mastering.deesserMode,
-                    options: mastering.deesserModes
+                    options: mastering.deesserModes,
+                    isEnabled: canSelectDSP
                 ) { chosenId in
                     Task { await session.setMasteringDeesserMode(chosenId) }
                 }
             }
 
-            // Late Night DRC
             if let drc = session.lateNightDRC {
                 masteringPickerRow(
                     title: AMRLocalization.string("signal.drc", en: "🌙 Late Night Mode (DRC)", ru: "🌙 Ночной режим (DRC)"),
                     badge: drc.enabled ? drc.mode.uppercased() : "100% Bit-Perfect",
                     badgeActive: drc.enabled,
                     currentId: drc.mode,
-                    options: drc.modes
+                    options: drc.modes,
+                    isEnabled: canControlLateNight
                 ) { chosenId in
                     Task { await session.setLateNightDRCMode(chosenId) }
                 }
@@ -255,15 +360,18 @@ public struct SignalPathSheetView: View {
     private var outputDACNodeCard: some View {
         let dacName = session.playerStatus.audioDeviceName ?? session.audioDevices?.currentDevice?.name ?? "System Output"
         let rateHz = Int(session.playerStatus.audioDeviceSampleRate ?? session.audioDevices?.currentDevice?.currentSampleRate ?? 48000)
+        let isDLNA = session.playerStatus.isDlnaActive ?? session.dspSettings?.isDlnaActive ?? false
 
         return signalNodeCard(
             badge: AMRLocalization.string("signal.node.dac", en: "OUTPUT DAC", ru: "ВЫХОДНОЙ ЦАП"),
-            formatTag: AMRLocalization.format("unit.khz", en: "%.1f kHz", ru: "%.1f кГц", Double(rateHz) / 1000.0),
+            formatTag: isDLNA
+                ? "DLNA / UPnP"
+                : AMRLocalization.format("unit.khz", en: "%.1f kHz", ru: "%.1f кГц", Double(rateHz) / 1000.0),
             formatColor: OLEDTheme.cyanICE,
             dotColor: OLEDTheme.emerald,
             title: dacName
         ) {
-            if let devices = session.audioDevices?.devices, !devices.isEmpty {
+            if let devices = session.audioDevices?.devices, !devices.isEmpty, canSelectDAC {
                 Menu {
                     ForEach(devices) { dev in
                         Button {
@@ -302,6 +410,40 @@ public struct SignalPathSheetView: View {
                     .font(.caption)
                     .foregroundStyle(OLEDTheme.secondaryText)
             }
+
+            if canSelectDAC {
+                Divider().background(OLEDTheme.hairlineBorder).padding(.vertical, 4)
+
+                VStack(spacing: 8) {
+                    compactToggleRow(
+                        title: AMRLocalization.string("signal.lock_volume_100", en: "100% Bit-Perfect Volume Lock", ru: "Блокировка громкости 100% (Bit-Perfect)"),
+                        isOn: session.playerStatus.isVolumeLockedTo100
+                    ) { next in
+                        Task { await session.setLockVolume100(next) }
+                    }
+
+                    compactToggleRow(
+                        title: AMRLocalization.string("signal.dac_guard", en: "DAC Sample-Rate Muting Guard", ru: "Защита ЦАП от щелчков (Muting Guard)"),
+                        isOn: session.playerStatus.isDacMutingGuardEnabled ?? false
+                    ) { next in
+                        Task { await session.setDACMutingGuard(next) }
+                    }
+
+                    compactToggleRow(
+                        title: AMRLocalization.string("signal.dlna_discovery", en: "BluOS / DLNA Network Renderers", ru: "Поиск сетевых плееров BluOS / DLNA"),
+                        isOn: session.dlnaDiscoveryStatus.enabled
+                    ) { next in
+                        Task { await session.setDLNADiscovery(next) }
+                    }
+
+                    compactToggleRow(
+                        title: AMRLocalization.string("signal.local_dmr", en: "Local UPnP Media Renderer (DMR)", ru: "Локальный UPnP приёмник на Mac (DMR)"),
+                        isOn: session.localDMRStatus.enabled
+                    ) { next in
+                        Task { await session.setLocalDMR(next) }
+                    }
+                }
+            }
         }
     }
 
@@ -313,16 +455,103 @@ public struct SignalPathSheetView: View {
             dotColor: (session.playerStatus.ampConnected ?? true) ? OLEDTheme.emerald : OLEDTheme.amberWarn,
             title: name
         ) {
+            WrappingPillsLayout(spacing: 6) {
+                specPill(
+                    AMRLocalization.format("signal.amp_limit_pill", en: "Max %d%%", ru: "Лимит %d%%", session.playerStatus.effectiveMaxVolume),
+                    fg: OLEDTheme.primaryText,
+                    bg: OLEDTheme.subtleFill,
+                    mono: true
+                )
+                if session.playerStatus.ampSoundCheckEnabled == true,
+                   let scDb = session.playerStatus.ampSoundCheckGainDb {
+                    specPill(
+                        String(format: "SoundCheck %+.1f dB", scDb),
+                        fg: OLEDTheme.cyanICE,
+                        bg: OLEDTheme.cyanICE.opacity(0.14),
+                        mono: true
+                    )
+                }
+                if session.playerStatus.ampMuted == true {
+                    specPill("MUTED", fg: OLEDTheme.amberWarn, bg: OLEDTheme.amberWarn.opacity(0.14), mono: true)
+                }
+            }
+
             Text(
                 AMRLocalization.format(
                     "signal.amp_tcp_limit",
-                    en: "TCP volume control • Limit up to %d%%",
-                    ru: "Управление громкостью по TCP • Лимит до %d%%",
+                    en: "Hardware TCP volume control • Limit up to %d%%",
+                    ru: "Аппаратная громкость по TCP • Лимит до %d%%",
                     session.playerStatus.effectiveMaxVolume
                 )
             )
             .font(.caption)
             .foregroundStyle(OLEDTheme.secondaryText)
+        }
+    }
+
+    @ViewBuilder
+    private var wledAmbilightCard: some View {
+        if let wled = session.wledSettings {
+            signalNodeCard(
+                badge: "WLED DDP AMBILIGHT",
+                formatTag: wled.enabled ? (wled.idleSleeping ? "SLEEP" : wled.mode.uppercased()) : "OFF",
+                formatColor: wled.enabled ? OLEDTheme.brandPink : OLEDTheme.secondaryText,
+                dotColor: wled.enabled ? OLEDTheme.brandPink : OLEDTheme.tertiaryText,
+                title: wled.ip.isEmpty ? "WLED Reactive Lighting" : "WLED • \(wled.ip)"
+            ) {
+                compactToggleRow(
+                    title: AMRLocalization.string("wled.enable", en: "Enable WLED DDP Stream", ru: "Включить подсветку WLED DDP"),
+                    isOn: wled.enabled
+                ) { next in
+                    Task { await session.updateWLEDSettings(enabled: next) }
+                }
+                .disabled(!canModifySettings)
+
+                if wled.enabled {
+                    HStack(spacing: 8) {
+                        Menu {
+                            ForEach(["vu", "spectrum", "ambilight", "pulse", "solid", "off"], id: \.self) { m in
+                                Button {
+                                    HapticsManager.selection()
+                                    Task { await session.updateWLEDSettings(mode: m) }
+                                } label: {
+                                    if wled.mode == m {
+                                        Label(m.uppercased(), systemImage: "checkmark")
+                                    } else {
+                                        Text(m.uppercased())
+                                    }
+                                }
+                            }
+                        } label: {
+                            selectorLabel(text: "\(AMRLocalization.string("wled.mode", en: "Mode", ru: "Режим")): \(wled.mode.uppercased())")
+                        }
+
+                        Menu {
+                            ForEach([0, 60, 300, 900], id: \.self) { secs in
+                                let label = secs == 0
+                                    ? AMRLocalization.string("wled.sleep.never", en: "Never Sleep", ru: "Не выключать")
+                                    : "\(secs / 60) min"
+                                Button {
+                                    HapticsManager.selection()
+                                    Task { await session.updateWLEDSettings(idleAutoOffSeconds: secs) }
+                                } label: {
+                                    if wled.idleAutoOffSeconds == secs {
+                                        Label(label, systemImage: "checkmark")
+                                    } else {
+                                        Text(label)
+                                    }
+                                }
+                            }
+                        } label: {
+                            let sleepText = wled.idleAutoOffSeconds == 0
+                                ? AMRLocalization.string("wled.sleep.off", en: "Auto-Off: Off", ru: "Сон: Выкл")
+                                : "Auto-Off: \(max(1, wled.idleAutoOffSeconds / 60))m"
+                            selectorLabel(text: sleepText)
+                        }
+                    }
+                    .disabled(!canModifySettings)
+                }
+            }
         }
     }
 
@@ -338,76 +567,227 @@ public struct SignalPathSheetView: View {
 
     @ViewBuilder
     private var roomAutoPEQCard: some View {
-        if let room = session.roomAcousticState {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text(AMRLocalization.string("signal.room_peq.header", en: "ROOM FR • AUTO-PEQ 64-BIT", ru: "АЧХ КОМНАТЫ • AUTO-PEQ 64-BIT"))
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundStyle(OLEDTheme.secondaryText)
-                        .singleLineNoWrap()
-                    Spacer()
+        let room = session.roomAcousticState ?? RoomAcousticState()
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(AMRLocalization.string("signal.room_peq.header", en: "ROOM FR • AUTO-PEQ 64-BIT", ru: "АЧХ КОМНАТЫ • AUTO-PEQ 64-BIT"))
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(OLEDTheme.secondaryText)
+                    .singleLineNoWrap()
+                Spacer()
+                if calibrator.isExternalUSBMic && calibrator.isRunning {
+                    specPill("USB MIC", fg: OLEDTheme.cyanICE, bg: OLEDTheme.cyanICE.opacity(0.16), mono: true)
+                }
+                Text(
+                    room.enabled
+                        ? AMRLocalization.string("common.on.upper", en: "ON", ru: "ВКЛ")
+                        : AMRLocalization.string("common.off.upper", en: "OFF", ru: "ВЫКЛ")
+                )
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundStyle(room.enabled ? OLEDTheme.emerald : OLEDTheme.cyanICE)
+                .singleLineNoWrap(fixedHorizontal: true)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background((room.enabled ? OLEDTheme.emerald : OLEDTheme.cyanICE).opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    HapticsManager.selection()
+                    Task { await session.toggleRoomCorrection(!room.enabled) }
+                } label: {
                     Text(
                         room.enabled
-                            ? AMRLocalization.string("common.on.upper", en: "ON", ru: "ВКЛ")
-                            : AMRLocalization.string("common.off.upper", en: "OFF", ru: "ВЫКЛ")
+                            ? AMRLocalization.string("common.on", en: "On", ru: "Вкл")
+                            : AMRLocalization.string("common.off", en: "Off", ru: "Выкл")
                     )
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(room.enabled ? OLEDTheme.emerald : OLEDTheme.cyanICE)
+                    .font(.caption.weight(.bold))
                     .singleLineNoWrap(fixedHorizontal: true)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background((room.enabled ? OLEDTheme.emerald : OLEDTheme.cyanICE).opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
+                    .foregroundStyle(room.enabled ? Color.black : OLEDTheme.primaryText)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(room.enabled ? OLEDTheme.emerald : OLEDTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8))
                 }
+                .disabled(!(canSelectDSP || canMeasureRoom))
+                .opacity((canSelectDSP || canMeasureRoom) ? 1.0 : 0.55)
 
-                HStack(spacing: 8) {
-                    Button {
-                        HapticsManager.selection()
-                        Task { await session.toggleRoomCorrection(!room.enabled) }
-                    } label: {
-                        Text(
-                            room.enabled
-                                ? AMRLocalization.string("common.on", en: "On", ru: "Вкл")
-                                : AMRLocalization.string("common.off", en: "Off", ru: "Выкл")
-                        )
-                        .font(.caption.weight(.bold))
-                        .singleLineNoWrap(fixedHorizontal: true)
-                        .foregroundStyle(room.enabled ? Color.black : OLEDTheme.primaryText)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(room.enabled ? OLEDTheme.emerald : OLEDTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8))
-                    }
-
-                    if !room.profiles.isEmpty {
-                        Menu {
-                            ForEach(room.profiles) { prof in
-                                Button {
-                                    HapticsManager.selection()
-                                    Task { await session.selectRoomProfile(id: prof.id) }
-                                } label: {
-                                    if prof.id == room.activeProfileId {
-                                        Label(prof.name, systemImage: "checkmark")
-                                    } else {
-                                        Text(prof.name)
-                                    }
+                if !room.profiles.isEmpty {
+                    Menu {
+                        ForEach(room.profiles) { prof in
+                            Button {
+                                HapticsManager.selection()
+                                Task { await session.selectRoomProfile(id: prof.id) }
+                            } label: {
+                                if prof.id == room.activeProfileId {
+                                    Label(prof.name, systemImage: "checkmark")
+                                } else {
+                                    Text(prof.name)
                                 }
                             }
+                        }
+                    } label: {
+                        selectorLabel(text: room.activeProfile?.name ?? "Room Profile")
+                    }
+                    .disabled(!(canSelectDSP || canMeasureRoom))
+
+                    if canMeasureRoom, let activeProf = room.activeProfile {
+                        Menu {
+                            Button {
+                                renameProfileDraft = activeProf.name
+                                showRenameProfileAlert = true
+                            } label: {
+                                Label(AMRLocalization.string("common.rename", en: "Rename Profile", ru: "Переименовать"), systemImage: "pencil")
+                            }
+                            Button(role: .destructive) {
+                                showDeleteProfileConfirm = true
+                            } label: {
+                                Label(AMRLocalization.string("common.delete", en: "Delete Profile", ru: "Удалить"), systemImage: "trash")
+                            }
                         } label: {
-                            selectorLabel(text: room.activeProfile?.name ?? "Room Profile")
+                            Image(systemName: "ellipsis.circle")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(OLEDTheme.secondaryText)
+                                .frame(width: 32, height: 32)
+                                .background(OLEDTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8))
                         }
                     }
                 }
+            }
 
-                if let prof = room.activeProfile {
-                    RoomEQCurvePlot(profile: prof, isEnabled: room.enabled)
+            if canMeasureRoom {
+                HStack(spacing: 8) {
+                    if calibrator.isRunning {
+                        Button(role: .destructive) {
+                            HapticsManager.tap()
+                            calibrator.cancelCalibration(using: session)
+                        } label: {
+                            Label(
+                                AMRLocalization.string("room.stop_mic", en: "Stop Sweep", ru: "Остановить замер"),
+                                systemImage: "stop.circle.fill"
+                            )
+                            .font(.caption.weight(.bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(OLEDTheme.crimsonLive)
+                    } else {
+                        Button {
+                            HapticsManager.tap()
+                            calibrator.startCalibration(using: session)
+                        } label: {
+                            Label(
+                                AMRLocalization.string("room.quick_mic", en: "Quick Mic Calibration", ru: "Быстрый замер микрофоном"),
+                                systemImage: "mic.fill"
+                            )
+                            .font(.caption.weight(.bold))
+                            .singleLineNoWrap()
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(OLEDTheme.brandPink)
+
+                        Button {
+                            HapticsManager.tap()
+                            showAudioFileImporter = true
+                        } label: {
+                            Image(systemName: "waveform.badge.plus")
+                                .font(.caption.weight(.bold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(OLEDTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8))
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(OLEDTheme.borderBright, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(AMRLocalization.string("room.import_file", en: "Import Sweep Audio File", ru: "Загрузить аудиофайл замера"))
+                    }
                 }
             }
-            .padding(14)
-            .background(OLEDTheme.surfaceCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(OLEDTheme.hairlineBorder, lineWidth: 1)
-            )
+
+            switch calibrator.phase {
+            case .requestingPermission:
+                Text(AMRLocalization.string("room.status.perm", en: "Requesting microphone access…", ru: "Запрос доступа к микрофону…"))
+                    .font(.caption2)
+                    .foregroundStyle(OLEDTheme.cyanICE)
+            case .warmingUp(let p):
+                ProgressView(value: p)
+                    .tint(OLEDTheme.amberWarn)
+                Text(AMRLocalization.string("room.status.warmup", en: "Playing calibrated pink noise on Mac — settling room acoustics…", ru: "Прогрев акустики калиброванным розовым шумом на Mac…"))
+                    .font(.caption2)
+                    .foregroundStyle(OLEDTheme.amberWarn)
+            case .averaging(let p, let rem):
+                ProgressView(value: p)
+                    .tint(OLEDTheme.emerald)
+                Text(
+                    AMRLocalization.format(
+                        "room.status.averaging",
+                        en: "Averaging 31-band 1/3-octave response at listening position (%.1f s)…",
+                        ru: "Усреднение 31 полосы 1/3 октавы в точке прослушивания (%.1f с)…",
+                        rem
+                    )
+                )
+                .font(.caption2)
+                .foregroundStyle(OLEDTheme.emerald)
+            case .submitting:
+                Text(AMRLocalization.string("room.status.submitting", en: "Synthesizing 64-bit minimum-phase biquad filters…", ru: "Синтез 64-битных биквад-фильтров Auto-PEQ…"))
+                    .font(.caption2)
+                    .foregroundStyle(OLEDTheme.cyanICE)
+            case .failed(let msg):
+                Text(msg)
+                    .font(.caption2)
+                    .foregroundStyle(OLEDTheme.crimsonLive)
+            case .idle:
+                EmptyView()
+            }
+
+            if let liveCurve = calibrator.liveMeasuredCurveDB {
+                let previewProfile = RoomAcousticProfile(
+                    id: "live-preview",
+                    name: "Live Mic",
+                    measuredResponseDB: liveCurve,
+                    targetCurveDB: RoomAcousticDSPAnalyzer.defaultHarmanTargetCurveDB(),
+                    correctedResponseDB: []
+                )
+                RoomEQCurvePlot(profile: previewProfile, isEnabled: false)
+            } else if let prof = room.activeProfile {
+                RoomEQCurvePlot(profile: prof, isEnabled: room.enabled)
+
+                if !prof.eqBands.isEmpty {
+                    WrappingPillsLayout(spacing: 5) {
+                        if prof.preampGainDB < -0.05 {
+                            specPill(
+                                String(format: "Preamp %.1f dB", prof.preampGainDB),
+                                fg: OLEDTheme.cyanICE,
+                                bg: OLEDTheme.cyanICE.opacity(0.12),
+                                mono: true
+                            )
+                        }
+                        ForEach(prof.eqBands) { band in
+                            let freqLabel = band.frequencyHz >= 1000
+                                ? String(format: "%.1fk", band.frequencyHz / 1000.0)
+                                : "\(Int(band.frequencyHz.rounded()))Hz"
+                            specPill(
+                                String(format: "%@ %+.1fdB Q%.1f", freqLabel, band.gainDB, band.q),
+                                fg: band.gainDB < 0 ? OLEDTheme.emerald : OLEDTheme.amberWarn,
+                                bg: OLEDTheme.surfaceElevated,
+                                mono: true
+                            )
+                        }
+                    }
+                }
+            } else {
+                Text(AMRLocalization.string("room.empty_hint", en: "Hold your iPhone or iPad at ear level in your listening position and tap Quick Mic Calibration.", ru: "Держите iPhone или iPad на уровне ушей в точке прослушивания и нажмите «Быстрый замер микрофоном»."))
+                    .font(.caption2)
+                    .foregroundStyle(OLEDTheme.tertiaryText)
+            }
         }
+        .padding(14)
+        .background(OLEDTheme.surfaceCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(OLEDTheme.hairlineBorder, lineWidth: 1)
+        )
     }
 
     private var spectralVerifierCard: some View {
@@ -422,7 +802,11 @@ public struct SignalPathSheetView: View {
                     .foregroundStyle(OLEDTheme.secondaryText)
                     .singleLineNoWrap()
                 Spacer()
-                Text(verbatim: isAuthentic ? "TRUE HI-RES" : "CHECK")
+                Text(
+                    isAuthentic
+                        ? AMRLocalization.string("signal.spectral.badge_true", en: "TRUE HI-RES", ru: "TRUE HI-RES")
+                        : AMRLocalization.string("signal.spectral.badge_check", en: "CHECK", ru: "ПРОВЕРКА")
+                )
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundStyle(isAuthentic ? OLEDTheme.emerald : OLEDTheme.amberWarn)
                     .padding(.horizontal, 7)
@@ -430,7 +814,7 @@ public struct SignalPathSheetView: View {
                     .background((isAuthentic ? OLEDTheme.emerald : OLEDTheme.amberWarn).opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
             }
 
-            Text(verbatim: sa?.verdictTitle ?? "Verified True Hi-Res")
+            Text(verbatim: sa?.verdictTitle ?? AMRLocalization.string("signal.spectral.default_verdict", en: "Verified True Hi-Res", ru: "Подлинный Hi-Res"))
                 .font(.subheadline.weight(.bold))
                 .foregroundStyle(OLEDTheme.primaryText)
 
@@ -455,7 +839,8 @@ public struct SignalPathSheetView: View {
                 metricBox(
                     label: AMRLocalization.string("signal.spectral.lsb", en: "LSB Depth", ru: "Разрядность LSB"),
                     value: sa.map {
-                        AMRLocalization.format("unit.bit_depth", en: "%d-bit", ru: "%d-бит", $0.effectiveBitDepth)
+                        let base = AMRLocalization.format("unit.bit_depth", en: "%d-bit", ru: "%d-бит", $0.effectiveBitDepth)
+                        return $0.isZeroPadded ? "\(base) (Padded)" : base
                     } ?? AMRLocalization.format("unit.bit_depth", en: "%d-bit", ru: "%d-бит", 24)
                 )
             }
@@ -495,12 +880,29 @@ public struct SignalPathSheetView: View {
             }
 
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-                metricBox(label: "Integrated", value: sa?.integratedLufs.map { String(format: "%.1f LUFS", $0) } ?? "—")
-                metricBox(label: "Short-Term (3s)", value: sa?.shortTermLufs.map { String(format: "%.1f LUFS", $0) } ?? "—")
-                metricBox(label: "True Peak (4x)", value: sa?.truePeakDbtp.map { String(format: "%.1f dBTP", $0) } ?? "—")
+                metricBox(
+                    label: AMRLocalization.string("signal.lufs.integrated", en: "Integrated", ru: "Интегральная"),
+                    value: sa?.integratedLufs.map { String(format: "%.1f LUFS", $0) } ?? "—"
+                )
+                metricBox(
+                    label: AMRLocalization.string("signal.lufs.short_term", en: "Short-Term (3s)", ru: "Краткосрочн. (3с)"),
+                    value: sa?.shortTermLufs.map { String(format: "%.1f LUFS", $0) } ?? "—"
+                )
+                metricBox(
+                    label: AMRLocalization.string("signal.lufs.true_peak", en: "True Peak (4x)", ru: "Истинный пик (4x)"),
+                    value: sa?.truePeakDbtp.map { String(format: "%.1f dBTP", $0) } ?? "—"
+                )
                 metricBox(
                     label: AMRLocalization.string("signal.mastering.lra", en: "LRA Range", ru: "Диапазон LRA"),
                     value: sa?.loudnessRangeLu.map { String(format: "%.1f LU", $0) } ?? "—"
+                )
+                metricBox(
+                    label: AMRLocalization.string("signal.mastering.width", en: "Stereo Width", ru: "Ширина стерео"),
+                    value: sa.map { String(format: "%.0f%%", $0.stereoWidthPercent) } ?? "—"
+                )
+                metricBox(
+                    label: AMRLocalization.string("signal.mastering.balance", en: "L/R Balance • ISP", ru: "Баланс L/R • ISP"),
+                    value: sa.map { String(format: "%+.1f dB • %d", $0.channelBalanceDb, $0.ispClipCount) } ?? "—"
                 )
             }
 
@@ -553,6 +955,25 @@ public struct SignalPathSheetView: View {
     }
 
     // MARK: - Building Blocks
+
+    private func compactToggleRow(title: String, isOn: Bool, onChange: @escaping (Bool) -> Void) -> some View {
+        Toggle(
+            isOn: Binding(
+                get: { isOn },
+                set: { next in
+                    HapticsManager.selection()
+                    onChange(next)
+                }
+            )
+        ) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(OLEDTheme.primaryText.opacity(0.9))
+        }
+        .toggleStyle(.switch)
+        .controlSize(.mini)
+        .tint(OLEDTheme.emerald)
+    }
 
     private func signalNodeCard<Content: View>(
         badge: String,
@@ -613,6 +1034,7 @@ public struct SignalPathSheetView: View {
         badgeActive: Bool,
         currentId: String,
         options: [OptionModeDescriptor],
+        isEnabled: Bool = true,
         onSelect: @escaping (String) -> Void
     ) -> some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -646,6 +1068,8 @@ public struct SignalPathSheetView: View {
                     let selectedTitle = options.first(where: { $0.id == currentId })?.title ?? currentId
                     selectorLabel(text: selectedTitle)
                 }
+                .disabled(!isEnabled)
+                .opacity(isEnabled ? 1.0 : 0.55)
             }
         }
         .padding(.vertical, 2)
@@ -771,13 +1195,13 @@ private struct RoomEQCurvePlot: View {
                     curvePath(values: profile.measuredResponseDB, in: geo.size)
                         .stroke(OLEDTheme.amberWarn.opacity(0.85), lineWidth: 1.6)
 
-                    if isEnabled {
+                    if isEnabled && !profile.correctedResponseDB.isEmpty {
                         curvePath(values: profile.correctedResponseDB, in: geo.size)
                             .stroke(OLEDTheme.emerald, lineWidth: 2.0)
                     }
                 }
             }
-            .frame(height: 92)
+            .frame(height: 96)
             .padding(6)
             .background(OLEDTheme.instrumentChassis, in: RoundedRectangle(cornerRadius: 9))
             .overlay(
@@ -809,8 +1233,8 @@ private struct RoomEQCurvePlot: View {
             let count = values.count
             for (idx, db) in values.enumerated() {
                 let x = size.width * CGFloat(idx) / CGFloat(count - 1)
-                let clampedDB = max(-10.0, min(10.0, db))
-                let normalized = (10.0 - clampedDB) / 20.0
+                let clampedDB = max(-12.0, min(12.0, db))
+                let normalized = (12.0 - clampedDB) / 24.0
                 let y = size.height * CGFloat(normalized)
                 if idx == 0 {
                     path.move(to: CGPoint(x: x, y: y))

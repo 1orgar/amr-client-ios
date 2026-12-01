@@ -1,10 +1,11 @@
 import AMRKit
 import SwiftUI
 
-/// Strict pure-OLED AMR Now Playing deck reused across both iPhone Portrait modal sheet
+/// Strict pure-OLED AMR Now Playing deck reused across both iPhone Portrait tab
 /// and iPad Landscape persistent left split-view column.
 public struct NowPlayingPaneView: View {
     @Environment(\.amrBottomDockInset) private var bottomDockInset
+    @Environment(\.amrIsTabVisible) private var isTabVisible
     @Bindable var session: AMRSessionStore
     public var isModalSheet: Bool
     public var isDesktopSplit: Bool
@@ -25,6 +26,7 @@ public struct NowPlayingPaneView: View {
     @State private var resolvedAlbum: AlbumInfo?
     @State private var isDraggingVolume = false
     @State private var localVolumeDraft: Double = 0
+    @State private var isCuratingVibe = false
 
     public init(
         session: AMRSessionStore,
@@ -48,12 +50,23 @@ public struct NowPlayingPaneView: View {
         session.playerStatus.isBitPerfect ?? true
     }
 
+    private var streamStatusLabel: String? {
+        if session.playerStatus.isStreamStalled == true {
+            return AMRLocalization.string("player.stream_stalled", en: "Reconnecting stream…", ru: "Восстановление потока…")
+        }
+        if session.playerStatus.isBuffering == true || session.playerStatus.isStagingBuffer == true {
+            return AMRLocalization.string("player.buffering", en: "Buffering Hi-Res stream…", ru: "Буферизация потока…")
+        }
+        return nil
+    }
+
     public var body: some View {
         let showsVolume = session.playerStatus.isVolumeControlAvailable
         let bottomClearance: CGFloat = isModalSheet
             ? 24
             : (isDesktopSplit ? 24 : max(showsVolume ? 34 : 42, bottomDockInset + 22))
         let maxArtworkSide: CGFloat = isDesktopSplit ? 364 : (isModalSheet ? 320 : (showsVolume ? 302 : 314))
+        let artRadius: CGFloat = isDesktopSplit ? 16 : 20
 
         return ZStack {
             AmbientBackdropView(ambientRGB: session.ambientRGB, style: .playerGlow)
@@ -71,26 +84,59 @@ public struct NowPlayingPaneView: View {
 
                 Spacer(minLength: 14)
 
-                ArtworkImageView(
-                    artworkPath: session.playerStatus.track?.artworkUrl,
-                    transport: session.currentTransport,
-                    cornerRadius: isDesktopSplit ? 16 : 20,
-                    fallbackSymbol: "hifispeaker.fill"
-                )
+                ZStack {
+                    ArtworkImageView(
+                        artworkPath: session.playerStatus.track?.artworkUrl,
+                        transport: session.currentTransport,
+                        cornerRadius: artRadius,
+                        fallbackSymbol: "hifispeaker.fill"
+                    )
+
+                    if let motionURL = session.currentMotionArtworkURL {
+                        MotionArtworkOverlayView(
+                            videoURL: motionURL,
+                            headers: session.currentMotionArtworkHeaders,
+                            isPlaying: session.playerStatus.isPlaying && isTabVisible,
+                            cornerRadius: artRadius
+                        )
+                    }
+                }
                 .frame(maxWidth: maxArtworkSide, maxHeight: maxArtworkSide)
                 .aspectRatio(1, contentMode: .fit)
                 .overlay(
-                    RoundedRectangle(cornerRadius: isDesktopSplit ? 16 : 20, style: .continuous)
+                    RoundedRectangle(cornerRadius: artRadius, style: .continuous)
                         .stroke(OLEDTheme.artworkStroke, lineWidth: 1)
                 )
                 .shadow(color: .black.opacity(0.75), radius: 24, y: 12)
+                .gesture(
+                    DragGesture(minimumDistance: 36)
+                        .onEnded { value in
+                            guard abs(value.translation.width) > abs(value.translation.height) * 1.3 else { return }
+                            HapticsManager.transportAction()
+                            if value.translation.width < -45 {
+                                Task { await session.nextTrack() }
+                            } else if value.translation.width > 45 {
+                                Task { await session.previousTrack() }
+                            }
+                        }
+                )
 
-                Spacer(minLength: 14)
+                if let statusMsg = streamStatusLabel {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini).tint(OLEDTheme.cyanICE)
+                        Text(statusMsg)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(OLEDTheme.cyanICE)
+                    }
+                    .padding(.top, 8)
+                }
+
+                Spacer(minLength: 12)
 
                 trackMetadataRow
 
-                Spacer(minLength: 18)
-                    .frame(maxHeight: isDesktopSplit ? 28 : 34)
+                Spacer(minLength: 16)
+                    .frame(maxHeight: isDesktopSplit ? 26 : 30)
 
                 playerControlsDeck
             }
@@ -247,7 +293,7 @@ public struct NowPlayingPaneView: View {
     }
 
     private var trackMetadataRow: some View {
-        HStack(alignment: .center, spacing: 10) {
+        HStack(alignment: .center, spacing: 8) {
             VStack(alignment: .leading, spacing: isDesktopSplit ? 3 : 4) {
                 Text(session.playerStatus.track?.name ?? AMRLocalization.string("player.idle", en: "Not Playing", ru: "Не играет"))
                     .font(.system(size: 20, weight: .bold))
@@ -308,7 +354,34 @@ public struct NowPlayingPaneView: View {
                 .buttonStyle(.plain)
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
+
+            if session.isAICuratorEnabled, let track = session.playerStatus.track {
+                Button {
+                    HapticsManager.transportAction()
+                    isCuratingVibe = true
+                    Task {
+                        defer { isCuratingVibe = false }
+                        _ = try? await session.curateAIFromTrack(track, autoPlay: true)
+                    }
+                } label: {
+                    Group {
+                        if isCuratingVibe {
+                            ProgressView().controlSize(.mini).tint(OLEDTheme.brandPink)
+                        } else {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(OLEDTheme.brandPink)
+                        }
+                    }
+                    .frame(width: 36, height: 36)
+                    .background(OLEDTheme.surfaceCard, in: Circle())
+                    .overlay(Circle().stroke(OLEDTheme.hairlineBorder, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(isCuratingVibe)
+                .accessibilityLabel(AMRLocalization.string("track.action.ai_vibe", en: "AI Mix by Track Vibe", ru: "ИИ-подбор по вайбу трека"))
+            }
 
             Button {
                 HapticsManager.tap()
@@ -350,7 +423,7 @@ public struct NowPlayingPaneView: View {
     }
 
     private var pllScrubberSection: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !session.playerStatus.isPlaying)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !isTabVisible || !session.playerStatus.isPlaying)) { context in
             let duration = max(1.0, session.scrubberClock.duration)
             let position = session.scrubberClock.position(at: context.date)
             let sliderBinding = Binding<Double>(
@@ -381,7 +454,13 @@ public struct NowPlayingPaneView: View {
                 HStack {
                     Text(verbatim: formatTime(position))
                     Spacer()
-                    Text(verbatim: "-" + formatTime(max(0, duration - position)))
+                    if session.playerStatus.isRadio {
+                        Text("LIVE RADIO")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(OLEDTheme.crimsonLive)
+                    } else {
+                        Text(verbatim: "-" + formatTime(max(0, duration - position)))
+                    }
                 }
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(OLEDTheme.secondaryText)
@@ -399,7 +478,7 @@ public struct NowPlayingPaneView: View {
 
             if showsVolume {
                 volumeControlSection
-                    .padding(.top, 30)
+                    .padding(.top, 28)
             }
         }
     }
@@ -415,6 +494,8 @@ public struct NowPlayingPaneView: View {
                     .foregroundStyle(session.playerStatus.shuffle ? OLEDTheme.crimsonLive : OLEDTheme.secondaryText)
                     .frame(width: 28, height: 28)
             }
+            .disabled(session.playerStatus.isRadio)
+            .opacity(session.playerStatus.isRadio ? 0.35 : 1.0)
 
             Button {
                 HapticsManager.transportAction()
@@ -466,7 +547,7 @@ public struct NowPlayingPaneView: View {
         let maxVol = max(10.0, Double(session.playerStatus.effectiveMaxVolume))
         let currentVol = Double(session.playerStatus.effectiveVolume)
         let activeVol = isDraggingVolume ? localVolumeDraft : min(maxVol, currentVol)
-        let muted = session.playerStatus.ampMuted ?? false
+        let muted = (session.playerStatus.ampMuted ?? false) || (!session.playerStatus.isExternalAmpActive && session.playerStatus.effectiveVolume == 0)
 
         return HStack(spacing: 12) {
             Button {
@@ -484,6 +565,7 @@ public struct NowPlayingPaneView: View {
                     get: { activeVol },
                     set: { newVal in
                         localVolumeDraft = newVal
+                        session.setVolumeLive(newVal)
                     }
                 ),
                 in: 0...maxVol,

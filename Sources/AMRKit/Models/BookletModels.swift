@@ -73,7 +73,13 @@ public struct BookletTrackCreditInfo: Codable, Sendable, Equatable, Identifiable
     public var composers: [String]
     public var producers: [String]
     public var performers: [String]
+    public var vocals: [String]
+    public var instruments: [String]
+    public var samples: [String]
     public var engineers: [String]
+    public var studios: [String]
+    public var isrc: String?
+    public var audioBadge: String?
     public var durationLabel: String?
     public var note: String?
 
@@ -83,7 +89,13 @@ public struct BookletTrackCreditInfo: Codable, Sendable, Equatable, Identifiable
         composers: [String] = [],
         producers: [String] = [],
         performers: [String] = [],
+        vocals: [String] = [],
+        instruments: [String] = [],
+        samples: [String] = [],
         engineers: [String] = [],
+        studios: [String] = [],
+        isrc: String? = nil,
+        audioBadge: String? = nil,
         durationLabel: String? = nil,
         note: String? = nil
     ) {
@@ -92,7 +104,13 @@ public struct BookletTrackCreditInfo: Codable, Sendable, Equatable, Identifiable
         self.composers = composers
         self.producers = producers
         self.performers = performers
+        self.vocals = vocals
+        self.instruments = instruments
+        self.samples = samples
         self.engineers = engineers
+        self.studios = studios
+        self.isrc = isrc
+        self.audioBadge = audioBadge
         self.durationLabel = durationLabel
         self.note = note
     }
@@ -108,8 +126,11 @@ public struct BookletTrackCreditInfo: Codable, Sendable, Equatable, Identifiable
         case performers
         case vocals
         case instruments
+        case samples
         case engineers
         case studios
+        case isrc
+        case audioBadge = "audio_badge"
         case durationLabel = "duration_label"
         case durationSeconds = "duration_seconds"
         case note
@@ -132,26 +153,35 @@ public struct BookletTrackCreditInfo: Codable, Sendable, Equatable, Identifiable
         }
 
         self.producers = try container.decodeIfPresent([String].self, forKey: .producers) ?? []
+        let decodedVocals = try container.decodeIfPresent([String].self, forKey: .vocals) ?? []
+        let decodedInstruments = try container.decodeIfPresent([String].self, forKey: .instruments) ?? []
+        let decodedSamples = try container.decodeIfPresent([String].self, forKey: .samples) ?? []
+        let decodedStudios = try container.decodeIfPresent([String].self, forKey: .studios) ?? []
+
+        self.vocals = decodedVocals
+        self.instruments = decodedInstruments
+        self.samples = decodedSamples
+        self.studios = decodedStudios
 
         let explicitPerformers = try container.decodeIfPresent([String].self, forKey: .performers) ?? []
         if !explicitPerformers.isEmpty {
             self.performers = explicitPerformers
         } else {
             let artist = try container.decodeIfPresent(String.self, forKey: .artist)
-            let vocals = try container.decodeIfPresent([String].self, forKey: .vocals) ?? []
-            let instruments = try container.decodeIfPresent([String].self, forKey: .instruments) ?? []
-            let merged = ([artist].compactMap { $0 } + vocals + instruments)
+            let merged = ([artist].compactMap { $0 } + decodedVocals + decodedInstruments)
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
             self.performers = merged
         }
 
         let explicitEngineers = try container.decodeIfPresent([String].self, forKey: .engineers) ?? []
-        if !explicitEngineers.isEmpty {
-            self.engineers = explicitEngineers
-        } else {
-            self.engineers = try container.decodeIfPresent([String].self, forKey: .studios) ?? []
-        }
+        self.engineers = !explicitEngineers.isEmpty ? explicitEngineers : decodedStudios
+
+        let rawISRC = try container.decodeIfPresent(String.self, forKey: .isrc)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.isrc = (rawISRC?.isEmpty == true) ? nil : rawISRC
+
+        let rawBadge = try container.decodeIfPresent(String.self, forKey: .audioBadge)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.audioBadge = (rawBadge?.isEmpty == true) ? nil : rawBadge
 
         if let explicitDuration = try container.decodeIfPresent(String.self, forKey: .durationLabel), !explicitDuration.isEmpty {
             self.durationLabel = explicitDuration
@@ -174,7 +204,13 @@ public struct BookletTrackCreditInfo: Codable, Sendable, Equatable, Identifiable
         try container.encode(composers, forKey: .composers)
         try container.encode(producers, forKey: .producers)
         try container.encode(performers, forKey: .performers)
+        try container.encode(vocals, forKey: .vocals)
+        try container.encode(instruments, forKey: .instruments)
+        try container.encode(samples, forKey: .samples)
         try container.encode(engineers, forKey: .engineers)
+        try container.encode(studios, forKey: .studios)
+        try container.encodeIfPresent(isrc, forKey: .isrc)
+        try container.encodeIfPresent(audioBadge, forKey: .audioBadge)
         try container.encodeIfPresent(durationLabel, forKey: .durationLabel)
         try container.encodeIfPresent(note, forKey: .note)
     }
@@ -189,6 +225,8 @@ public struct BookletEditorialContent: Codable, Sendable, Equatable {
     public var releaseDate: String?
     public var copyright: String?
     public var genres: [String]
+    public var isMasteredForItunes: Bool
+    public var audioTraits: [String]
     public var creditsMarkdown: String?
     public var tracks: [BookletTrackCreditInfo]
 
@@ -200,6 +238,8 @@ public struct BookletEditorialContent: Codable, Sendable, Equatable {
         releaseDate: String? = nil,
         copyright: String? = nil,
         genres: [String] = [],
+        isMasteredForItunes: Bool = false,
+        audioTraits: [String] = [],
         creditsMarkdown: String? = nil,
         tracks: [BookletTrackCreditInfo] = []
     ) {
@@ -210,6 +250,8 @@ public struct BookletEditorialContent: Codable, Sendable, Equatable {
         self.releaseDate = releaseDate
         self.copyright = copyright
         self.genres = genres
+        self.isMasteredForItunes = isMasteredForItunes
+        self.audioTraits = audioTraits
         self.creditsMarkdown = creditsMarkdown
         self.tracks = tracks
     }
@@ -225,6 +267,8 @@ public struct BookletEditorialContent: Codable, Sendable, Equatable {
         case copyright
         case genres
         case genre
+        case isMasteredForItunes = "is_mastered_for_itunes"
+        case audioTraits = "audio_traits"
         case creditsMarkdown = "credits_markdown"
         case tracks
     }
@@ -257,6 +301,8 @@ public struct BookletEditorialContent: Codable, Sendable, Equatable {
             self.genres = []
         }
 
+        self.isMasteredForItunes = container.decodeFlexibleBoolIfPresent(forKey: .isMasteredForItunes) ?? false
+        self.audioTraits = try container.decodeIfPresent([String].self, forKey: .audioTraits) ?? []
         self.creditsMarkdown = try container.decodeIfPresent(String.self, forKey: .creditsMarkdown)
         self.tracks = try container.decodeIfPresent([BookletTrackCreditInfo].self, forKey: .tracks) ?? []
     }
@@ -270,6 +316,8 @@ public struct BookletEditorialContent: Codable, Sendable, Equatable {
         try container.encodeIfPresent(releaseDate, forKey: .releaseDate)
         try container.encodeIfPresent(copyright, forKey: .copyright)
         try container.encode(genres, forKey: .genres)
+        try container.encode(isMasteredForItunes, forKey: .isMasteredForItunes)
+        try container.encode(audioTraits, forKey: .audioTraits)
         try container.encodeIfPresent(creditsMarkdown, forKey: .creditsMarkdown)
         try container.encode(tracks, forKey: .tracks)
     }
@@ -290,6 +338,7 @@ public struct BookletInfo: Codable, Sendable, Equatable, Identifiable {
     public var albumName: String?
     public var artistName: String?
     public var hasBooklet: Bool
+    public var isOriginalPDF: Bool
     public var source: String?
     public var pageCount: Int
     public var pages: [BookletPageInfo]
@@ -303,6 +352,7 @@ public struct BookletInfo: Codable, Sendable, Equatable, Identifiable {
         albumName: String? = nil,
         artistName: String? = nil,
         hasBooklet: Bool = false,
+        isOriginalPDF: Bool = false,
         source: String? = nil,
         pageCount: Int = 0,
         pages: [BookletPageInfo] = [],
@@ -315,6 +365,7 @@ public struct BookletInfo: Codable, Sendable, Equatable, Identifiable {
         self.albumName = albumName
         self.artistName = artistName
         self.hasBooklet = hasBooklet
+        self.isOriginalPDF = isOriginalPDF
         self.source = source
         self.pageCount = pageCount
         self.pages = pages
@@ -324,8 +375,23 @@ public struct BookletInfo: Codable, Sendable, Equatable, Identifiable {
         self.error = error
     }
 
+    public var hasPDFDocument: Bool {
+        guard let pdfURL = pdfURL?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        return !pdfURL.isEmpty
+    }
+
+    public var hasEditorialContent: Bool {
+        if !trackCredits.isEmpty { return true }
+        guard let editorial else { return false }
+        return editorial.headline != nil
+            || editorial.summary != nil
+            || editorial.linerNotes != nil
+            || !editorial.tracks.isEmpty
+    }
+
     public var isAvailable: Bool {
-        hasBooklet && pageCount > 0 && !pages.isEmpty
+        guard hasBooklet else { return false }
+        return (pageCount > 0 && !pages.isEmpty) || hasPDFDocument || hasEditorialContent
     }
 
     enum CodingKeys: String, CodingKey {
@@ -337,6 +403,7 @@ public struct BookletInfo: Codable, Sendable, Equatable, Identifiable {
         case artist
         case hasBooklet = "has_booklet"
         case available
+        case isOriginalPDF = "is_original_pdf"
         case source
         case pageCount = "page_count"
         case pages
@@ -357,6 +424,7 @@ public struct BookletInfo: Codable, Sendable, Equatable, Identifiable {
         let hasA = container.decodeFlexibleBoolIfPresent(forKey: .available)
         let hasB = container.decodeFlexibleBoolIfPresent(forKey: .hasBooklet)
         self.hasBooklet = hasA ?? hasB ?? false
+        self.isOriginalPDF = container.decodeFlexibleBoolIfPresent(forKey: .isOriginalPDF) ?? false
         self.source = try container.decodeIfPresent(String.self, forKey: .source)
         self.pageCount = container.decodeFlexibleIntIfPresent(forKey: .pageCount) ?? 0
         self.pages = try container.decodeIfPresent([BookletPageInfo].self, forKey: .pages) ?? []
@@ -374,6 +442,7 @@ public struct BookletInfo: Codable, Sendable, Equatable, Identifiable {
         try container.encodeIfPresent(albumName, forKey: .albumName)
         try container.encodeIfPresent(artistName, forKey: .artistName)
         try container.encode(hasBooklet, forKey: .hasBooklet)
+        try container.encode(isOriginalPDF, forKey: .isOriginalPDF)
         try container.encodeIfPresent(source, forKey: .source)
         try container.encode(pageCount, forKey: .pageCount)
         try container.encode(pages, forKey: .pages)

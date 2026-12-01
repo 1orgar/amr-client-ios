@@ -266,4 +266,72 @@ struct DemoSessionStoreTests {
         let formatted = AMRLocalization.format("test.tracks_fmt", en: "%d tracks", ru: "%d треков", 12)
         #expect(formatted == "12 tracks" || formatted == "12 треков")
     }
+
+    @Test("Demand-driven RTA polling activates only while consumers are attached and playing")
+    func demandDrivenRTAPollingLifecycle() async throws {
+        let store = makeIsolatedStore()
+        await store.bootstrapOnLaunch()
+        await store.startDemoMode()
+
+        #expect(store.isRTAPollingActive == false)
+        #expect(store.rtaLevels.count == 32)
+
+        let consumerId = UUID()
+        store.setRTAConsumerActive(id: consumerId, active: true)
+        #expect(store.isRTAPollingActive == true)
+
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(store.rtaLevels.count == 32)
+        #expect(store.rtaLevels.contains(where: { $0 > 0.06 }))
+
+        await store.pause()
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(store.isRTAPollingActive == false)
+
+        await store.play()
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(store.isRTAPollingActive == true)
+
+        store.setRTAConsumerActive(id: consumerId, active: false)
+        #expect(store.isRTAPollingActive == false)
+    }
+
+    @Test("Lock screen Live Activity preference persists across session stores and artwork cache decodes data URIs")
+    func lockScreenPersistenceAndInlineDataURIArtwork() async throws {
+        let sharedHostStore = HostProfileStore.inMemory()
+        let tempCache = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AMRSessionTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempCache) }
+
+        let firstStore = AMRSessionStore(
+            deviceName: "Test iPhone",
+            deviceType: .mobile,
+            identityStore: .inMemory(),
+            hostProfileStore: sharedHostStore,
+            libraryCacheStore: LibraryCacheStore(baseDirectoryURL: tempCache)
+        )
+        await firstStore.bootstrapOnLaunch()
+        #expect(firstStore.preferLockScreenControls == true)
+        await firstStore.updateLockScreenControls(false)
+        #expect(firstStore.preferLockScreenControls == false)
+
+        let secondStore = AMRSessionStore(
+            deviceName: "Test iPhone",
+            deviceType: .mobile,
+            identityStore: .inMemory(),
+            hostProfileStore: sharedHostStore,
+            libraryCacheStore: LibraryCacheStore(baseDirectoryURL: tempCache)
+        )
+        await secondStore.bootstrapOnLaunch()
+        #expect(secondStore.preferLockScreenControls == false)
+
+        let onePixelPNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        let cache = ArtworkCacheManager(diskDirectoryURL: tempCache.appendingPathComponent("art", isDirectory: true))
+        let resolved = try await cache.resolveArtwork(for: onePixelPNG)
+        if case .imageData(let bytes) = resolved {
+            #expect(bytes.count > 20)
+        } else {
+            Issue.record("Expected inline data URI to resolve to .imageData")
+        }
+    }
 }

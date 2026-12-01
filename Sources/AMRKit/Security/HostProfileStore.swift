@@ -135,6 +135,8 @@ public struct HostProfile: Codable, Sendable, Equatable, Identifiable {
 public actor HostProfileStore {
     private static let profilesKey = "amr.host_profiles.v1"
     private static let activeHostIdKey = "amr.last_active_host_id.v1"
+    private static let lockScreenControlsKey = "amr.prefer_lock_screen_controls.v1"
+    private static let hardwareVolumeControlsKey = "amr.prefer_hardware_volume_controls.v1"
 
     private let persistence: any KeyValuePersistence
     private let encoder: JSONEncoder
@@ -229,6 +231,28 @@ public actor HostProfileStore {
             return matched
         }
         return nil
+    }
+
+    public func preferLockScreenControls() -> Bool {
+        guard let raw = persistence.string(forKey: Self.lockScreenControlsKey) else {
+            return true
+        }
+        return raw != "false" && raw != "0"
+    }
+
+    public func setPreferLockScreenControls(_ enabled: Bool) {
+        persistence.set(enabled ? "true" : "false", forKey: Self.lockScreenControlsKey)
+    }
+
+    public func preferHardwareVolumeControls() -> Bool {
+        guard let raw = persistence.string(forKey: Self.hardwareVolumeControlsKey) else {
+            return false
+        }
+        return raw == "true" || raw == "1"
+    }
+
+    public func setPreferHardwareVolumeControls(_ enabled: Bool) {
+        persistence.set(enabled ? "true" : "false", forKey: Self.hardwareVolumeControlsKey)
     }
 
     private func saveProfiles(_ profiles: [HostProfile]) {

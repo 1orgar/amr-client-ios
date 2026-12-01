@@ -337,6 +337,9 @@ public struct SearchAndAIContentView: View {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         promptRotationSeed += 1
                     }
+                    Task {
+                        await session.refreshAIPrompts()
+                    }
                 } label: {
                     Label(
                         AMRLocalization.string("ai.refresh_prompts", en: "More ideas", ru: "Другие варианты"),
@@ -1491,40 +1494,40 @@ public struct SearchAndAIContentView: View {
 
     private static let fallbackPromptPool: [AIPromptItem] = [
         AIPromptItem(
-            label: "🎷 Ночной нуар-джаз с саксофоном",
-            prompt: "Ночной нуар-джаз с тёплым саксофоном и контрабасом",
+            label: "🎷 Midnight noir jazz with warm sax",
+            prompt: "Late-night noir jazz with warm tenor sax and upright bass",
             labelRU: "🎷 Ночной нуар-джаз с саксофоном",
             promptRU: "Ночной нуар-джаз с тёплым саксофоном и контрабасом",
             labelEN: "🎷 Midnight noir jazz with warm sax",
             promptEN: "Late-night noir jazz with warm tenor sax and upright bass"
         ),
         AIPromptItem(
-            label: "🎸 Аналоговый прог-рок 70-х",
-            prompt: "Аналоговый прог-рок 70-х с широкой голографической сценой",
+            label: "🎸 70s analog prog rock",
+            prompt: "1970s analog progressive rock with wide holographic soundstage",
             labelRU: "🎸 Аналоговый прог-рок 70-х",
             promptRU: "Аналоговый прог-рок 70-х с широкой голографической сценой",
             labelEN: "🎸 70s analog prog rock",
             promptEN: "1970s analog progressive rock with wide holographic soundstage"
         ),
         AIPromptItem(
-            label: "🎹 Эмбиент и пианино для фокуса",
-            prompt: "Глубокий эмбиент и неоклассическое пианино для фокуса",
+            label: "🎹 Ambient & felt piano focus",
+            prompt: "Deep ambient and neoclassical felt piano for focus",
             labelRU: "🎹 Эмбиент и пианино для фокуса",
             promptRU: "Глубокий эмбиент и неоклассическое пианино для фокуса",
             labelEN: "🎹 Ambient & felt piano focus",
             promptEN: "Deep ambient and neoclassical felt piano for focus"
         ),
         AIPromptItem(
-            label: "🎙️ Эталонный вокал и акустика",
-            prompt: "Аудиофильский эталонный женский вокал и живая акустика",
+            label: "🎙️ Reference vocals & acoustics",
+            prompt: "Audiophile reference female vocals and intimate acoustic instruments",
             labelRU: "🎙️ Эталонный вокал и акустика",
             promptRU: "Аудиофильский эталонный женский вокал и живая акустика",
             labelEN: "🎙️ Reference vocals & acoustics",
             promptEN: "Audiophile reference female vocals and intimate acoustic instruments"
         ),
         AIPromptItem(
-            label: "🌃 Кинематографичный синтвейв 80-х",
-            prompt: "Кинематографичный синтвейв 80-х и глубокий аналоговый синт",
+            label: "🌃 80s analog synthwave",
+            prompt: "Cinematic 1980s synthwave with deep analog synthesizers",
             labelRU: "🌃 Кинематографичный синтвейв 80-х",
             promptRU: "Кинематографичный синтвейв 80-х и глубокий аналоговый синт",
             labelEN: "🌃 80s analog synthwave",

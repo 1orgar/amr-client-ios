@@ -66,7 +66,7 @@ public struct QRScannerSheet: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                 Button(AMRLocalization.string("common.connect", en: "Connect", ru: "Подключить")) {
-                    handleScannedPayload(manualLinkText)
+                    _ = handleScannedPayload(manualLinkText)
                 }
                 Button(AMRLocalization.string("common.cancel", en: "Cancel", ru: "Отмена"), role: .cancel) {}
             }
@@ -112,7 +112,7 @@ public struct QRScannerSheet: View {
                     if UIPasteboard.general.hasStrings {
                         Button {
                             if let clip = UIPasteboard.general.string {
-                                handleScannedPayload(clip)
+                                _ = handleScannedPayload(clip)
                             }
                         } label: {
                             Label(
@@ -186,21 +186,24 @@ public struct QRScannerSheet: View {
         .padding(24)
     }
 
-    private func handleScannedPayload(_ raw: String) {
+    @discardableResult
+    private func handleScannedPayload(_ raw: String) -> Bool {
         do {
             let invite = try QRInviteParser.parse(raw)
             HapticsManager.success()
             dismiss()
             onScannedInvite(invite)
+            return true
         } catch {
             HapticsManager.warning()
             parseError = error.localizedDescription
+            return false
         }
     }
 }
 
 private struct QRCameraPreviewRepresentable: UIViewControllerRepresentable {
-    let onCodeScanned: (String) -> Void
+    let onCodeScanned: (String) -> Bool
 
     func makeUIViewController(context: Context) -> QRCameraViewController {
         let vc = QRCameraViewController()
@@ -238,11 +241,14 @@ private final class QRCaptureSessionController: @unchecked Sendable {
 }
 
 private final class QRCameraViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
-    var onCodeScanned: ((String) -> Void)?
+    var onCodeScanned: ((String) -> Bool)?
 
     private let sessionController = QRCaptureSessionController()
+    private var captureDevice: AVCaptureDevice?
     private var previewLayer: AVCaptureVideoPreviewLayer?
-    private var didEmitCode = false
+    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private var rotationObservation: NSKeyValueObservation?
+    private var isCooldownActive = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -253,11 +259,12 @@ private final class QRCameraViewController: UIViewController, AVCaptureMetadataO
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         previewLayer?.frame = view.bounds
+        syncPreviewRotation()
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        didEmitCode = false
+        isCooldownActive = false
         sessionController.startRunning()
     }
 
@@ -273,6 +280,7 @@ private final class QRCameraViewController: UIViewController, AVCaptureMetadataO
               captureSession.canAddInput(input) else {
             return
         }
+        self.captureDevice = device
 
         captureSession.addInput(input)
         let metadataOutput = AVCaptureMetadataOutput()
@@ -286,6 +294,33 @@ private final class QRCameraViewController: UIViewController, AVCaptureMetadataO
         preview.frame = view.bounds
         view.layer.addSublayer(preview)
         self.previewLayer = preview
+
+        let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: preview)
+        self.rotationCoordinator = coordinator
+        applyRotationAngle(coordinator.videoRotationAngleForHorizonLevelPreview)
+        self.rotationObservation = coordinator.observe(
+            \.videoRotationAngleForHorizonLevelPreview,
+            options: [.new]
+        ) { [weak self] coord, _ in
+            let angle = coord.videoRotationAngleForHorizonLevelPreview
+            Task { @MainActor [weak self] in
+                self?.applyRotationAngle(angle)
+            }
+        }
+    }
+
+    private func syncPreviewRotation() {
+        if let coordinator = rotationCoordinator {
+            applyRotationAngle(coordinator.videoRotationAngleForHorizonLevelPreview)
+        }
+    }
+
+    private func applyRotationAngle(_ angle: CGFloat) {
+        guard let connection = previewLayer?.connection,
+              connection.isVideoRotationAngleSupported(angle) else {
+            return
+        }
+        connection.videoRotationAngle = angle
     }
 
     nonisolated func metadataOutput(
@@ -298,9 +333,13 @@ private final class QRCameraViewController: UIViewController, AVCaptureMetadataO
             return
         }
         Task { @MainActor [weak self] in
-            guard let self, !self.didEmitCode else { return }
-            self.didEmitCode = true
-            self.onCodeScanned?(value)
+            guard let self, !self.isCooldownActive else { return }
+            self.isCooldownActive = true
+            let accepted = self.onCodeScanned?(value) ?? false
+            if !accepted {
+                try? await Task.sleep(for: .milliseconds(1200))
+                self.isCooldownActive = false
+            }
         }
     }
 }

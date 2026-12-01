@@ -57,9 +57,41 @@ public struct TVModeView: View {
         session.playerStatus.isBitPerfect ?? true
     }
 
+    private var resolvedHistoryTracks: [TrackInfo] {
+        if !session.queue.historyTracks.isEmpty {
+            return session.queue.historyTracks
+        }
+        let idx = session.queue.currentIndex
+        if idx > 0 && idx <= session.queue.tracks.count {
+            return Array(session.queue.tracks[..<idx].reversed())
+        }
+        return []
+    }
+
+    private var resolvedCurrentTrack: TrackInfo? {
+        if let active = session.playerStatus.track, !active.name.isEmpty {
+            return active
+        }
+        let idx = session.queue.currentIndex
+        if session.queue.tracks.indices.contains(idx) {
+            return session.queue.tracks[idx]
+        }
+        return nil
+    }
+
+    private var resolvedUpcomingTracks: [TrackInfo] {
+        if !session.queue.upcomingTracks.isEmpty {
+            return session.queue.upcomingTracks
+        }
+        let idx = session.queue.currentIndex
+        if idx + 1 < session.queue.tracks.count {
+            return Array(session.queue.tracks[(idx + 1)...])
+        }
+        return []
+    }
+
     private var upcomingQueueCount: Int {
-        guard !session.queue.tracks.isEmpty else { return 0 }
-        return max(0, session.queue.tracks.count - max(0, session.queue.currentIndex) - 1)
+        resolvedUpcomingTracks.count
     }
 
     private var shouldKeepScreenAwake: Bool {
@@ -126,12 +158,13 @@ public struct TVModeView: View {
         }
         .statusBarHidden(true)
         .amrKeepScreenAwake(when: shouldKeepScreenAwake)
+        .amrObserveSpectralRTA(session: session)
         .sheet(isPresented: $showSignalPath) {
             SignalPathSheetView(session: session)
                 .pwaSignalPathSheetPresentation()
         }
         .sheet(item: $presentedBooklet) { booklet in
-            BookletSheetView(booklet: booklet, transport: session.currentTransport)
+            BookletSheetView(booklet: booklet, transport: session.currentTransport, session: session)
         }
         .sheet(isPresented: $showTrackActions) {
             if let track = session.playerStatus.track {
@@ -192,12 +225,23 @@ public struct TVModeView: View {
             }
 
             HStack(alignment: .center, spacing: colGap) {
-                ArtworkImageView(
-                    artworkPath: session.playerStatus.track?.artworkUrl,
-                    transport: session.currentTransport,
-                    cornerRadius: 26,
-                    fallbackSymbol: "hifispeaker.fill"
-                )
+                ZStack {
+                    ArtworkImageView(
+                        artworkPath: session.playerStatus.track?.artworkUrl,
+                        transport: session.currentTransport,
+                        cornerRadius: 26,
+                        fallbackSymbol: "hifispeaker.fill"
+                    )
+
+                    if let motionURL = session.currentMotionArtworkURL {
+                        MotionArtworkOverlayView(
+                            videoURL: motionURL,
+                            headers: session.currentMotionArtworkHeaders,
+                            isPlaying: session.playerStatus.isPlaying,
+                            cornerRadius: 26
+                        )
+                    }
+                }
                 .frame(width: artSide, height: artSide)
                 .overlay(
                     RoundedRectangle(cornerRadius: 26, style: .continuous)
@@ -253,12 +297,23 @@ public struct TVModeView: View {
         return VStack(spacing: 20) {
             standbyBadgesRow
 
-            ArtworkImageView(
-                artworkPath: session.playerStatus.track?.artworkUrl,
-                transport: session.currentTransport,
-                cornerRadius: 20,
-                fallbackSymbol: "hifispeaker.fill"
-            )
+            ZStack {
+                ArtworkImageView(
+                    artworkPath: session.playerStatus.track?.artworkUrl,
+                    transport: session.currentTransport,
+                    cornerRadius: 20,
+                    fallbackSymbol: "hifispeaker.fill"
+                )
+
+                if let motionURL = session.currentMotionArtworkURL {
+                    MotionArtworkOverlayView(
+                        videoURL: motionURL,
+                        headers: session.currentMotionArtworkHeaders,
+                        isPlaying: session.playerStatus.isPlaying,
+                        cornerRadius: 20
+                    )
+                }
+            }
             .frame(width: artSide, height: artSide)
             .overlay(
                 RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -321,6 +376,36 @@ public struct TVModeView: View {
             Spacer()
 
             HStack(spacing: 10) {
+                if let wled = session.wledSettings, wled.enabled {
+                    Menu {
+                        ForEach(["vu", "spectrum", "ambilight", "pulse", "solid", "off"], id: \.self) { m in
+                            Button {
+                                HapticsManager.selection()
+                                Task { await session.updateWLEDSettings(mode: m) }
+                            } label: {
+                                if wled.mode == m {
+                                    Label("WLED: \(m.uppercased())", systemImage: "checkmark")
+                                } else {
+                                    Text("WLED: \(m.uppercased())")
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(wled.idleSleeping ? OLEDTheme.amberWarn : OLEDTheme.brandPink)
+                                .frame(width: 7, height: 7)
+                            Text("WLED")
+                                .font(.system(size: 12, weight: .bold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .frame(height: 38)
+                        .background(Color(red: 26 / 255, green: 26 / 255, blue: 36 / 255).opacity(0.86), in: Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+                    }
+                }
+
                 if session.isAICuratorEnabled {
                     standbyAIPillButton {
                         HapticsManager.tap()
@@ -914,7 +999,9 @@ public struct TVModeView: View {
                             }
                             isDraggingVolume = true
                             let ratio = min(1, max(0, Double(value.location.x / width)))
-                            localVolumeDraft = (ratio * maxVol).rounded()
+                            let targetVol = (ratio * maxVol).rounded()
+                            localVolumeDraft = targetVol
+                            session.setVolumeLive(targetVol)
                         }
                         .onEnded { value in
                             let ratio = min(1, max(0, Double(value.location.x / width)))
@@ -1103,18 +1190,16 @@ public struct TVModeView: View {
     // MARK: - Queue Modal (History / Current / Up Next)
 
     private var standbyQueueModalBody: some View {
-        let tracks = session.queue.tracks
-        let curIdx = tracks.isEmpty ? -1 : min(max(0, session.queue.currentIndex), tracks.count - 1)
-        let historyRows = curIdx > 0 ? Array(tracks.prefix(curIdx).enumerated()) : []
-        let visibleHistoryRows = showHistoryTracks ? historyRows : Array(historyRows.suffix(3))
-        let currentTrack = curIdx >= 0 ? tracks[curIdx] : nil
-        let upcomingStart = curIdx >= 0 ? curIdx + 1 : 0
-        let upcomingRows = upcomingStart < tracks.count
-            ? Array(tracks[upcomingStart...].enumerated()).map { (offset, t) in (offset + upcomingStart, t) }
-            : []
+        let allHistory = Array(resolvedHistoryTracks.enumerated())
+        let visibleHistoryRows: [(Int, TrackInfo)] = showHistoryTracks
+            ? Array(allHistory.reversed())
+            : Array(allHistory.prefix(3).reversed())
+        let currentTrack = resolvedCurrentTrack
+        let upcomingRows = Array(resolvedUpcomingTracks.enumerated())
+        let isEmptyQueue = allHistory.isEmpty && currentTrack == nil && upcomingRows.isEmpty
 
         return VStack(alignment: .leading, spacing: 26) {
-            if tracks.isEmpty {
+            if isEmptyQueue {
                 Text(AMRLocalization.string("queue.empty", en: "Playback queue is empty", ru: "Очередь воспроизведения пуста"))
                     .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(.white.opacity(0.5))
@@ -1126,24 +1211,24 @@ public struct TVModeView: View {
                             .stroke(Color.white.opacity(0.10), style: StrokeStyle(lineWidth: 1, dash: [6, 4]))
                     )
             } else {
-                if !historyRows.isEmpty {
+                if !allHistory.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             tvQueueSectionHeader(
                                 title: AMRLocalization.string("queue.previous", en: "PREVIOUS", ru: "РАНЕЕ"),
-                                count: historyRows.count,
+                                count: allHistory.count,
                                 dotColor: .white.opacity(0.35),
                                 isCurrentSection: false
                             )
                             Spacer()
-                            if historyRows.count > 3 {
+                            if allHistory.count > 3 {
                                 Button {
                                     withAnimation(.easeInOut(duration: 0.2)) { showHistoryTracks.toggle() }
                                 } label: {
                                     Text(
                                         showHistoryTracks
                                             ? AMRLocalization.string("tv.queue.hide_history", en: "Hide", ru: "Скрыть")
-                                            : AMRLocalization.format("queue.history_more", en: "Show All (%d)", ru: "Показать все (%d)", historyRows.count)
+                                            : AMRLocalization.format("queue.history_more", en: "Show All (%d)", ru: "Показать все (%d)", allHistory.count)
                                     )
                                         .font(.system(size: 12.5, weight: .semibold))
                                         .singleLineNoWrap(fixedHorizontal: true)
@@ -1157,8 +1242,14 @@ public struct TVModeView: View {
                         }
 
                         VStack(spacing: 8) {
-                            ForEach(visibleHistoryRows, id: \.0) { idx, track in
-                                standbyQueueRow(index: idx, track: track, role: .history)
+                            ForEach(visibleHistoryRows, id: \.0) { historyIdx, track in
+                                standbyQueueRow(
+                                    displayNumber: nil,
+                                    track: track,
+                                    role: .history
+                                ) {
+                                    Task { await session.playHistoryIndex(historyIdx) }
+                                }
                             }
                         }
                     }
@@ -1172,7 +1263,11 @@ public struct TVModeView: View {
                             dotColor: OLEDTheme.crimsonLive,
                             isCurrentSection: true
                         )
-                        standbyQueueRow(index: curIdx, track: currentTrack, role: .current)
+                        standbyQueueRow(
+                            displayNumber: nil,
+                            track: currentTrack,
+                            role: .current
+                        ) {}
                     }
                 }
 
@@ -1193,8 +1288,14 @@ public struct TVModeView: View {
                             .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     } else {
                         VStack(spacing: 8) {
-                            ForEach(upcomingRows, id: \.0) { idx, track in
-                                standbyQueueRow(index: idx, track: track, role: .upcoming)
+                            ForEach(upcomingRows, id: \.0) { upcomingIdx, track in
+                                standbyQueueRow(
+                                    displayNumber: upcomingIdx + 1,
+                                    track: track,
+                                    role: .upcoming
+                                ) {
+                                    Task { await session.playQueueIndex(upcomingIdx) }
+                                }
                             }
                         }
                     }
@@ -1231,22 +1332,33 @@ public struct TVModeView: View {
         .padding(.horizontal, 4)
     }
 
-    private func standbyQueueRow(index: Int, track: TrackInfo, role: QueueRowRole) -> some View {
+    private func standbyQueueRow(
+        displayNumber: Int?,
+        track: TrackInfo,
+        role: QueueRowRole,
+        onTap: @escaping () -> Void
+    ) -> some View {
         let isCurrent = role == .current
         let coverSide: CGFloat = isCurrent ? (isRegularLandscape ? 78 : 60) : (isRegularLandscape ? 58 : 48)
 
         return Button {
+            guard !isCurrent else { return }
             HapticsManager.transportAction()
-            Task { await session.playQueueIndex(index) }
+            onTap()
         } label: {
             HStack(spacing: isRegularLandscape ? 18 : 12) {
                 if isCurrent {
                     TVEqualizerBars(isPlaying: session.playerStatus.isPlaying)
                         .frame(width: 34)
-                } else {
-                    Text(String(format: "%02d", index + 1))
+                } else if let displayNumber {
+                    Text(String(format: "%02d", displayNumber))
                         .font(.system(size: isRegularLandscape ? 15 : 13, weight: .semibold).monospacedDigit())
                         .foregroundStyle(.white.opacity(0.45))
+                        .frame(width: 34)
+                } else {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: isRegularLandscape ? 14 : 12.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.42))
                         .frame(width: 34)
                 }
 
@@ -1274,7 +1386,11 @@ public struct TVModeView: View {
 
                 HStack(spacing: 12) {
                     if isCurrent {
-                        Text(session.playerStatus.isPlaying ? "PLAYING" : "PAUSED")
+                        Text(
+                            session.playerStatus.isPlaying
+                                ? AMRLocalization.string("tv.queue.playing", en: "PLAYING", ru: "ИГРАЕТ")
+                                : AMRLocalization.string("tv.queue.paused", en: "PAUSED", ru: "ПАУЗА")
+                        )
                             .font(.system(size: 11, weight: .heavy))
                             .tracking(0.8)
                             .foregroundStyle(session.playerStatus.isPlaying ? Color(red: 1, green: 105 / 255, blue: 126 / 255) : .white.opacity(0.75))
@@ -1333,18 +1449,57 @@ public struct TVModeView: View {
     // MARK: - Library & Stations Poster Tile Grid
 
     private var standbyLibraryModalBody: some View {
-        let filteredPlaylists = session.playlists.filter { pl in
-            let name = pl.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            return !name.isEmpty && !name.contains("Очередь AMR") && !name.hasPrefix("AMR ")
+        let tvCfg = session.tvLibraryConfig
+        let filteredStations = session.stations.filter { st in
+            let lowId = st.id.lowercased()
+            let lowName = st.name.lowercased()
+            if !tvCfg.showMyStation && (lowId.contains("personal") || lowName.contains("my station") || lowName.contains("моя станция")) {
+                return false
+            }
+            if !tvCfg.showDiscoveryStation && (lowId.contains("discovery") || lowName.contains("discovery") || lowName.contains("открытий")) {
+                return false
+            }
+            return true
         }
-        let personalMixes = session.exploreFeed?.personalMixes ?? []
+        let selectedPlaylistSet = Set(tvCfg.selectedPlaylistNames.map { $0.lowercased() })
+        let filteredPlaylists: [PlaylistInfo] = {
+            let base = session.playlists.filter { pl in
+                let name = pl.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                return !name.isEmpty && !name.contains("Очередь AMR") && !name.hasPrefix("AMR ")
+            }
+            switch tvCfg.playlistsMode.lowercased() {
+            case "none":
+                return []
+            case "selected":
+                return base.filter { selectedPlaylistSet.contains($0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
+            default:
+                return base
+            }
+        }()
+        let personalMixes: [PlaylistInfo] = (session.exploreFeed?.personalMixes ?? []).filter { mix in
+            let low = mix.name.lowercased()
+            if !tvCfg.showFavoritesMix && (low.contains("favorites") || low.contains("вкусе")) { return false }
+            if !tvCfg.showHeavyRotation && (low.contains("heavy rotation") || low.contains("повторе")) { return false }
+            return true
+        }
+        let filteredAlbums: [AlbumInfo] = {
+            switch tvCfg.albumsMode.lowercased() {
+            case "none":
+                return []
+            case "selected":
+                let selectedNames = Set(tvCfg.selectedAlbums.map { "\($0.name.lowercased())|\($0.artist.lowercased())" })
+                return session.albums.filter { selectedNames.contains("\($0.name.lowercased())|\($0.artist.lowercased())") }
+            default:
+                return session.recentAlbums.isEmpty ? session.albums : session.recentAlbums
+            }
+        }()
         let activeQueueName = session.queue.playlist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         return LazyVGrid(
             columns: [GridItem(.adaptive(minimum: isRegularLandscape ? 190 : 145, maximum: 245), spacing: isRegularLandscape ? 22 : 14)],
             spacing: isRegularLandscape ? 22 : 14
         ) {
-            ForEach(session.stations) { station in
+            ForEach(filteredStations) { station in
                 standbyPosterTile(
                     title: station.name,
                     subtitle: station.subtitle.isEmpty
@@ -1388,7 +1543,7 @@ public struct TVModeView: View {
                 }
             }
 
-            ForEach(session.albums) { album in
+            ForEach(filteredAlbums) { album in
                 standbyPosterTile(
                     title: album.name,
                     subtitle: album.artist,
@@ -1576,48 +1731,48 @@ public struct TVModeView: View {
 
         let extraPool: [AIPromptItem] = [
             AIPromptItem(
-                label: "🌙 Ночной джаз на лампе",
-                prompt: "Ночной акустический джаз, тёплый контрабас и саксофон",
+                label: "🌙 Late-Night Tube Jazz",
+                prompt: "Late-night acoustic jazz with warm upright bass and saxophone",
                 labelRU: "🌙 Ночной джаз на лампе",
                 promptRU: "Ночной акустический джаз, тёплый контрабас и саксофон",
                 labelEN: "🌙 Late-Night Tube Jazz",
                 promptEN: "Late-night acoustic jazz with warm upright bass and saxophone"
             ),
             AIPromptItem(
-                label: "🎹 Неоклассика и рояль",
-                prompt: "Камерная неоклассика, сольный рояль и струнные в большом зале",
+                label: "🎹 Neoclassical & Grand Piano",
+                prompt: "Chamber neoclassical solo grand piano and strings in a concert hall",
                 labelRU: "🎹 Неоклассика и рояль",
                 promptRU: "Камерная неоклассика, сольный рояль и струнные в большом зале",
                 labelEN: "🎹 Neoclassical & Grand Piano",
                 promptEN: "Chamber neoclassical solo grand piano and strings in a concert hall"
             ),
             AIPromptItem(
-                label: "⚡️ Эталонный динамический рок",
-                prompt: "Прогрессив-рок с живыми барабанами и широкой сценой",
+                label: "⚡️ Dynamic Reference Rock",
+                prompt: "Progressive rock with live acoustic drums and wide soundstage",
                 labelRU: "⚡️ Эталонный динамический рок",
                 promptRU: "Прогрессив-рок с живыми барабанами и широкой сценой",
                 labelEN: "⚡️ Dynamic Reference Rock",
                 promptEN: "Progressive rock with live acoustic drums and wide soundstage"
             ),
             AIPromptItem(
-                label: "🎧 Электроника и суббас",
-                prompt: "Атмосферный IDM и глубокий электронный грув для систем высокой чёткости",
+                label: "🎧 Electronic & Sub-Bass",
+                prompt: "Atmospheric IDM and deep electronic groove for high-resolution systems",
                 labelRU: "🎧 Электроника и суббас",
                 promptRU: "Атмосферный IDM и глубокий электронный грув для систем высокой чёткости",
                 labelEN: "🎧 Electronic & Sub-Bass",
                 promptEN: "Atmospheric IDM and deep electronic groove for high-resolution systems"
             ),
             AIPromptItem(
-                label: "🌧 Дождливый вечер с винилом",
-                prompt: "Соул, даунтемпо и аналоговое тёплое звучание",
+                label: "🌧 Rainy Vinyl Evening",
+                prompt: "Warm analog soul and downtempo vinyl sessions",
                 labelRU: "🌧 Дождливый вечер с винилом",
                 promptRU: "Соул, даунтемпо и аналоговое тёплое звучание",
                 labelEN: "🌧 Rainy Vinyl Evening",
                 promptEN: "Warm analog soul and downtempo vinyl sessions"
             ),
             AIPromptItem(
-                label: "🎻 Вокал и акустика",
-                prompt: "Интимный джазовый вокал и нейлоновая гитара без компрессии",
+                label: "🎻 Uncompressed Vocals & Acoustic",
+                prompt: "Intimate jazz vocals and nylon-string guitar with full dynamic range",
                 labelRU: "🎻 Вокал и акустика",
                 promptRU: "Интимный джазовый вокал и нейлоновая гитара без компрессии",
                 labelEN: "🎻 Uncompressed Vocals & Acoustic",

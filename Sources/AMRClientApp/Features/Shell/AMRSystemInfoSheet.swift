@@ -1,10 +1,11 @@
 import AMRKit
+import CoreImage.CIFilterBuiltins
 import MusicKit
 import SafariServices
 import SwiftUI
 import UIKit
 
-/// Compact rounded AMR app logo shown top-right opposite "Главная", opening system info & disconnect.
+/// Compact rounded AMR app logo shown top-right opposite the Home header, opening system info & disconnect.
 public struct AMRBrandLogoButton: View {
     @Bindable var session: AMRSessionStore
     public let action: () -> Void
@@ -39,7 +40,7 @@ public struct AMRBrandPillButton: View {
         if session.isDemoMode {
             return "DEMO"
         }
-        let raw = (session.activeHostProfile?.serverVersion ?? "3.0.0")
+        let raw = (session.serverInfo?.version ?? session.activeHostProfile?.serverVersion ?? "3.0.0")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return "v3.0.0" }
         return raw.lowercased().hasPrefix("v") ? raw : "v\(raw)"
@@ -83,7 +84,8 @@ public struct AMRBrandPillButton: View {
 }
 
 /// PWA-faithful modal opened from the top-left `AMR` pill (`#amr-info-popover`).
-/// Houses server/device identity, permissions, Lock Screen controls, and the Exit/Disconnect button.
+/// Houses server/device identity, all capability badges, guest QR invite sharing,
+/// language selector (EN primary), Lock Screen & Hardware Volume controls, and Disconnect.
 public struct AMRSystemInfoSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var session: AMRSessionStore
@@ -94,6 +96,9 @@ public struct AMRSystemInfoSheet: View {
     @State private var isRefreshingCatalog = false
     @State private var catalogErrorText: String?
     @State private var safariAuthURL: IdentifiableAuthURL?
+    @State private var isGeneratingQR = false
+    @State private var qrErrorText: String?
+    @State private var selectedLangPref: AMRLanguagePreference = AMRLocalization.languagePreference
 
     public init(session: AMRSessionStore) {
         self.session = session
@@ -107,7 +112,7 @@ public struct AMRSystemInfoSheet: View {
     }
 
     private var cleanVersion: String {
-        let raw = (session.activeHostProfile?.serverVersion ?? "3.0.0")
+        let raw = (session.serverInfo?.version ?? session.activeHostProfile?.serverVersion ?? "3.0.0")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return "v3.0.0" }
         return raw.lowercased().hasPrefix("v") ? raw : "v\(raw)"
@@ -121,11 +126,13 @@ public struct AMRSystemInfoSheet: View {
 
                     deviceIdentityCard
 
+                    if session.deviceAuth?.allowDACSelection ?? true {
+                        shareGuestAccessCard
+                    }
+
                     cloudCatalogCard
 
-                    if !session.isDemoMode {
-                        lockScreenControlsCard
-                    }
+                    systemControlsAndLanguageCard
 
                     disconnectActionCard
                 }
@@ -144,6 +151,7 @@ public struct AMRSystemInfoSheet: View {
         }
         .onAppear {
             deviceNameDraft = session.deviceName
+            selectedLangPref = AMRLocalization.languagePreference
         }
         .task {
             await session.refreshCloudCatalogAuth(force: false)
@@ -162,34 +170,48 @@ public struct AMRSystemInfoSheet: View {
     }
 
     private var verifiedHeaderCard: some View {
-        HStack(spacing: 12) {
-            ZStack {
-                Circle()
-                    .fill((session.isDemoMode ? OLEDTheme.amberWarn : OLEDTheme.emerald).opacity(0.18))
-                    .frame(width: 40, height: 40)
-                Image(systemName: session.isDemoMode ? "sparkles" : "checkmark.seal.fill")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(session.isDemoMode ? OLEDTheme.amberWarn : OLEDTheme.emerald)
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(verbatim: "AMR — Audio & Music Remote")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(OLEDTheme.primaryText)
-                    Text(verbatim: session.isDemoMode ? "DEMO" : cleanVersion)
-                        .font(.caption2.monospaced().weight(.bold))
-                        .foregroundStyle(OLEDTheme.cyanICE)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill((session.isDemoMode ? OLEDTheme.amberWarn : OLEDTheme.emerald).opacity(0.18))
+                        .frame(width: 40, height: 40)
+                    Image(systemName: session.isDemoMode ? "sparkles" : "checkmark.seal.fill")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(session.isDemoMode ? OLEDTheme.amberWarn : OLEDTheme.emerald)
                 }
 
-                if let host = session.activeHostProfile {
-                    Text(verbatim: "\(host.displayName) · \(host.effectiveHost):\(host.port)")
-                        .font(.caption)
-                        .foregroundStyle(OLEDTheme.secondaryText)
-                        .lineLimit(1)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(verbatim: "AMR Client")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(OLEDTheme.primaryText)
+                        Text(verbatim: session.isDemoMode ? "DEMO" : cleanVersion)
+                            .font(.caption2.monospaced().weight(.bold))
+                            .foregroundStyle(OLEDTheme.cyanICE)
+                    }
+
+                    if let host = session.activeHostProfile {
+                        Text(verbatim: "\(host.displayName) · \(host.effectiveHost):\(host.port)")
+                            .font(.caption)
+                            .foregroundStyle(OLEDTheme.secondaryText)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+            }
+
+            if let info = session.serverInfo {
+                WrappingPillsLayout(spacing: 6) {
+                    capabilityChip(info.isAppleSilicon ? "Apple Silicon" : info.platform, enabled: true)
+                    if !info.gitCommit.isEmpty {
+                        capabilityChip("Commit \(info.gitCommit)", enabled: true)
+                    }
+                    if info.aiCuratorEnabled {
+                        capabilityChip("Neural Engine AI", enabled: true)
+                    }
                 }
             }
-            Spacer()
         }
         .padding(14)
         .background(OLEDTheme.surfaceCard, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -239,19 +261,12 @@ public struct AMRSystemInfoSheet: View {
             }
 
             if let auth = session.deviceAuth {
-                HStack(spacing: 8) {
-                    capabilityChip(
-                        AMRLocalization.string("cap.dac", en: "DAC", ru: "ЦАП"),
-                        enabled: auth.allowDACSelection
-                    )
-                    capabilityChip(
-                        "DSP",
-                        enabled: auth.allowDSPPresetSelection
-                    )
-                    capabilityChip(
-                        AMRLocalization.string("cap.library", en: "Library", ru: "Медиатека"),
-                        enabled: auth.allowLibraryModification
-                    )
+                WrappingPillsLayout(spacing: 6) {
+                    capabilityChip(AMRLocalization.string("cap.dac", en: "DAC", ru: "ЦАП"), enabled: auth.allowDACSelection)
+                    capabilityChip("DSP", enabled: auth.allowDSPPresetSelection)
+                    capabilityChip(AMRLocalization.string("cap.room", en: "Room EQ", ru: "Room EQ"), enabled: auth.allowRoomMeasurement)
+                    capabilityChip(AMRLocalization.string("cap.drc", en: "Late-Night", ru: "Ночной DRC"), enabled: auth.allowLateNightMode)
+                    capabilityChip(AMRLocalization.string("cap.library", en: "Library", ru: "Медиатека"), enabled: auth.allowLibraryModification)
                 }
             }
         }
@@ -261,6 +276,113 @@ public struct AMRSystemInfoSheet: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .stroke(OLEDTheme.hairlineBorder, lineWidth: 1)
         )
+    }
+
+    private var shareGuestAccessCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(AMRLocalization.string("system.share_qr.header", en: "SHARE GUEST ACCESS", ru: "ПОДЕЛИТЬСЯ ДОСТУПОМ"))
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(OLEDTheme.cyanICE)
+                Spacer()
+                Button {
+                    HapticsManager.tap()
+                    Task {
+                        isGeneratingQR = true
+                        qrErrorText = nil
+                        do {
+                            _ = try await session.requestShareAccessQR()
+                        } catch {
+                            qrErrorText = error.localizedDescription
+                        }
+                        isGeneratingQR = false
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if isGeneratingQR {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "qrcode")
+                        }
+                        Text(
+                            session.shareAccessQR == nil
+                                ? AMRLocalization.string("system.share_qr.generate", en: "Show Invite QR", ru: "Показать QR")
+                                : AMRLocalization.string("system.share_qr.refresh", en: "New QR", ru: "Обновить QR")
+                        )
+                        .font(.caption.weight(.semibold))
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(OLEDTheme.brandPurple)
+                .disabled(isGeneratingQR)
+            }
+
+            if let qrErrorText {
+                Text(qrErrorText)
+                    .font(.caption)
+                    .foregroundStyle(OLEDTheme.crimsonLive)
+            } else if let qr = session.shareAccessQR {
+                VStack(spacing: 10) {
+                    if let cgImg = Self.makeQRCodeImage(from: qr.shareURL) {
+                        Image(uiImage: cgImg)
+                            .interpolation(.none)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 170, height: 170)
+                            .padding(12)
+                            .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+
+                    Text(verbatim: qr.shareURL)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(OLEDTheme.secondaryText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    HStack(spacing: 10) {
+                        Button {
+                            UIPasteboard.general.string = qr.shareURL
+                            HapticsManager.selection()
+                            session.toastMessage = AMRLocalization.string("system.share_qr.copied", en: "Invite link copied", ru: "Ссылка скопирована")
+                        } label: {
+                            Label(AMRLocalization.string("common.copy", en: "Copy Link", ru: "Копировать"), systemImage: "doc.on.doc")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+
+                        if let shareURL = URL(string: qr.shareURL) {
+                            ShareLink(item: shareURL) {
+                                Label(AMRLocalization.string("common.share", en: "Share", ru: "Поделиться"), systemImage: "square.and.arrow.up")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity)
+            } else {
+                Text(AMRLocalization.string("system.share_qr.hint", en: "Generate a temporary LAN invite QR so another iPhone or iPad can pair without walking to your Mac.", ru: "Создайте временный QR-код приглашения, чтобы гость подключился прямо с экрана вашего устройства."))
+                    .font(.caption)
+                    .foregroundStyle(OLEDTheme.secondaryText)
+            }
+        }
+        .padding(14)
+        .background(OLEDTheme.surfaceCard, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(OLEDTheme.hairlineBorder, lineWidth: 1)
+        )
+    }
+
+    private static func makeQRCodeImage(from string: String) -> UIImage? {
+        let context = CIContext()
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(string.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
+        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cgImage)
     }
 
     private func capabilityChip(_ title: String, enabled: Bool) -> some View {
@@ -477,7 +599,6 @@ public struct AMRSystemInfoSheet: View {
             return
         }
 
-        // 1. Try native iOS MusicKit user token exchange first.
         let authStatus = await MusicAuthorization.request()
         if authStatus == .authorized {
             do {
@@ -489,11 +610,10 @@ public struct AMRSystemInfoSheet: View {
                     return
                 }
             } catch {
-                // Fall back to Mac-hosted MusicKit JS Safari flow when wildcard signing lacks MusicKit portal capability.
+                // Fall back to Mac-hosted MusicKit JS Safari flow.
             }
         }
 
-        // 2. Fallback to Mac-hosted MusicKit JS flow inside SFSafariViewController (`?invite=<token>`).
         do {
             let redirectURL = try await session.prepareCloudCatalogAuthRedirectURL()
             safariAuthURL = IdentifiableAuthURL(url: redirectURL)
@@ -513,25 +633,71 @@ public struct AMRSystemInfoSheet: View {
         }
     }
 
-    private var lockScreenControlsCard: some View {
-        Toggle(
-            isOn: Binding(
-                get: { session.preferLockScreenControls },
-                set: { newValue in
-                    Task { await session.updateLockScreenControls(newValue) }
-                }
-            )
-        ) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(AMRLocalization.string("system.lock_screen", en: "Lock Screen Controls", ru: "Управление на экране блокировки"))
+    private var systemControlsAndLanguageCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(AMRLocalization.string("system.prefs.header", en: "CONTROLS & LANGUAGE", ru: "УПРАВЛЕНИЕ И ЯЗЫК"))
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundStyle(OLEDTheme.cyanICE)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(AMRLocalization.string("system.language", en: "Interface Language", ru: "Язык интерфейса"))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(OLEDTheme.primaryText)
-                Text(AMRLocalization.string("system.lock_screen_desc", en: "Show Now Playing on Lock Screen and Control Center.", ru: "Отображать плеер на заблокированном экране и в Пункте управления."))
-                    .font(.caption)
-                    .foregroundStyle(OLEDTheme.secondaryText)
+
+                Picker("", selection: $selectedLangPref) {
+                    Text("English").tag(AMRLanguagePreference.en)
+                    Text("Русский").tag(AMRLanguagePreference.ru)
+                    Text(AMRLocalization.string("system.lang.auto", en: "System", ru: "Системный")).tag(AMRLanguagePreference.auto)
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: selectedLangPref) { _, newValue in
+                    HapticsManager.selection()
+                    session.setLanguagePreference(newValue)
+                }
             }
+
+            Divider().background(OLEDTheme.hairlineBorder)
+
+            Toggle(
+                isOn: Binding(
+                    get: { session.preferLockScreenControls },
+                    set: { newValue in
+                        Task { await session.updateLockScreenControls(newValue) }
+                    }
+                )
+            ) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(AMRLocalization.string("system.lock_screen", en: "Lock Screen, Dynamic Island & AirPods", ru: "Экран блокировки, Dynamic Island и AirPods"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(OLEDTheme.primaryText)
+                    Text(AMRLocalization.string("system.lock_screen_desc", en: "Interactive playback buttons in Live Activities & Control Center.", ru: "Интерактивные кнопки в Live Activities и Пункте управления."))
+                        .font(.caption)
+                        .foregroundStyle(OLEDTheme.secondaryText)
+                }
+            }
+            .tint(OLEDTheme.emerald)
+
+            Divider().background(OLEDTheme.hairlineBorder)
+
+            Toggle(
+                isOn: Binding(
+                    get: { session.preferHardwareVolumeControls },
+                    set: { newValue in
+                        Task { await session.updateHardwareVolumeControls(newValue) }
+                    }
+                )
+            ) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(AMRLocalization.string("system.hw_volume", en: "Hardware Volume Buttons", ru: "Аппаратные кнопки громкости"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(OLEDTheme.primaryText)
+                    Text(AMRLocalization.string("system.hw_volume_desc", en: "Step Mac or external TCP amplifier volume using side +/- buttons while AMR Client is open.", ru: "Регулировать громкость усилителя или Mac боковыми кнопками при открытом приложении."))
+                        .font(.caption)
+                        .foregroundStyle(OLEDTheme.secondaryText)
+                }
+            }
+            .tint(OLEDTheme.emerald)
         }
-        .tint(OLEDTheme.emerald)
         .padding(14)
         .background(OLEDTheme.surfaceCard, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(

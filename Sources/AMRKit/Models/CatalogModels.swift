@@ -22,6 +22,23 @@ public struct PlaylistInfo: Codable, Sendable, Equatable, Hashable, Identifiable
         return "pl:\(name.lowercased())"
     }
 
+    /// True if this playlist is a protected Apple Music / AMR system playlist that cannot be deleted.
+    public var isProtectedSystemPlaylist: Bool {
+        Self.isProtectedSystemPlaylistName(name)
+    }
+
+    public static func isProtectedSystemPlaylistName(_ rawName: String) -> Bool {
+        let lower = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let protectedNames: Set<String> = [
+            "music", "музыка", "library", "медиатека",
+            "favorite songs", "favorites", "favourite songs", "favourites", "любимые песни", "избранное",
+            "amr queue", "очередь amr", "purchased", "покупки", "downloaded", "загружено",
+            "recently added", "недавно добавленные", "recently played", "недавно прослушанные"
+        ]
+        if protectedNames.contains(lower) { return true }
+        return lower.hasPrefix("amr ") || lower.contains("очередь amr")
+    }
+
     enum CodingKeys: String, CodingKey {
         case name
         case trackCount = "track_count"

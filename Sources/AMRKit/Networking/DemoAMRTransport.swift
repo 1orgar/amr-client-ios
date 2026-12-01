@@ -27,6 +27,8 @@ public actor DemoAMRTransport: AMRTransportProtocol {
     private var stations: [StationInfo]
     private var aiSettings: AICuratorSettings
     private var demoUserTokenAuthorized: Bool = true
+    private var dlnaDiscoveryEnabled: Bool = false
+    private var localDMREnabled: Bool = true
 
     private var playbackTickerTask: Task<Void, Never>?
     private var rtaTickerTask: Task<Void, Never>?
@@ -429,6 +431,7 @@ public actor DemoAMRTransport: AMRTransportProtocol {
         eventContinuation.yield(.roomAcousticUpdated(roomState))
         eventContinuation.yield(.lateNightDRCUpdated(lateNightState))
         eventContinuation.yield(.masteringRestorationUpdated(masteringState))
+        eventContinuation.yield(.spectralRTA(nextDemoRTABands()))
 
         startTickers()
     }
@@ -542,22 +545,34 @@ public actor DemoAMRTransport: AMRTransportProtocol {
             return try .encoding(status, action: action)
 
         case "set_shuffle":
-            status.shuffle.toggle()
-            eventContinuation.yield(.statusUpdated(status))
-            return try .encoding(status, action: action)
-
-        case "set_repeat":
-            switch status.repeatMode {
-            case "off": status.repeatMode = "all"
-            case "all": status.repeatMode = "one"
-            default: status.repeatMode = "off"
+            if let explicit = params["enabled"]?.boolValue ?? params["shuffle"]?.boolValue {
+                status.shuffle = explicit
+            } else {
+                status.shuffle.toggle()
             }
             eventContinuation.yield(.statusUpdated(status))
-            return try .encoding(status, action: action)
+            return try .encoding(["status": AnyCodable.string("ok"), "shuffle": AnyCodable.bool(status.shuffle)], action: action)
+
+        case "set_repeat":
+            if let explicitMode = params["mode"]?.stringValue ?? params["repeat"]?.stringValue {
+                status.repeatMode = explicitMode
+            } else {
+                switch status.repeatMode {
+                case "off": status.repeatMode = "all"
+                case "all": status.repeatMode = "one"
+                default: status.repeatMode = "off"
+                }
+            }
+            eventContinuation.yield(.statusUpdated(status))
+            return try .encoding(["status": "ok", "repeat": status.repeatMode], action: action)
 
         case "favorite":
             if var track = status.track {
-                track.favorited.toggle()
+                if let explicit = params["favorited"]?.boolValue ?? params["enabled"]?.boolValue {
+                    track.favorited = explicit
+                } else {
+                    track.favorited.toggle()
+                }
                 status.track = track
                 demoTracks[currentTrackIndex] = track
             }
@@ -575,10 +590,26 @@ public actor DemoAMRTransport: AMRTransportProtocol {
             return AMRRPCEnvelope(action: action)
 
         case "remove_from_library":
-            let targetName = params["name"]?.stringValue
-            if let idx = demoTracks.firstIndex(where: { $0.name == targetName || $0.id == params["id"]?.stringValue }) {
-                demoTracks[idx].isLocal = false
-                if idx == currentTrackIndex { status.track = demoTracks[idx] }
+            let targetType = (params["type"]?.stringValue ?? "track").lowercased()
+            let targetName = params["name"]?.stringValue ?? ""
+            let targetArtist = params["artist"]?.stringValue ?? ""
+            let targetId = params["id"]?.stringValue ?? ""
+            switch targetType {
+            case "playlist":
+                playlists.removeAll { $0.id == targetId || $0.name.caseInsensitiveCompare(targetName) == .orderedSame }
+                eventContinuation.yield(.playlistsLoaded(playlists))
+            case "album":
+                albums.removeAll { $0.id == targetId || $0.name.caseInsensitiveCompare(targetName) == .orderedSame }
+                eventContinuation.yield(.albumsLoaded(albums))
+            case "artist":
+                let cleanArtist = !targetArtist.isEmpty ? targetArtist : targetName
+                artists.removeAll { $0.name.caseInsensitiveCompare(cleanArtist) == .orderedSame }
+                albums.removeAll { $0.artist.caseInsensitiveCompare(cleanArtist) == .orderedSame }
+            default:
+                if let idx = demoTracks.firstIndex(where: { $0.name == targetName || $0.id == targetId }) {
+                    demoTracks[idx].isLocal = false
+                    if idx == currentTrackIndex { status.track = demoTracks[idx] }
+                }
             }
             eventContinuation.yield(.statusUpdated(status))
             eventContinuation.yield(.libraryUpdated)
@@ -693,37 +724,110 @@ public actor DemoAMRTransport: AMRTransportProtocol {
             return try .encoding(StationsResponse(stations: stations), action: action)
 
         case "get_explore":
-            let hero = ExploreHeroCard(
-                index: 0,
-                title: "24-bit Studio Masters Showcase",
-                subtitle: "Bit-perfect USB playback through Chord Qutest",
-                tag: "HI-RES REFERENCE",
-                id: albums.first?.id ?? "demo-album-1",
-                type: "album",
-                artwork: "/assets/stations/jazz.png"
-            )
-            let genres = [
-                ExploreGenre(name: "Acoustic Jazz", query: "jazz"),
-                ExploreGenre(name: "Analog Electronica", query: "electronic"),
-                ExploreGenre(name: "Late Night Ambient", query: "ambient")
+            let heroCards = [
+                ExploreHeroCard(
+                    index: 0,
+                    title: AMRLocalization.pick(en: "My Station", ru: "Моя станция"),
+                    subtitle: AMRLocalization.pick(en: "Endless audiophile mix tailored to your taste", ru: "Бесконечный аудиофильский поток в вашем вкусе"),
+                    tag: AMRLocalization.pick(en: "PERSONAL RADIO", ru: "ПЕРСОНАЛЬНОЕ РАДИО"),
+                    id: "st-personal",
+                    type: "station",
+                    artwork: "/assets/stations/personal.png"
+                ),
+                ExploreHeroCard(
+                    index: 1,
+                    title: AMRLocalization.pick(en: "Discovery Station", ru: "Станция открытий"),
+                    subtitle: AMRLocalization.pick(en: "Unheard 24-bit studio masters curated for you", ru: "Новые студийные 24-bit мастера специально для вас"),
+                    tag: AMRLocalization.pick(en: "NEW DISCOVERIES", ru: "ОТКРЫТИЯ"),
+                    id: "st-discovery",
+                    type: "station",
+                    artwork: "/assets/stations/discovery.png"
+                ),
+                ExploreHeroCard(
+                    index: 2,
+                    title: "24-bit Studio Masters Showcase",
+                    subtitle: "Bit-perfect USB playback through Chord Qutest",
+                    tag: "HI-RES REFERENCE",
+                    id: albums.first?.id ?? "demo-album-1",
+                    type: "album",
+                    artwork: "/assets/stations/jazz.png"
+                )
+            ]
+            let recGroups = [
+                PersonalRecommendationGroup(
+                    id: "rec-masters",
+                    title: AMRLocalization.pick(en: "Spatial & Hi-Res Picks", ru: "Эталонные Hi-Res записи"),
+                    contents: albums.map {
+                        RecommendationResource(id: $0.id, type: "albums", name: $0.name, subtitle: $0.artist, artworkUrl: $0.artwork)
+                    }
+                )
             ]
             return try .encoding(
                 ExploreFeedResponse(
-                    heroCards: [hero],
+                    heroCards: heroCards,
                     stations: stations,
                     hotTracks: demoTracks,
                     topSongs: demoTracks,
                     topAlbums: albums,
                     newReleases: albums,
                     recentlyPlayed: demoTracks,
-                    genres: genres,
-                    personalMixes: playlists
+                    heavyRotation: Array(demoTracks.prefix(4)),
+                    recommendedSimilar: Array(albums.reversed()),
+                    genres: ExploreGenre.defaultGenres,
+                    personalMixes: playlists,
+                    personalRecommendations: recGroups
                 ),
                 action: action
             )
 
         case "get_personal_mixes", "get_personal_recommendations":
             return try .encoding(PersonalMixesResponse(mixes: playlists, stations: stations), action: action)
+
+        case "get_tv_library_config":
+            return try .encoding(TVLibraryConfiguration(), action: action)
+
+        case "get_dlna_discovery_status":
+            return try .encoding(
+                DLNADiscoveryStatus(enabled: dlnaDiscoveryEnabled, discoveredCount: dlnaDiscoveryEnabled ? 1 : 0),
+                action: action
+            )
+
+        case "set_dlna_discovery":
+            if let en = params["enabled"]?.boolValue {
+                dlnaDiscoveryEnabled = en
+            } else {
+                dlnaDiscoveryEnabled.toggle()
+            }
+            return try .encoding(
+                DLNADiscoveryStatus(enabled: dlnaDiscoveryEnabled, discoveredCount: dlnaDiscoveryEnabled ? 1 : 0),
+                action: action
+            )
+
+        case "get_local_dmr_status":
+            return try .encoding(LocalDMRStatus(enabled: localDMREnabled), action: action)
+
+        case "set_local_dmr":
+            if let en = params["enabled"]?.boolValue {
+                localDMREnabled = en
+            } else {
+                localDMREnabled.toggle()
+            }
+            return try .encoding(LocalDMRStatus(enabled: localDMREnabled), action: action)
+
+        case "get_share_access_qr", "generate_share_access_qr":
+            return try .encoding(
+                ShareAccessQRPayload(
+                    shareURL: "http://192.168.1.42:8080/?invite=demo-guest-invite",
+                    baseURL: "http://192.168.1.42:8080",
+                    inviteToken: "demo-guest-invite",
+                    lanIP: "192.168.1.42",
+                    port: 8080
+                ),
+                action: action
+            )
+
+        case "get_motion_artwork":
+            return try .encoding(MotionArtworkResponse(motionURL: ""), action: action)
 
         case "get_audio_devices":
             return try .encoding(audioDevices, action: action)
@@ -742,8 +846,8 @@ public actor DemoAMRTransport: AMRTransportProtocol {
             return try .encoding(dspState, action: action)
 
         case "select_dsp_preset":
-            let presetName = params["name"]?.stringValue ?? params["id"]?.stringValue ?? "Bit-Perfect Passthrough"
-            if let matched = dspState.presets.first(where: { $0.name == presetName || $0.id == presetName }) {
+            let presetKey = params["preset_id"]?.stringValue ?? params["id"]?.stringValue ?? params["name"]?.stringValue ?? "builtin_passthrough"
+            if let matched = dspState.presets.first(where: { $0.id == presetKey || $0.name == presetKey }) {
                 dspState.activePresetId = matched.id
                 dspState.activePresetName = matched.name
                 dspState.activePresetSubtitle = matched.subtitle
@@ -776,6 +880,75 @@ public actor DemoAMRTransport: AMRTransportProtocol {
                let prof = roomState.profiles.first(where: { $0.id == pid }) {
                 roomState.activeProfileId = prof.id
                 roomState.activeProfile = prof
+                status.roomProfileName = prof.name
+            }
+            eventContinuation.yield(.roomAcousticUpdated(roomState))
+            return try .encoding(roomState, action: action)
+
+        case "start_room_test_signal":
+            roomState.isTestSignalPlaying = true
+            eventContinuation.yield(.roomAcousticUpdated(roomState))
+            return try .encoding(roomState, action: action)
+
+        case "stop_room_test_signal":
+            roomState.isTestSignalPlaying = false
+            eventContinuation.yield(.roomAcousticUpdated(roomState))
+            return try .encoding(roomState, action: action)
+
+        case "submit_room_measurement":
+            roomState.isTestSignalPlaying = false
+            let profName = params["name"]?.stringValue ?? "Listening Room (Demo)"
+            let rawBands = (params["bands_db"]?.arrayValue ?? []).compactMap(\.doubleValue)
+            let measured = rawBands.count == 31 ? rawBands : Array(repeating: 0.0, count: 31)
+            let target = RoomAcousticDSPAnalyzer.defaultHarmanTargetCurveDB()
+            let corrected = zip(measured, target).map { ($0 * 0.25) + ($1 * 0.75) }
+            let newProfile = RoomAcousticProfile(
+                id: "demo-room-\(UUID().uuidString.prefix(6))",
+                name: profName,
+                measuredOnDevice: params["device_name"]?.stringValue ?? "iPhone Mic",
+                bandsHz: RoomAcousticState.iso31BandsHz,
+                measuredResponseDB: measured,
+                targetCurveDB: target,
+                correctedResponseDB: corrected,
+                maxPeakDeviationDB: 6.2,
+                eqBands: [
+                    RoomEQBand(frequencyHz: 63, gainDB: -4.8, q: 3.2),
+                    RoomEQBand(frequencyHz: 160, gainDB: 2.1, q: 1.4),
+                    RoomEQBand(frequencyHz: 3150, gainDB: -1.6, q: 2.0)
+                ],
+                preampGainDB: -2.6
+            )
+            roomState.profiles.insert(newProfile, at: 0)
+            roomState.activeProfileId = newProfile.id
+            roomState.activeProfile = newProfile
+            roomState.enabled = true
+            status.roomCorrectionActive = true
+            status.roomProfileName = newProfile.name
+            recomputeBitPerfectState()
+            eventContinuation.yield(.roomAcousticUpdated(roomState))
+            eventContinuation.yield(.statusUpdated(status))
+            return try .encoding(roomState, action: action)
+
+        case "rename_room_profile":
+            let pid = params["profile_id"]?.stringValue ?? params["id"]?.stringValue ?? ""
+            let newName = params["name"]?.stringValue ?? ""
+            if let idx = roomState.profiles.firstIndex(where: { $0.id == pid }), !newName.isEmpty {
+                roomState.profiles[idx].name = newName
+                if roomState.activeProfileId == pid {
+                    roomState.activeProfile = roomState.profiles[idx]
+                    status.roomProfileName = newName
+                }
+            }
+            eventContinuation.yield(.roomAcousticUpdated(roomState))
+            return try .encoding(roomState, action: action)
+
+        case "delete_room_profile":
+            let pid = params["profile_id"]?.stringValue ?? params["id"]?.stringValue ?? ""
+            roomState.profiles.removeAll { $0.id == pid }
+            if roomState.activeProfileId == pid {
+                roomState.activeProfile = roomState.profiles.first
+                roomState.activeProfileId = roomState.profiles.first?.id
+                if roomState.profiles.isEmpty { roomState.enabled = false }
             }
             eventContinuation.yield(.roomAcousticUpdated(roomState))
             return try .encoding(roomState, action: action)
@@ -825,7 +998,18 @@ public actor DemoAMRTransport: AMRTransportProtocol {
         case "get_wled_settings":
             return try .encoding(wledSettings, action: action)
 
-        case "get_ai_curator_settings":
+        case "set_wled_settings":
+            if let en = params["enabled"]?.boolValue { wledSettings.enabled = en }
+            if let mode = params["mode"]?.stringValue { wledSettings.mode = mode }
+            if let br = params["brightness"]?.doubleValue { wledSettings.brightness = Int(br.rounded()) }
+            if let idle = params["idle_auto_off_seconds"]?.intValue { wledSettings.idleAutoOffSeconds = idle }
+            eventContinuation.yield(.wledUpdated(wledSettings))
+            return try .encoding(wledSettings, action: action)
+
+        case "get_ai_curator_settings", "refresh_ai_prompts":
+            if action == "refresh_ai_prompts" {
+                aiSettings.suggestions.shuffle()
+            }
             return try .encoding(aiSettings, action: action)
 
         case "get_spectral_analysis":
@@ -833,6 +1017,10 @@ public actor DemoAMRTransport: AMRTransportProtocol {
                 return try .encoding(spec, action: action)
             }
             return AMRRPCEnvelope(action: action)
+
+        case "get_spectral_rta":
+            let bands = nextDemoRTABands()
+            return try .encoding(bands, action: action)
 
         case "get_account_status":
             let acc = currentDemoAccountHealth()
@@ -986,22 +1174,39 @@ public actor DemoAMRTransport: AMRTransportProtocol {
             return try .encoding(status, action: action)
 
         case "add_playlist_to_library":
-            let name = (params["name"]?.stringValue ?? "AI Selection").trimmingCharacters(in: .whitespacesAndNewlines)
+            let isAlbum = params["is_album"]?.boolValue ?? false
+            let name = (params["name"]?.stringValue ?? (isAlbum ? "Saved Album" : "AI Selection")).trimmingCharacters(in: .whitespacesAndNewlines)
             let rawTracks = params["tracks"]?.arrayValue ?? []
-            if !name.isEmpty && !playlists.contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
-                let firstArt = rawTracks.first?.dictionaryValue?["artwork_url"]?.stringValue ?? "/assets/stations/personal.png"
+            if isAlbum {
+                let artist = params["artist"]?.stringValue ?? "Studio Artist"
+                let albumId = params["album_id"]?.stringValue ?? params["id"]?.stringValue ?? "demo-album-\(albums.count + 1)"
+                let art = params["artwork"]?.stringValue ?? rawTracks.first?.dictionaryValue?["artwork_url"]?.stringValue ?? "/assets/stations/jazz.png"
+                if !name.isEmpty && !albums.contains(where: { $0.id == albumId || $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+                    let newAlbum = AlbumInfo(
+                        id: albumId,
+                        name: name,
+                        artist: artist,
+                        artwork: art,
+                        trackCount: max(1, rawTracks.count)
+                    )
+                    albums.insert(newAlbum, at: 0)
+                    eventContinuation.yield(.albumsLoaded(albums))
+                }
+            } else if !name.isEmpty && !playlists.contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+                let firstArt = params["artwork"]?.stringValue ?? rawTracks.first?.dictionaryValue?["artwork_url"]?.stringValue ?? "/assets/stations/personal.png"
                 let newPlaylist = PlaylistInfo(
                     name: name,
                     trackCount: max(1, rawTracks.count),
                     artworkUrl: firstArt,
-                    id: "pl-custom-\(playlists.count + 1)",
-                    curatorName: "AI Curator",
+                    id: params["id"]?.stringValue ?? "pl-custom-\(playlists.count + 1)",
+                    curatorName: "AMR Library",
                     isLocal: true,
                     inLibrary: true
                 )
                 playlists.insert(newPlaylist, at: 0)
                 eventContinuation.yield(.playlistsLoaded(playlists))
             }
+            eventContinuation.yield(.libraryUpdated)
             return AMRRPCEnvelope(action: action, status: "ok", dataJSON: Data("{\"status\":\"ok\"}".utf8))
 
         case "toggle_ai_pin_prompt":
@@ -1087,8 +1292,8 @@ public actor DemoAMRTransport: AMRTransportProtocol {
             )
             return try .encoding(res, action: action)
 
-        case "play_playlist", "play_album", "play_station", "play_song":
-            if action == "play_station" {
+        case "play_playlist", "play_album", "play_station", "play_song", "play_cloud", "play_hero_card":
+            if action == "play_station" || (action == "play_hero_card" && params["type"]?.stringValue == "station") {
                 let stName = params["name"]?.stringValue ?? "Radio Station"
                 status.isRadio = true
                 status.playlist = stName
@@ -1129,6 +1334,26 @@ public actor DemoAMRTransport: AMRTransportProtocol {
         throw AMRTransportError.invalidURL
     }
 
+    public func postHTTPData(
+        pathAndQuery: String,
+        contentType: String,
+        additionalHeaders: [String: String],
+        body: Data
+    ) async throws -> Data {
+        if pathAndQuery.contains("/api/room-measurement/analyze") {
+            let env = try await request(
+                action: "submit_room_measurement",
+                params: [
+                    "name": .string("Uploaded Sweep (Demo)"),
+                    "bands_db": .array(Array(repeating: .double(0.0), count: 31))
+                ],
+                timeout: .seconds(5)
+            )
+            return env.dataJSON
+        }
+        throw AMRTransportError.invalidURL
+    }
+
     // MARK: - Internal Helpers & Loops
 
     private func recomputeBitPerfectState() {
@@ -1149,15 +1374,8 @@ public actor DemoAMRTransport: AMRTransportProtocol {
                 await self.advancePlaybackSecond()
             }
         }
-
         rtaTickerTask?.cancel()
-        rtaTickerTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(80))
-                guard !Task.isCancelled, let self else { return }
-                await self.emitRTAFrame()
-            }
-        }
+        rtaTickerTask = nil
     }
 
     private func advancePlaybackSecond() {
@@ -1173,17 +1391,18 @@ public actor DemoAMRTransport: AMRTransportProtocol {
         }
     }
 
-    private func emitRTAFrame() {
-        guard status.isPlaying else { return }
+    private func nextDemoRTABands() -> [Double] {
+        guard status.isPlaying else {
+            return Array(repeating: 0.05, count: 32)
+        }
         rtaTickCount += 1
         let phase = Double(rtaTickCount) * 0.28
-        let bands = (0..<32).map { idx -> Double in
+        return (0..<32).map { idx -> Double in
             let freqWeight = max(0.18, 1.0 - Double(idx) * 0.022)
             let wave = (sin(phase + Double(idx) * 0.42) + 1.0) * 0.5
             let ripple = (cos(phase * 1.7 + Double(idx) * 0.85) + 1.0) * 0.5
             return min(1.0, max(0.05, (wave * 0.6 + ripple * 0.4) * freqWeight))
         }
-        eventContinuation.yield(.spectralRTA(bands))
     }
 
     private func advanceTrack(delta: Int) {

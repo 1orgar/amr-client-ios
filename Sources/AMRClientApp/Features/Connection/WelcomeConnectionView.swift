@@ -141,7 +141,7 @@ public struct WelcomeConnectionView: View {
                 }
 
             VStack(spacing: 8) {
-                Text(verbatim: "AMR")
+                Text(verbatim: "AMR Client")
                     .font(.system(size: 34, weight: .bold, design: .rounded))
                     .foregroundStyle(OLEDTheme.primaryText)
 
@@ -310,8 +310,8 @@ public struct WelcomeConnectionView: View {
                     Text(
                         AMRLocalization.string(
                             "welcome.lan_denied",
-                            en: "Local Network access is turned off for AMR. Enable it in Settings or scan the Mac's QR code.",
-                            ru: "Доступ к локальной сети запрещён. Включите его в Настройках или отсканируйте QR-код на Mac."
+                            en: "Local Network access is turned off for AMR Client. Enable it in Settings or scan the Mac's QR code.",
+                            ru: "Доступ к локальной сети запрещён для AMR Client. Включите его в Настройках или отсканируйте QR-код на Mac."
                         )
                     )
                     .font(.footnote)
@@ -505,7 +505,7 @@ private struct AboutAndDemoSheet: View {
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
                 VStack(spacing: 8) {
-                    Text(verbatim: "AMR — Audio & Music Remote")
+                    Text(verbatim: "AMR Client")
                         .font(.headline)
                     Text(
                         AMRLocalization.string(
@@ -523,8 +523,8 @@ private struct AboutAndDemoSheet: View {
                     Text(
                         AMRLocalization.string(
                             "about.demo_caption",
-                            en: "No Mac nearby right now? Launch the interactive Demo Mode with simulated Studio Mac, USB DAC, 31-band RTA, and sample playlists.",
-                            ru: "Нет Mac под рукой? Запустите интерактивный Демо-режим с симуляцией Studio Mac, USB ЦАП, RTA и тестовыми плейлистами."
+                            en: "No Mac nearby right now? Launch the interactive Demo Mode with simulated Studio Mac, USB DAC, 32-band RTA, and sample playlists.",
+                            ru: "Нет Mac под рукой? Запустите интерактивный Демо-режим с симуляцией Studio Mac, USB ЦАП, 32-полосным RTA и тестовыми плейлистами."
                         )
                     )
                     .font(.caption)
@@ -556,7 +556,7 @@ private struct AboutAndDemoSheet: View {
                 Spacer()
             }
             .padding(22)
-            .navigationTitle(AMRLocalization.string("about.title", en: "About AMR", ru: "О приложении"))
+            .navigationTitle(AMRLocalization.string("about.title", en: "About AMR Client", ru: "О приложении"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

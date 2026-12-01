@@ -3,6 +3,7 @@ import SwiftUI
 
 /// Detailed Album view pushed when tapping an album from Home, Library, Artist Detail, Search, or Track Actions.
 public struct AlbumDetailView: View {
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.openInlineBooklet) private var openInlineBooklet
     @Bindable var session: AMRSessionStore
     public let album: AlbumInfo
@@ -16,6 +17,7 @@ public struct AlbumDetailView: View {
     @State private var activeSelectedAlbum: AlbumInfo?
     @State private var booklet: BookletInfo?
     @State private var showBooklet = false
+    @State private var showRemoveAlbumConfirm = false
 
     public init(
         session: AMRSessionStore,
@@ -39,6 +41,14 @@ public struct AlbumDetailView: View {
 
     private var tracks: [TrackInfo] {
         detail?.tracks ?? album.tracks ?? []
+    }
+
+    private var isSavedInLibrary: Bool {
+        session.isAlbumInLibrary(activeAlbum)
+    }
+
+    private var canModifyLibrary: Bool {
+        session.deviceAuth?.allowLibraryModification ?? true
     }
 
     private var showPartialLibraryBanner: Bool {
@@ -149,6 +159,19 @@ public struct AlbumDetailView: View {
                 onLaunchSonicBridge: onLaunchSonicBridge
             )
         }
+        .confirmationDialog(
+            AMRLocalization.format("album.confirm_delete", en: "Remove album “%@” from your Music Library?", ru: "Удалить альбом «%@» из медиатеки Music?", activeAlbum.name),
+            isPresented: $showRemoveAlbumConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(AMRLocalization.string("album.remove_btn", en: "Remove Album", ru: "Удалить альбом"), role: .destructive) {
+                Task {
+                    await session.removeAlbumFromLibrary(activeAlbum)
+                    dismiss()
+                }
+            }
+            Button(AMRLocalization.string("common.cancel", en: "Cancel", ru: "Отмена"), role: .cancel) {}
+        }
         .sheet(item: $actionTrack) { track in
             TrackActionsSheetView(
                 session: session,
@@ -158,7 +181,7 @@ public struct AlbumDetailView: View {
             )
         }
         .sheet(isPresented: $showBooklet) {
-            BookletSheetView(booklet: booklet, transport: session.currentTransport)
+            BookletSheetView(booklet: booklet, transport: session.currentTransport, session: session)
         }
     }
 
@@ -192,7 +215,7 @@ public struct AlbumDetailView: View {
                             .lineLimit(2)
                     }
 
-                    if sourceOverride == "catalog" && activeAlbum.inLibrary == true {
+                    if isSavedInLibrary {
                         Label(
                             AMRLocalization.string("album.in_library", en: "In Library", ru: "В медиатеке"),
                             systemImage: "checkmark.circle.fill"
@@ -204,7 +227,7 @@ public struct AlbumDetailView: View {
                 }
             }
 
-            HStack(spacing: 10) {
+            WrappingPillsLayout(spacing: 8) {
                 Button {
                     HapticsManager.transportAction()
                     Task {
@@ -240,6 +263,37 @@ public struct AlbumDetailView: View {
                 .buttonStyle(.bordered)
                 .tint(OLEDTheme.primaryText)
 
+                if canModifyLibrary {
+                    if !isSavedInLibrary || activeAlbum.isCompleteInLibrary == false {
+                        Button {
+                            HapticsManager.tap()
+                            Task { await session.addAlbumToLibrary(activeAlbum, tracks: tracks) }
+                        } label: {
+                            Label(
+                                AMRLocalization.string("album.add_lib", en: "Add", ru: "В медиатеку"),
+                                systemImage: "plus"
+                            )
+                            .font(.subheadline.weight(.semibold))
+                            .singleLineNoWrap(fixedHorizontal: true)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(OLEDTheme.emerald)
+                    }
+
+                    if isSavedInLibrary {
+                        Button(role: .destructive) {
+                            HapticsManager.tap()
+                            showRemoveAlbumConfirm = true
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(OLEDTheme.crimsonLive)
+                        .accessibilityLabel(AMRLocalization.string("album.remove_btn", en: "Remove Album", ru: "Удалить альбом"))
+                    }
+                }
+
                 if let booklet, booklet.isAvailable {
                     Button {
                         HapticsManager.tap()
@@ -256,8 +310,6 @@ public struct AlbumDetailView: View {
                     .buttonStyle(.bordered)
                     .tint(OLEDTheme.primaryText)
                 }
-
-                Spacer(minLength: 0)
             }
         }
         .padding(16)
@@ -350,6 +402,7 @@ public struct AlbumDetailView: View {
                 ForEach(Array(tracks.enumerated()), id: \.offset) { idx, track in
                     let isPlayingCurrent = session.playerStatus.track?.name == track.name
                         && session.playerStatus.track?.artist == track.artist
+                    let savedTrack = session.isTrackInLibrary(track)
                     HStack(spacing: 12) {
                         Text(String(format: "%02d", idx + 1))
                             .font(.caption.monospacedDigit().weight(.semibold))
@@ -368,10 +421,17 @@ public struct AlbumDetailView: View {
                             }
                         } label: {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(track.name)
-                                    .font(.subheadline.weight(isPlayingCurrent ? .bold : .medium))
-                                    .foregroundStyle(OLEDTheme.primaryText)
-                                    .lineLimit(1)
+                                HStack(spacing: 5) {
+                                    Text(track.name)
+                                        .font(.subheadline.weight(isPlayingCurrent ? .bold : .medium))
+                                        .foregroundStyle(OLEDTheme.primaryText)
+                                        .lineLimit(1)
+                                    if activeSource != "library" && savedTrack {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(OLEDTheme.emerald)
+                                    }
+                                }
                                 Text(track.artist)
                                     .font(.caption)
                                     .foregroundStyle(isPlayingCurrent ? OLEDTheme.emerald : OLEDTheme.secondaryText)

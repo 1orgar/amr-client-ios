@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>AMR Remote</string>
+	<string>AMR Client</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -13,7 +13,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>$(PRODUCT_NAME)</string>
+	<string>AMR Client</string>
 	<key>CFBundlePackageType</key>
 	<string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
 	<key>CFBundleShortVersionString</key>
@@ -50,11 +50,13 @@
 		<string>_amr._tcp</string>
 	</array>
 	<key>NSAppleMusicUsageDescription</key>
-	<string>AMR uses Apple Music authorization to connect your Cloud Catalog account with AMR on Mac for personalized stations, mixes, and library sync.</string>
+	<string>AMR Client uses Apple Music authorization to connect your Cloud Catalog account with AMR on Mac for personalized stations, mixes, and library sync.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>AMR uses the camera to scan QR invite codes from your Mac running Audio &amp; Music Remote.</string>
+	<string>AMR Client uses the camera to scan QR invite codes from your Mac running Audio &amp; Music Remote.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>AMR Client uses the microphone only when you start Room Auto-PEQ acoustic calibration to measure your listening room&apos;s frequency response.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>AMR scans your local Wi-Fi network to discover and connect to Macs running Audio &amp; Music Remote.</string>
+	<string>AMR Client scans your local Wi-Fi network to discover and connect to Macs running Audio &amp; Music Remote.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>UIUserInterfaceStyle</key>

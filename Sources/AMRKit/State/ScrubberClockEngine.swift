@@ -10,6 +10,9 @@ public struct ScrubberClockEngine: Sendable, Equatable {
     public private(set) var isScrubbing: Bool = false
     public private(set) var scrubTargetPosition: Double?
 
+    private var seekGraceTarget: Double?
+    private var seekGraceUntil: Date?
+
     public init() {}
 
     /// Synchronizes local PLL clock with authoritative server player state.
@@ -24,18 +27,43 @@ public struct ScrubberClockEngine: Sendable, Equatable {
         let clampedPosition = max(0, min(clampedDuration > 0 ? clampedDuration : position, position))
         self.duration = clampedDuration
 
+        let playStateChanged = (self.isPlaying != isPlaying)
+        self.isPlaying = isPlaying
+
+        if trackChanged {
+            seekGraceTarget = nil
+            seekGraceUntil = nil
+        }
+
         if isScrubbing {
             return
+        }
+
+        if let graceUntil = seekGraceUntil, let graceTarget = seekGraceTarget {
+            if now < graceUntil {
+                if abs(clampedPosition - graceTarget) <= 1.5 {
+                    seekGraceTarget = nil
+                    seekGraceUntil = nil
+                } else {
+                    if playStateChanged {
+                        self.anchorPosition = self.position(at: now)
+                        self.anchorDate = now
+                    }
+                    return
+                }
+            } else {
+                seekGraceTarget = nil
+                seekGraceUntil = nil
+            }
         }
 
         let currentInterpolated = self.position(at: now)
         let drift = abs(currentInterpolated - clampedPosition)
 
-        if trackChanged || self.isPlaying != isPlaying || drift >= 0.85 || clampedPosition < 1.0 {
+        if trackChanged || playStateChanged || drift >= 0.85 || clampedPosition < 1.0 {
             self.anchorPosition = clampedPosition
             self.anchorDate = now
         }
-        self.isPlaying = isPlaying
     }
 
     public mutating func beginScrubbing(at position: Double? = nil, now: Date = Date()) {
@@ -55,6 +83,8 @@ public struct ScrubberClockEngine: Sendable, Equatable {
         scrubTargetPosition = nil
         anchorPosition = clamped
         anchorDate = now
+        seekGraceTarget = clamped
+        seekGraceUntil = now.addingTimeInterval(1.25)
     }
 
     public mutating func cancelScrubbing() {
@@ -69,6 +99,8 @@ public struct ScrubberClockEngine: Sendable, Equatable {
         isPlaying = false
         isScrubbing = false
         scrubTargetPosition = nil
+        seekGraceTarget = nil
+        seekGraceUntil = nil
     }
 
     /// Computes instantaneous track position in seconds for the given wall-clock instant.

@@ -5,6 +5,7 @@ import SwiftUI
 /// shows the artist's albums and songs in the user's Library, Play/Shuffle controls,
 /// plus an explicit Artist Radio button instead of launching radio directly from the Library list.
 public struct ArtistDetailView: View {
+    @Environment(\.dismiss) private var dismiss
     @Bindable var session: AMRSessionStore
     public let artist: ArtistInfo
     public var onLaunchSonicBridge: ((String) -> Void)?
@@ -13,6 +14,7 @@ public struct ArtistDetailView: View {
     @State private var isLoading = true
     @State private var selectedAlbum: AlbumInfo?
     @State private var actionTrack: TrackInfo?
+    @State private var showRemoveArtistConfirm = false
 
     public init(
         session: AMRSessionStore,
@@ -127,6 +129,19 @@ public struct ArtistDetailView: View {
                 onLaunchSonicBridge: onLaunchSonicBridge
             )
         }
+        .confirmationDialog(
+            AMRLocalization.format("artist.confirm_delete", en: "Remove all tracks by “%@” from your Music Library?", ru: "Удалить все треки «%@» из медиатеки Music?", displayName),
+            isPresented: $showRemoveArtistConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(AMRLocalization.string("artist.remove_btn", en: "Remove Artist", ru: "Удалить артиста"), role: .destructive) {
+                Task {
+                    await session.removeArtistFromLibrary(artist: displayName, id: artist.id)
+                    dismiss()
+                }
+            }
+            Button(AMRLocalization.string("common.cancel", en: "Cancel", ru: "Отмена"), role: .cancel) {}
+        }
     }
 
     private var headerCard: some View {
@@ -223,6 +238,19 @@ public struct ArtistDetailView: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(OLEDTheme.cyanICE)
+
+                if (session.deviceAuth?.allowLibraryModification ?? true) && (!albums.isEmpty || !songs.isEmpty) {
+                    Button(role: .destructive) {
+                        HapticsManager.tap()
+                        showRemoveArtistConfirm = true
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(OLEDTheme.crimsonLive)
+                    .accessibilityLabel(AMRLocalization.string("artist.remove_btn", en: "Remove Artist", ru: "Удалить артиста"))
+                }
 
                 Spacer(minLength: 0)
             }

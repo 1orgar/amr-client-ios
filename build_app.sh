@@ -61,7 +61,7 @@ for d in data.get("result", {}).get("devices", []):
 
 if mode == "list":
     if not devices:
-        print("Не найдено сопряжённых физических iPhone/iPad.")
+        print("No paired physical iPhone/iPad devices found.")
         sys.exit(0)
     for dev in devices:
         print(
@@ -84,26 +84,26 @@ if matches:
     d = matches[0]
     if d["state"] != "connected":
         sys.stderr.write(
-            f"❌ Устройство '{d['name']}' ({d['udid']}) сейчас недоступно (state={d['state']}).\n"
-            "Подключите iPhone по USB или разблокируйте его в одной Wi-Fi сети с Mac.\n"
+            f"❌ Device '{d['name']}' ({d['udid']}) is currently unreachable (state={d['state']}).\n"
+            "Connect your iPhone/iPad via USB or unlock it on the same Wi-Fi network as your Mac.\n"
         )
         sys.exit(2)
     if d["dev_mode"] == "disabled":
         sys.stderr.write(
-            f"❌ На устройстве '{d['name']}' ({d['udid']}, iOS {d['os']}) выключен Режим разработчика (Developer Mode).\n"
-            "На iPhone откройте: Настройки → Конфиденциальность и безопасность → Режим разработчика → Вкл, "
-            "перезагрузите iPhone и подтвердите включение код-паролем.\n"
+            f"❌ Developer Mode is disabled on '{d['name']}' ({d['udid']}, iOS {d['os']}).\n"
+            "On iPhone/iPad open: Settings → Privacy & Security → Developer Mode → On, "
+            "restart the device, and confirm with your passcode.\n"
         )
         sys.exit(2)
     print(f"{d['udid']}\t{d['name']}\t{d['os']}")
     sys.exit(0)
 
-sys.stderr.write("❌ Не найден подключённый физический iPhone/iPad.\n")
+sys.stderr.write("❌ No connected physical iPhone/iPad found.\n")
 if devices:
-    sys.stderr.write("Известные сопряжённые устройства:\n")
+    sys.stderr.write("Known paired devices:\n")
     for dev in devices:
         sys.stderr.write(f"  • {dev['name']} (iOS {dev['os']}, state={dev['state']}, UDID={dev['udid']})\n")
-sys.stderr.write("Подключите iPhone кабелем USB-C/Lightning, разблокируйте экран и нажмите «Доверять этому компьютеру».\n")
+sys.stderr.write("Connect your iPhone/iPad via USB-C/Lightning, unlock the screen, and tap 'Trust This Computer'.\n")
 sys.exit(2)
 PY
 }
@@ -173,6 +173,20 @@ case "$ACTION" in
     APP_PATH="$(build_for_device "generic/platform=iOS")"
     echo "✅ Signed device build ready: ${APP_PATH}"
     ;;
+  archive)
+    ARCHIVE_PATH="${SCRIPT_DIR}/build/AMRClient.xcarchive"
+    mkdir -p "${SCRIPT_DIR}/build"
+    echo "📦 Archiving AMRClientApp (Release) to ${ARCHIVE_PATH}..."
+    xcodebuild \
+      -project AMRClient.xcodeproj \
+      -scheme AMRClientApp \
+      -configuration Release \
+      -destination "generic/platform=iOS" \
+      -archivePath "$ARCHIVE_PATH" \
+      -allowProvisioningUpdates \
+      archive
+    echo "✅ Archive ready: ${ARCHIVE_PATH} (open in Xcode Organizer to Distribute to App Store Connect)"
+    ;;
   install|deploy|run)
     DEVICE_LINE="$(find_physical_devices pick "$DEVICE_QUERY")"
     DEVICE_UDID="$(printf '%s' "$DEVICE_LINE" | cut -f1)"
@@ -191,7 +205,7 @@ case "$ACTION" in
     fi
     ;;
   *)
-    echo "Usage: $0 [build|test|all|devices|device|install|run] [device-udid-or-name]"
+    echo "Usage: $0 [build|test|all|devices|device|archive|install|run] [device-udid-or-name]"
     exit 1
     ;;
 esac

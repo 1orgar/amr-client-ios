@@ -174,3 +174,29 @@ public struct SpectralRTAView: View {
         return LinearGradient(colors: [top, bottom], startPoint: .top, endPoint: .bottom)
     }
 }
+
+private struct ObserveSpectralRTAModifier: ViewModifier {
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var consumerId = UUID()
+    let session: AMRSessionStore
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                session.setRTAConsumerActive(id: consumerId, active: scenePhase == .active)
+            }
+            .onDisappear {
+                session.setRTAConsumerActive(id: consumerId, active: false)
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                session.setRTAConsumerActive(id: consumerId, active: newPhase == .active)
+            }
+    }
+}
+
+public extension View {
+    /// Activates live `get_spectral_rta` polling on `AMRSessionStore` strictly while this view is visible and active.
+    func amrObserveSpectralRTA(session: AMRSessionStore) -> some View {
+        modifier(ObserveSpectralRTAModifier(session: session))
+    }
+}

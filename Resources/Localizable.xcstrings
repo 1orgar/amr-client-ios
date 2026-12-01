@@ -7,13 +7,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "No Mac nearby right now? Launch the interactive Demo Mode with simulated Studio Mac, USB DAC, 31-band RTA, and sample playlists."
+            "value": "No Mac nearby right now? Launch the interactive Demo Mode with simulated Studio Mac, USB DAC, 32-band RTA, and sample playlists."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Нет Mac под рукой? Запустите интерактивный Демо-режим с симуляцией Studio Mac, USB ЦАП, RTA и тестовыми плейлистами."
+            "value": "Нет Mac под рукой? Запустите интерактивный Демо-режим с симуляцией Studio Mac, USB ЦАП, 32-полосным RTA и тестовыми плейлистами."
           }
         }
       }
@@ -41,7 +41,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "About AMR"
+            "value": "About AMR Client"
           }
         },
         "ru": {
@@ -3350,6 +3350,40 @@
         }
       }
     },
+    "signal.banner.bitperfect": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bit-Perfect Verified"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bit-Perfect подтверждён"
+          }
+        }
+      }
+    },
+    "signal.banner.dsp": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "64-Bit Studio Processing Active"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Активна 64-битная студийная обработка"
+          }
+        }
+      }
+    },
     "signal.buffer": {
       "extractionState": "manual",
       "localizations": {
@@ -3482,6 +3516,57 @@
           "stringUnit": {
             "state": "translated",
             "value": "Пресет DSP"
+          }
+        }
+      }
+    },
+    "signal.lufs.integrated": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Integrated"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Интегральная"
+          }
+        }
+      }
+    },
+    "signal.lufs.short_term": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Short-Term (3s)"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Краткосрочн. (3с)"
+          }
+        }
+      }
+    },
+    "signal.lufs.true_peak": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "True Peak (4x)"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Истинный пик (4x)"
           }
         }
       }
@@ -3707,6 +3792,74 @@
         }
       }
     },
+    "signal.source.local_or_am": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Music Library"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Медиатека Music"
+          }
+        }
+      }
+    },
+    "signal.spectral.badge_check": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CHECK"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ПРОВЕРКА"
+          }
+        }
+      }
+    },
+    "signal.spectral.badge_true": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "TRUE HI-RES"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "TRUE HI-RES"
+          }
+        }
+      }
+    },
+    "signal.spectral.default_verdict": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verified True Hi-Res"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Подлинный Hi-Res"
+          }
+        }
+      }
+    },
     "signal.spectral.header": {
       "extractionState": "manual",
       "localizations": {
@@ -3849,13 +4002,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Lock Screen Controls"
+            "value": "Lock Screen & Dynamic Island"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Управление на экране блокировки"
+            "value": "Экран блокировки и Dynamic Island"
           }
         }
       }
@@ -3866,13 +4019,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Show Now Playing on Lock Screen and Control Center."
+            "value": "Show live track & Hi-Res telemetry via Live Activities."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Отображать плеер на заблокированном экране и в Пункте управления."
+            "value": "Отображать текущий трек и качество в Live Activities на экране блокировки."
           }
         }
       }
@@ -4540,6 +4693,40 @@
         }
       }
     },
+    "tv.queue.paused": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PAUSED"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ПАУЗА"
+          }
+        }
+      }
+    },
+    "tv.queue.playing": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PLAYING"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ИГРАЕТ"
+          }
+        }
+      }
+    },
     "tv.standby": {
       "extractionState": "manual",
       "localizations": {
@@ -4682,13 +4869,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Local Network access is turned off for AMR. Enable it in Settings or scan the Mac's QR code."
+            "value": "Local Network access is turned off for AMR Client. Enable it in Settings or scan the Mac's QR code."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Доступ к локальной сети запрещён. Включите его в Настройках или отсканируйте QR-код на Mac."
+            "value": "Доступ к локальной сети запрещён для AMR Client. Включите его в Настройках или отсканируйте QR-код на Mac."
           }
         }
       }

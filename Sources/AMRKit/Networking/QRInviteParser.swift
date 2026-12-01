@@ -96,6 +96,21 @@ public enum QRInviteParseError: Error, LocalizedError, Sendable, Equatable {
 /// Parses LAN QR codes (`http://ip:port/?invite=...`), deep links (`amr://connect?...`),
 /// bare IP/hostname strings, and future Cloud Relay invite URLs (`#s=...&i=...&k=...`).
 public enum QRInviteParser {
+    /// Returns `true` when the raw input string contains an explicit port (e.g. `192.168.1.5:9090`, `[fe80::1]:9090`, or `http://host:9090`).
+    public static func hasExplicitPort(in rawInput: String) -> Bool {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.contains("://"), let comp = URLComponents(string: trimmed) {
+            if comp.port != nil { return true }
+            if comp.queryItems?.first(where: { $0.name == "port" })?.value != nil { return true }
+            return false
+        }
+        if !trimmed.hasPrefix("[") && ParsedQRInvite.isIPAddressLiteral(trimmed) {
+            return false
+        }
+        return URLComponents(string: "http://\(trimmed)")?.port != nil
+    }
+
     public static func parse(_ rawInput: String) throws -> ParsedQRInvite {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {

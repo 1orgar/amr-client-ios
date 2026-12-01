@@ -2,7 +2,7 @@ import AMRKit
 import SwiftUI
 
 /// Pure `#000000` OLED Home Feed content reused across iPhone Portrait Tab, iPad Portrait Tab,
-/// and iPad Landscape right workspace pane.
+/// and iPad Landscape right workspace pane — rendering full `ExploreFeedResponse` shelves matching Web PWA.
 public struct HomeFeedContentView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Bindable var session: AMRSessionStore
@@ -12,9 +12,24 @@ public struct HomeFeedContentView: View {
     private var isWide: Bool { horizontalSizeClass == .regular }
     public var onOpenNowPlaying: () -> Void
     public var onLaunchSonicBridge: (String) -> Void
+    public var onSelectGenreQuery: ((String) -> Void)?
+
+    private struct AlbumGridDestination: Identifiable, Hashable {
+        let id = UUID()
+        let title: String
+        let albums: [AlbumInfo]
+    }
+
+    private struct PlaylistGridDestination: Identifiable, Hashable {
+        let id = UUID()
+        let title: String
+        let playlists: [PlaylistInfo]
+    }
 
     @State private var selectedAlbum: AlbumInfo?
     @State private var selectedPlaylist: PlaylistInfo?
+    @State private var albumGridDest: AlbumGridDestination?
+    @State private var playlistGridDest: PlaylistGridDestination?
     @State private var actionTrack: TrackInfo?
     @State private var aiWaveResult: AICurateResult?
     @State private var showSystemInfoSheet = false
@@ -24,18 +39,31 @@ public struct HomeFeedContentView: View {
         showEmbeddedPlayerCard: Bool = true,
         showBrandHeaderLogo: Bool = true,
         onOpenNowPlaying: @escaping () -> Void,
-        onLaunchSonicBridge: @escaping (String) -> Void
+        onLaunchSonicBridge: @escaping (String) -> Void,
+        onSelectGenreQuery: ((String) -> Void)? = nil
     ) {
         self.session = session
         self.showEmbeddedPlayerCard = showEmbeddedPlayerCard
         self.showBrandHeaderLogo = showBrandHeaderLogo
         self.onOpenNowPlaying = onOpenNowPlaying
         self.onLaunchSonicBridge = onLaunchSonicBridge
+        self.onSelectGenreQuery = onSelectGenreQuery
+    }
+
+    private var mergedStations: [StationInfo] {
+        let feedStations = session.exploreFeed?.stations ?? []
+        if !session.stations.isEmpty { return session.stations }
+        return feedStations
+    }
+
+    private var resolvedGenres: [ExploreGenre] {
+        let feedGenres = session.exploreFeed?.genres ?? []
+        return feedGenres.isEmpty ? ExploreGenre.defaultGenres : feedGenres
     }
 
     public var body: some View {
         ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: 26) {
                 HStack(alignment: .center, spacing: 12) {
                     Text(AMRLocalization.string("tab.home", en: "Home", ru: "Главная"))
                         .font(.system(size: isWide ? 34 : 36, weight: .bold))
@@ -51,32 +79,143 @@ public struct HomeFeedContentView: View {
                 }
                 .padding(.top, 4)
 
+                if !session.isCloudCatalogAuthorized, !session.isDemoMode {
+                    accountSyncPromptCard
+                }
+
+                if let heroes = session.exploreFeed?.heroCards, !heroes.isEmpty {
+                    heroCardsCarousel(heroes)
+                }
+
                 aiAndRadioQuickSection
 
-                if !session.stations.isEmpty {
+                if let personalMixes = session.exploreFeed?.personalMixes, !personalMixes.isEmpty {
+                    playlistShelfSection(
+                        title: AMRLocalization.string("home.personal_mixes", en: "Made for You", ru: "Для вас • Миксы"),
+                        items: personalMixes
+                    )
+                }
+
+                if !mergedStations.isEmpty {
                     stationsGridSection
                 }
 
-                if !session.recentAlbums.isEmpty || !session.albums.isEmpty {
-                    albumsCarouselSection
+                if let newReleases = session.exploreFeed?.newReleases, !newReleases.isEmpty {
+                    albumShelfSection(
+                        title: AMRLocalization.string("home.new_releases", en: "New Releases", ru: "Новинки"),
+                        items: newReleases
+                    )
+                }
+
+                if let recGroups = session.exploreFeed?.personalRecommendations, !recGroups.isEmpty {
+                    ForEach(recGroups) { group in
+                        if !group.contents.isEmpty {
+                            recommendationGroupSection(group)
+                        }
+                    }
+                }
+
+                if let heavy = session.exploreFeed?.heavyRotation, !heavy.isEmpty {
+                    trackShelfSection(
+                        title: AMRLocalization.string("home.heavy_rotation", en: "Heavy Rotation", ru: "Сейчас на повторе"),
+                        tracks: heavy
+                    )
+                }
+
+                if let recentPlayed = session.exploreFeed?.recentlyPlayed, !recentPlayed.isEmpty {
+                    trackShelfSection(
+                        title: AMRLocalization.string("home.recently_played", en: "Recently Played", ru: "Вы недавно слушали"),
+                        tracks: recentPlayed
+                    )
+                }
+
+                if let topAlbums = session.exploreFeed?.topAlbums, !topAlbums.isEmpty {
+                    albumShelfSection(
+                        title: AMRLocalization.string("home.top_albums", en: "Top Albums", ru: "Топ-альбомы"),
+                        items: topAlbums
+                    )
+                }
+
+                if let similar = session.exploreFeed?.recommendedSimilar, !similar.isEmpty {
+                    albumShelfSection(
+                        title: AMRLocalization.string("home.recommended_similar", en: "Similar to Your Library", ru: "Похожие рекомендации"),
+                        items: similar
+                    )
+                }
+
+                let libAlbums = session.recentAlbums.isEmpty ? session.albums : session.recentAlbums
+                if !libAlbums.isEmpty {
+                    albumShelfSection(
+                        title: AMRLocalization.string("home.recent_albums", en: "Library Albums", ru: "Альбомы медиатеки"),
+                        items: libAlbums
+                    )
                 }
 
                 if !session.playlists.isEmpty {
-                    playlistsCarouselSection
+                    playlistShelfSection(
+                        title: AMRLocalization.string("tab.playlists", en: "Playlists", ru: "Плейлисты"),
+                        items: session.playlists
+                    )
                 }
+
+                genresGridSection
             }
             .padding(.horizontal, isWide ? 20 : 16)
             .padding(.top, isWide ? 16 : 10)
             .padding(.bottom, 24)
         }
+        .refreshable {
+            await session.refreshExploreFeed()
+            await session.refreshLibrarySections(force: true)
+        }
         .amrTabBarScrollClearance(extra: 8)
         .background(AmbientBackdropView(ambientRGB: session.ambientRGB, style: .minimalHeader, intensity: 0.30))
         .toolbar(.hidden, for: .navigationBar)
         .navigationDestination(item: $selectedAlbum) { album in
-            AlbumDetailView(session: session, album: album)
+            AlbumDetailView(session: session, album: album, onLaunchSonicBridge: onLaunchSonicBridge)
         }
         .navigationDestination(item: $selectedPlaylist) { playlist in
             PlaylistDetailView(session: session, playlist: playlist, onNavigateToAlbum: { selectedAlbum = $0 }, onLaunchSonicBridge: onLaunchSonicBridge)
+        }
+        .navigationDestination(item: $albumGridDest) { dest in
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: isWide ? 160 : 140, maximum: 200), spacing: 14)], spacing: 18) {
+                    ForEach(dest.albums) { album in
+                        Button {
+                            HapticsManager.tap()
+                            selectedAlbum = album
+                        } label: {
+                            AlbumGridCard(album: album, transport: session.currentTransport, cardWidth: nil, isWideTypography: isWide)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(16)
+            }
+            .amrTabBarScrollClearance(extra: 16)
+            .background(OLEDTheme.canvasBackground.ignoresSafeArea())
+            .navigationTitle(dest.title)
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .navigationDestination(item: $playlistGridDest) { dest in
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: isWide ? 160 : 140, maximum: 200), spacing: 14)], spacing: 18) {
+                    ForEach(dest.playlists, id: \.stableId) { pl in
+                        Button {
+                            HapticsManager.tap()
+                            selectedPlaylist = pl
+                        } label: {
+                            PlaylistGridCard(playlist: pl, transport: session.currentTransport, cardWidth: nil, isWideTypography: isWide)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(16)
+            }
+            .amrTabBarScrollClearance(extra: 16)
+            .background(OLEDTheme.canvasBackground.ignoresSafeArea())
+            .navigationTitle(dest.title)
+            .navigationBarTitleDisplayMode(.inline)
         }
         .sheet(item: $actionTrack) { track in
             TrackActionsSheetView(
@@ -97,6 +236,147 @@ public struct HomeFeedContentView: View {
         }
     }
 
+    private var accountSyncPromptCard: some View {
+        Button {
+            HapticsManager.tap()
+            showSystemInfoSheet = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "apple.logo")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(OLEDTheme.crimsonLive)
+                    .frame(width: 38, height: 38)
+                    .background(OLEDTheme.crimsonLive.opacity(0.14), in: Circle())
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(AMRLocalization.string("home.account.title", en: "Connect Apple Music Cloud Catalog", ru: "Подключите Облачный каталог Apple Music"))
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(OLEDTheme.primaryText)
+                    Text(AMRLocalization.string("home.account.sub", en: "Unlock Personal Station, Discovery mixes & recommendations", ru: "Откройте Мою станцию, персональные миксы и рекомендации"))
+                        .font(.caption)
+                        .foregroundStyle(OLEDTheme.secondaryText)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.bold())
+                    .foregroundStyle(OLEDTheme.tertiaryText)
+            }
+            .padding(14)
+            .background(OLEDTheme.surfaceCard, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(OLEDTheme.crimsonLive.opacity(0.32), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func heroCardsCarousel(_ cards: [ExploreHeroCard]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(AMRLocalization.string("home.top_picks", en: "Top Picks for You", ru: "Главные подборки"))
+                .font(.system(size: isWide ? 21 : 22, weight: .bold))
+                .foregroundStyle(OLEDTheme.primaryText)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 14) {
+                    ForEach(cards) { card in
+                        Button {
+                            HapticsManager.transportAction()
+                            Task { await session.playHeroCard(card) }
+                        } label: {
+                            heroPlaqueCard(card)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    private func heroPlaqueCard(_ card: ExploreHeroCard) -> some View {
+        let cardWidth: CGFloat = isWide ? 268 : 232
+        let cardHeight: CGFloat = isWide ? 324 : 284
+        let accentGradient: [Color] = {
+            let low = (card.title + " " + card.id).lowercased()
+            if low.contains("discovery") || low.contains("открытий") {
+                return [Color(red: 0.14, green: 0.42, blue: 0.96), Color(red: 0.36, green: 0.14, blue: 0.72)]
+            }
+            if low.contains("personal") || low.contains("station") || low.contains("станция") {
+                return [OLEDTheme.crimsonLive, Color(red: 0.58, green: 0.10, blue: 0.32)]
+            }
+            if low.contains("chill") || low.contains("чилл") {
+                return [Color(red: 0.08, green: 0.58, blue: 0.68), Color(red: 0.10, green: 0.22, blue: 0.48)]
+            }
+            return [OLEDTheme.brandPurple, Color(red: 0.18, green: 0.14, blue: 0.36)]
+        }()
+
+        return ZStack(alignment: .bottomLeading) {
+            if !card.artwork.isEmpty {
+                ArtworkImageView(
+                    artworkPath: card.artwork,
+                    transport: session.currentTransport,
+                    cornerRadius: 20,
+                    fallbackSymbol: "waveform.circle.fill"
+                )
+                .frame(width: cardWidth, height: cardHeight)
+                .clipped()
+            } else {
+                LinearGradient(colors: accentGradient, startPoint: .topLeading, endPoint: .bottomTrailing)
+                    .frame(width: cardWidth, height: cardHeight)
+            }
+
+            LinearGradient(
+                colors: [
+                    Color.black.opacity(0.08),
+                    accentGradient[0].opacity(0.35),
+                    Color.black.opacity(0.92)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    if !card.tag.isEmpty {
+                        Text(card.tag.uppercased())
+                            .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
+                    Spacer()
+                    Image(systemName: "play.circle.fill")
+                        .font(.system(size: 30))
+                        .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
+                }
+
+                Spacer()
+
+                Text(card.title)
+                    .font(.system(size: isWide ? 20 : 18, weight: .bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+
+                if !card.subtitle.isEmpty {
+                    Text(card.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.76))
+                        .lineLimit(2)
+                }
+            }
+            .padding(16)
+        }
+        .frame(width: cardWidth, height: cardHeight)
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(Color.white.opacity(0.16), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+    }
+
     private var aiAndRadioQuickSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -104,9 +384,19 @@ public struct HomeFeedContentView: View {
                     .font(.system(size: isWide ? 21 : 22, weight: .bold))
                     .foregroundStyle(OLEDTheme.primaryText)
                 Spacer()
-                Text(verbatim: "NEURAL ENGINE")
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                Button {
+                    HapticsManager.selection()
+                    Task { await session.refreshAIPrompts() }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text(verbatim: "NEURAL ENGINE")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    }
                     .foregroundStyle(OLEDTheme.cyanICE)
+                }
+                .buttonStyle(.plain)
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
@@ -167,7 +457,7 @@ public struct HomeFeedContentView: View {
                 : [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
 
             LazyVGrid(columns: columns, spacing: isWide ? 14 : 12) {
-                ForEach(session.stations.prefix(6)) { station in
+                ForEach(mergedStations.prefix(6)) { station in
                     Button {
                         HapticsManager.transportAction()
                         Task { await session.playStation(station) }
@@ -198,12 +488,11 @@ public struct HomeFeedContentView: View {
         }
     }
 
-    private var albumsCarouselSection: some View {
-        let items = session.recentAlbums.isEmpty ? session.albums : session.recentAlbums
-        return VStack(alignment: .leading, spacing: 10) {
-            Text(AMRLocalization.string("home.recent_albums", en: "Albums", ru: "Альбомы"))
-                .font(.system(size: isWide ? 21 : 22, weight: .bold))
-                .foregroundStyle(OLEDTheme.primaryText)
+    private func albumShelfSection(title: String, items: [AlbumInfo]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            shelfHeader(title: title, showMore: items.count > 6) {
+                albumGridDest = AlbumGridDestination(title: title, albums: items)
+            }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: isWide ? 14 : 12) {
@@ -226,6 +515,13 @@ public struct HomeFeedContentView: View {
                             } label: {
                                 Label(AMRLocalization.string("album.play", en: "Play Album", ru: "Слушать альбом"), systemImage: "play.fill")
                             }
+                            if (session.deviceAuth?.allowLibraryModification ?? true) && !session.isAlbumInLibrary(album) {
+                                Button {
+                                    Task { await session.addAlbumToLibrary(album) }
+                                } label: {
+                                    Label(AMRLocalization.string("album.add_lib", en: "Add to Library", ru: "В медиатеку"), systemImage: "plus")
+                                }
+                            }
                             Button {
                                 Task { await session.createRadioFromArtist(album.artist) }
                             } label: {
@@ -238,15 +534,15 @@ public struct HomeFeedContentView: View {
         }
     }
 
-    private var playlistsCarouselSection: some View {
+    private func playlistShelfSection(title: String, items: [PlaylistInfo]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(AMRLocalization.string("tab.playlists", en: "Playlists", ru: "Плейлисты"))
-                .font(.system(size: isWide ? 21 : 22, weight: .bold))
-                .foregroundStyle(OLEDTheme.primaryText)
+            shelfHeader(title: title, showMore: items.count > 6) {
+                playlistGridDest = PlaylistGridDestination(title: title, playlists: items)
+            }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: isWide ? 14 : 12) {
-                    ForEach(session.playlists.prefix(10), id: \.stableId) { playlist in
+                    ForEach(items.prefix(12), id: \.stableId) { playlist in
                         Button {
                             HapticsManager.tap()
                             selectedPlaylist = playlist
@@ -254,14 +550,206 @@ public struct HomeFeedContentView: View {
                             PlaylistGridCard(
                                 playlist: playlist,
                                 transport: session.currentTransport,
-                                cardWidth: isWide ? 164 : 126,
+                                cardWidth: isWide ? 164 : 132,
                                 isWideTypography: isWide
                             )
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button {
+                                Task { await session.playPlaylist(playlist) }
+                            } label: {
+                                Label(AMRLocalization.string("common.play", en: "Play", ru: "Слушать"), systemImage: "play.fill")
+                            }
+                            if (session.deviceAuth?.allowLibraryModification ?? true) && !session.isPlaylistInLibrary(playlist) {
+                                Button {
+                                    Task { await session.addCatalogPlaylistToLibrary(playlist) }
+                                } label: {
+                                    Label(AMRLocalization.string("playlist.add_lib", en: "Add to Playlists", ru: "В плейлисты"), systemImage: "plus")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func recommendationGroupSection(_ group: PersonalRecommendationGroup) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(group.title)
+                .font(.system(size: isWide ? 21 : 22, weight: .bold))
+                .foregroundStyle(OLEDTheme.primaryText)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: isWide ? 14 : 12) {
+                    ForEach(group.contents) { item in
+                        Button {
+                            HapticsManager.tap()
+                            let low = item.type.lowercased()
+                            if low.contains("album") {
+                                selectedAlbum = AlbumInfo(id: item.id, name: item.name, artist: item.subtitle ?? "", artwork: item.artworkUrl ?? "", url: item.url)
+                            } else if low.contains("playlist") {
+                                selectedPlaylist = PlaylistInfo(name: item.name, artworkUrl: item.artworkUrl, id: item.id, url: item.url, curatorName: item.subtitle, isLocal: false)
+                            } else {
+                                Task { await session.playRecommendation(item) }
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ArtworkImageView(
+                                    artworkPath: item.artworkUrl,
+                                    transport: session.currentTransport,
+                                    cornerRadius: 12,
+                                    fallbackSymbol: "sparkles.rectangle.stack"
+                                )
+                                .frame(width: isWide ? 164 : 136, height: isWide ? 164 : 136)
+
+                                Text(item.name)
+                                    .font(.system(size: isWide ? 14 : 12, weight: .semibold))
+                                    .foregroundStyle(OLEDTheme.primaryText)
+                                    .lineLimit(1)
+
+                                if let sub = item.subtitle, !sub.isEmpty {
+                                    Text(sub)
+                                        .font(.system(size: isWide ? 12 : 11))
+                                        .foregroundStyle(OLEDTheme.secondaryText)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .frame(width: isWide ? 164 : 136, alignment: .leading)
                         }
                         .buttonStyle(.plain)
                     }
                 }
             }
+        }
+    }
+
+    private func trackShelfSection(title: String, tracks: [TrackInfo]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.system(size: isWide ? 21 : 22, weight: .bold))
+                .foregroundStyle(OLEDTheme.primaryText)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(Array(tracks.prefix(12).enumerated()), id: \.offset) { idx, track in
+                        Button {
+                            HapticsManager.transportAction()
+                            Task {
+                                await session.playSearchResults(tracks: tracks, startIndex: idx, queueName: title)
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                ArtworkImageView(
+                                    artworkPath: track.artworkUrl,
+                                    transport: session.currentTransport,
+                                    cornerRadius: 10
+                                )
+                                .frame(width: 52, height: 52)
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(track.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(OLEDTheme.primaryText)
+                                        .lineLimit(1)
+                                    Text(track.artist)
+                                        .font(.caption)
+                                        .foregroundStyle(OLEDTheme.secondaryText)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 4)
+                            }
+                            .padding(10)
+                            .frame(width: isWide ? 270 : 236, alignment: .leading)
+                            .background(OLEDTheme.surfaceCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(OLEDTheme.hairlineBorder, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button {
+                                actionTrack = track
+                            } label: {
+                                Label(AMRLocalization.string("track.actions.title", en: "Track Actions", ru: "Действия с треком"), systemImage: "ellipsis.circle")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var genresGridSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(AMRLocalization.string("home.genres", en: "Browse by Genre", ru: "Жанры и настроения"))
+                .font(.system(size: isWide ? 21 : 22, weight: .bold))
+                .foregroundStyle(OLEDTheme.primaryText)
+
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: isWide ? 170 : 145, maximum: 220), spacing: 10)],
+                spacing: 10
+            ) {
+                ForEach(resolvedGenres) { genre in
+                    Button {
+                        HapticsManager.tap()
+                        if let onSelectGenreQuery {
+                            onSelectGenreQuery(genre.query)
+                        } else {
+                            Task {
+                                if let res = try? await session.curateAI(prompt: genre.query, autoPlay: true, requestId: Int.random(in: 100...9999)) {
+                                    aiWaveResult = res
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            Text(genre.name)
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.white)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            Spacer()
+                            Image(systemName: "magnifyingglass")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white.opacity(0.65))
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(height: 58)
+                        .background(
+                            LinearGradient(
+                                colors: [OLEDTheme.surfaceElevated, OLEDTheme.surfaceCard],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(OLEDTheme.borderBright, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func shelfHeader(title: String, showMore: Bool, onMore: @escaping () -> Void) -> some View {
+        HStack {
+            Button(action: showMore ? onMore : {}) {
+                HStack(spacing: 5) {
+                    Text(title)
+                        .font(.system(size: isWide ? 21 : 22, weight: .bold))
+                        .foregroundStyle(OLEDTheme.primaryText)
+                    if showMore {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(OLEDTheme.secondaryText)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            Spacer()
         }
     }
 
@@ -291,6 +779,7 @@ public struct HomeFeedContentView: View {
 // MARK: - Playlists Detail & Tab
 
 public struct PlaylistDetailView: View {
+    @Environment(\.dismiss) private var dismiss
     @Bindable var session: AMRSessionStore
     public let playlist: PlaylistInfo
     public var onNavigateToAlbum: ((AlbumInfo) -> Void)?
@@ -299,6 +788,7 @@ public struct PlaylistDetailView: View {
     @State private var tracks: [TrackInfo] = []
     @State private var isLoading = true
     @State private var actionTrack: TrackInfo?
+    @State private var showRemovePlaylistConfirm = false
 
     public init(
         session: AMRSessionStore,
@@ -379,6 +869,32 @@ public struct PlaylistDetailView: View {
                         .buttonStyle(.bordered)
                         .tint(OLEDTheme.primaryText)
 
+                        if session.deviceAuth?.allowLibraryModification ?? true {
+                            if !session.isPlaylistInLibrary(playlist) {
+                                Button {
+                                    HapticsManager.tap()
+                                    Task { await session.addCatalogPlaylistToLibrary(playlist, tracks: tracks) }
+                                } label: {
+                                    Label(AMRLocalization.string("playlist.add_lib", en: "Add", ru: "В плейлисты"), systemImage: "plus")
+                                        .font(.subheadline.weight(.semibold))
+                                        .singleLineNoWrap(fixedHorizontal: true)
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(OLEDTheme.emerald)
+                            } else if !playlist.isProtectedSystemPlaylist {
+                                Button(role: .destructive) {
+                                    HapticsManager.tap()
+                                    showRemovePlaylistConfirm = true
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.subheadline.weight(.semibold))
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(OLEDTheme.crimsonLive)
+                                .accessibilityLabel(AMRLocalization.string("playlist.remove_btn", en: "Delete Playlist", ru: "Удалить плейлист"))
+                            }
+                        }
+
                         Spacer(minLength: 0)
                     }
                 }
@@ -450,6 +966,19 @@ public struct PlaylistDetailView: View {
                 onNavigateToAlbum: onNavigateToAlbum,
                 onLaunchSonicBridge: onLaunchSonicBridge
             )
+        }
+        .confirmationDialog(
+            AMRLocalization.format("playlist.confirm_delete", en: "Delete playlist “%@” from your Music Library?", ru: "Удалить плейлист «%@» из медиатеки Music?", playlist.name),
+            isPresented: $showRemovePlaylistConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(AMRLocalization.string("playlist.remove_btn", en: "Delete Playlist", ru: "Удалить плейлист"), role: .destructive) {
+                Task {
+                    await session.removePlaylistFromLibrary(playlist)
+                    dismiss()
+                }
+            }
+            Button(AMRLocalization.string("common.cancel", en: "Cancel", ru: "Отмена"), role: .cancel) {}
         }
     }
 }

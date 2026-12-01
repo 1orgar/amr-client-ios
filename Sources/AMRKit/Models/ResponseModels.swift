@@ -401,6 +401,19 @@ public struct ExploreGenre: Codable, Sendable, Equatable, Identifiable {
         self.query = query
         self.color = color
     }
+
+    public static var defaultGenres: [ExploreGenre] {
+        [
+            ExploreGenre(name: AMRLocalization.string("genre.audiophile", en: "Audiophile Reference", ru: "Аудиофилия"), query: "audiophile acoustic reference", color: "#FA233B"),
+            ExploreGenre(name: AMRLocalization.string("genre.jazz", en: "Jazz", ru: "Джаз"), query: "modern jazz acoustic", color: "#D97706"),
+            ExploreGenre(name: AMRLocalization.string("genre.classical", en: "Classical & Neo-Classical", ru: "Классика и неоклассика"), query: "neoclassical piano strings", color: "#6366F1"),
+            ExploreGenre(name: AMRLocalization.string("genre.electronic", en: "Electronic & Ambient", ru: "Электроника и эмбиент"), query: "ambient electronic atmospheric", color: "#0EA5E9"),
+            ExploreGenre(name: AMRLocalization.string("genre.rock", en: "Classic & Prog Rock", ru: "Классический и прог-рок"), query: "progressive classic rock", color: "#EC4899"),
+            ExploreGenre(name: AMRLocalization.string("genre.soul", en: "Soul & R&B", ru: "Соул и R&B"), query: "neo soul r&b vocals", color: "#8B5CF6"),
+            ExploreGenre(name: AMRLocalization.string("genre.soundtracks", en: "Film Scores", ru: "Саундтреки"), query: "cinematic orchestral score", color: "#10B981"),
+            ExploreGenre(name: AMRLocalization.string("genre.indie", en: "Indie & Alternative", ru: "Инди и альтернатива"), query: "indie alternative dream pop", color: "#F59E0B")
+        ]
+    }
 }
 
 public struct ExploreFeedResponse: Codable, Sendable, Equatable {
@@ -412,6 +425,8 @@ public struct ExploreFeedResponse: Codable, Sendable, Equatable {
     public var topAlbums: [AlbumInfo]
     public var newReleases: [AlbumInfo]
     public var recentlyPlayed: [TrackInfo]
+    public var heavyRotation: [TrackInfo]
+    public var recommendedSimilar: [AlbumInfo]
     public var genres: [ExploreGenre]
     public var personalMixes: [PlaylistInfo]
     public var personalRecommendations: [PersonalRecommendationGroup]
@@ -425,6 +440,8 @@ public struct ExploreFeedResponse: Codable, Sendable, Equatable {
         case topAlbums = "top_albums"
         case newReleases = "new_releases"
         case recentlyPlayed = "recently_played"
+        case heavyRotation = "heavy_rotation"
+        case recommendedSimilar = "recommended_similar"
         case genres
         case personalMixes = "personal_mixes"
         case personalRecommendations = "personal_recommendations"
@@ -439,6 +456,8 @@ public struct ExploreFeedResponse: Codable, Sendable, Equatable {
         topAlbums: [AlbumInfo] = [],
         newReleases: [AlbumInfo] = [],
         recentlyPlayed: [TrackInfo] = [],
+        heavyRotation: [TrackInfo] = [],
+        recommendedSimilar: [AlbumInfo] = [],
         genres: [ExploreGenre] = [],
         personalMixes: [PlaylistInfo] = [],
         personalRecommendations: [PersonalRecommendationGroup] = []
@@ -451,6 +470,8 @@ public struct ExploreFeedResponse: Codable, Sendable, Equatable {
         self.topAlbums = topAlbums
         self.newReleases = newReleases
         self.recentlyPlayed = recentlyPlayed
+        self.heavyRotation = heavyRotation
+        self.recommendedSimilar = recommendedSimilar
         self.genres = genres
         self.personalMixes = personalMixes
         self.personalRecommendations = personalRecommendations
@@ -466,6 +487,8 @@ public struct ExploreFeedResponse: Codable, Sendable, Equatable {
         self.topAlbums = try container.decodeIfPresent([AlbumInfo].self, forKey: .topAlbums) ?? []
         self.newReleases = try container.decodeIfPresent([AlbumInfo].self, forKey: .newReleases) ?? []
         self.recentlyPlayed = try container.decodeIfPresent([TrackInfo].self, forKey: .recentlyPlayed) ?? []
+        self.heavyRotation = try container.decodeIfPresent([TrackInfo].self, forKey: .heavyRotation) ?? []
+        self.recommendedSimilar = try container.decodeIfPresent([AlbumInfo].self, forKey: .recommendedSimilar) ?? []
         self.genres = try container.decodeIfPresent([ExploreGenre].self, forKey: .genres) ?? []
         self.personalMixes = try container.decodeIfPresent([PlaylistInfo].self, forKey: .personalMixes) ?? []
         self.personalRecommendations = try container.decodeIfPresent([PersonalRecommendationGroup].self, forKey: .personalRecommendations) ?? []

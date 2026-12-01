@@ -34,6 +34,7 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
 
     private struct PendingWaiter {
         let id: String
+        let sequence: Int
         let action: String
         let continuation: CheckedContinuation<AMRRPCEnvelope, Error>
         let timeoutTask: Task<Void, Never>
@@ -160,6 +161,7 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
 
             pendingWaiters[requestId] = PendingWaiter(
                 id: requestId,
+                sequence: seq,
                 action: action,
                 continuation: continuation,
                 timeoutTask: timeoutTask
@@ -185,6 +187,53 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
             deviceId: registrationInfo?.deviceId,
             deviceSecret: registrationInfo?.deviceSecret
         )
+    }
+
+    public func postHTTPData(
+        pathAndQuery: String,
+        contentType: String,
+        additionalHeaders: [String: String],
+        body: Data
+    ) async throws -> Data {
+        guard let profile = currentProfile else {
+            throw AMRTransportError.notConnected
+        }
+        return try await httpClient.postData(
+            profile: profile,
+            pathAndQuery: pathAndQuery,
+            contentType: contentType,
+            additionalHeaders: additionalHeaders,
+            body: body,
+            deviceId: registrationInfo?.deviceId,
+            deviceSecret: registrationInfo?.deviceSecret
+        )
+    }
+
+    public func resolveAuthenticatedEndpoint(pathOrURL: String) async -> (url: URL, headers: [String: String])? {
+        let trimmed = pathOrURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+            guard let url = URL(string: trimmed) else { return nil }
+            let isSameHost: Bool = {
+                guard let profile = currentProfile else { return false }
+                return url.host?.caseInsensitiveCompare(profile.effectiveHost) == .orderedSame
+                    || url.host?.caseInsensitiveCompare(profile.host) == .orderedSame
+            }()
+            let headers = isSameHost
+                ? AMRHTTPClient.authHeaders(deviceId: registrationInfo?.deviceId, deviceSecret: registrationInfo?.deviceSecret)
+                : [:]
+            return (url, headers)
+        }
+        guard let profile = currentProfile,
+              let base = profile.httpBaseURL,
+              let url = httpClient.buildURL(base: base, pathAndQuery: trimmed) else {
+            return nil
+        }
+        let headers = AMRHTTPClient.authHeaders(
+            deviceId: registrationInfo?.deviceId,
+            deviceSecret: registrationInfo?.deviceSecret
+        )
+        return (url, headers)
     }
 
     // MARK: - Socket Lifecycle
@@ -224,15 +273,20 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
         failAllPendingWaiters(error: error)
     }
 
-    fileprivate func handleWebSocketOpened() async {
-        guard let profile = currentProfile, let registration = registrationInfo else { return }
+    fileprivate func handleWebSocketOpened(task: URLSessionWebSocketTask) async {
+        guard socketTask === task, let profile = currentProfile, let registration = registrationInfo else { return }
         reconnectAttempt = 0
         connectionState = .authenticating(profile)
         startHeartbeatLoop()
         await performDeviceRegistration(profile: profile, registration: registration)
     }
 
-    fileprivate func handleWebSocketClosed(closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) async {
+    fileprivate func handleWebSocketClosed(
+        task: URLSessionWebSocketTask,
+        closeCode: URLSessionWebSocketTask.CloseCode,
+        reason: Data?
+    ) async {
+        guard socketTask === task else { return }
         let message = reason.flatMap { String(data: $0, encoding: .utf8) } ?? "Socket closed (\(closeCode.rawValue))"
         handleDisconnect(reason: message)
     }
@@ -517,7 +571,7 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
             if let palette = try? decoder.decode(ArtworkPalette.self, from: data) {
                 eventContinuation.yield(.artworkPaletteUpdated(palette))
             }
-        case "spectral_rta", "rta_frame":
+        case "spectral_rta", "rta_frame", "get_spectral_rta":
             if let levels = decodeSpectralRTABands(from: data) {
                 eventContinuation.yield(.spectralRTA(levels))
             }
@@ -558,8 +612,15 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
             if let status = try? decoder.decode(UserTokenStatus.self, from: data) {
                 eventContinuation.yield(.userTokenStatusUpdated(status))
             }
-        case "", "pong", "ping", "register_device", "get_status",
-             "tv_library_config", "share_access_qr", "music_app_lifecycle":
+        case "tv_library_config":
+            if let cfg = try? decoder.decode(TVLibraryConfiguration.self, from: data) {
+                eventContinuation.yield(.tvLibraryConfigUpdated(cfg))
+            }
+        case "share_access_qr":
+            if let qr = try? decoder.decode(ShareAccessQRPayload.self, from: data) {
+                eventContinuation.yield(.shareAccessQRUpdated(qr))
+            }
+        case "", "pong", "ping", "register_device", "get_status", "music_app_lifecycle":
             break
         default:
             eventContinuation.yield(.unknown(event: name, rawJSON: data))
@@ -582,10 +643,13 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
 
     private func resolvePendingWaiter(id: String?, action: String, envelope: AMRRPCEnvelope) -> Bool {
         let matchedKey: String?
-        if let id, pendingWaiters[id] != nil {
-            matchedKey = id
+        if let id {
+            matchedKey = pendingWaiters[id] != nil ? id : nil
         } else {
-            matchedKey = pendingWaiters.values.first(where: { $0.action == action })?.id
+            matchedKey = pendingWaiters.values
+                .filter { $0.action == action }
+                .min(by: { $0.sequence < $1.sequence })?
+                .id
         }
 
         guard let key = matchedKey, let waiter = pendingWaiters.removeValue(forKey: key) else {
@@ -650,7 +714,7 @@ private final class WebSocketSessionDelegateProxy: NSObject, URLSessionWebSocket
         didOpenWithProtocol protocol: String?
     ) {
         guard let client = currentOwner() else { return }
-        Task { await client.handleWebSocketOpened() }
+        Task { await client.handleWebSocketOpened(task: webSocketTask) }
     }
 
     func urlSession(
@@ -660,6 +724,6 @@ private final class WebSocketSessionDelegateProxy: NSObject, URLSessionWebSocket
         reason: Data?
     ) {
         guard let client = currentOwner() else { return }
-        Task { await client.handleWebSocketClosed(closeCode: closeCode, reason: reason) }
+        Task { await client.handleWebSocketClosed(task: webSocketTask, closeCode: closeCode, reason: reason) }
     }
 }

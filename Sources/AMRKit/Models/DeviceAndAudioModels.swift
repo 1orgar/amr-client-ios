@@ -440,3 +440,73 @@ public struct TVLibraryConfiguration: Codable, Sendable, Equatable {
         self.selectedAlbums = try container.decodeIfPresent([TVLibraryAlbumSelection].self, forKey: .selectedAlbums) ?? []
     }
 }
+
+/// DLNA / UPnP discovery state returned by `get_dlna_discovery_status`.
+public struct DLNADiscoveryStatus: Codable, Sendable, Equatable {
+    public var enabled: Bool
+    public var discoveredCount: Int
+
+    public init(enabled: Bool = false, discoveredCount: Int = 0) {
+        self.enabled = enabled
+        self.discoveredCount = discoveredCount
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case discoveredCount = "discovered_count"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = container.decodeFlexibleBoolIfPresent(forKey: .enabled) ?? false
+        self.discoveredCount = container.decodeFlexibleIntIfPresent(forKey: .discoveredCount) ?? 0
+    }
+}
+
+/// Local UPnP Digital Media Renderer status returned by `get_local_dmr_status`.
+public struct LocalDMRStatus: Codable, Sendable, Equatable {
+    public var enabled: Bool
+
+    public init(enabled: Bool = false) {
+        self.enabled = enabled
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = container.decodeFlexibleBoolIfPresent(forKey: .enabled) ?? false
+    }
+}
+
+/// Animated Apple Music motion artwork lookup response returned by `get_motion_artwork`.
+public struct MotionArtworkResponse: Codable, Sendable, Equatable {
+    public var motionURL: String
+    public var track: String
+    public var artist: String
+    public var album: String
+
+    public init(motionURL: String = "", track: String = "", artist: String = "", album: String = "") {
+        self.motionURL = motionURL
+        self.track = track
+        self.artist = artist
+        self.album = album
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case motionURL = "motion_url"
+        case track
+        case artist
+        case album
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.motionURL = try container.decodeIfPresent(String.self, forKey: .motionURL) ?? ""
+        self.track = try container.decodeIfPresent(String.self, forKey: .track) ?? ""
+        self.artist = try container.decodeIfPresent(String.self, forKey: .artist) ?? ""
+        self.album = try container.decodeIfPresent(String.self, forKey: .album) ?? ""
+    }
+}

@@ -2,7 +2,7 @@ import AMRKit
 import SwiftUI
 
 /// Comprehensive Track Actions (`•••`) modal matching AMR's track inspector:
-/// Go to Album, Digital Booklet, AI Vibe Mix, Sonic Bridge, Create Track/Artist Radio, and Library Add/Remove.
+/// Go to Album, Go to Artist, Digital Booklet, AI Vibe Mix, Sonic Bridge, Create Track/Artist Radio, and Library Add/Remove.
 public struct TrackActionsSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openInlineBooklet) private var openInlineBooklet
@@ -13,6 +13,8 @@ public struct TrackActionsSheetView: View {
 
     @State private var resolvedAlbum: AlbumInfo?
     @State private var showAlbumSheet = false
+    @State private var showArtistSheet = false
+    @State private var showDeleteConfirm = false
     @State private var availableBooklet: BookletInfo?
     @State private var presentedBooklet: BookletInfo?
     @State private var isWorking = false
@@ -29,6 +31,10 @@ public struct TrackActionsSheetView: View {
         self.onLaunchSonicBridge = onLaunchSonicBridge
     }
 
+    private var inLibrary: Bool {
+        session.isTrackInLibrary(track)
+    }
+
     public var body: some View {
         NavigationStack {
             ScrollView {
@@ -43,6 +49,20 @@ public struct TrackActionsSheetView: View {
                             subtitle: track.album.isEmpty ? "—" : track.album
                         ) {
                             openAlbum()
+                        }
+
+                        if !track.artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Divider().background(OLEDTheme.hairlineBorder)
+
+                            actionRow(
+                                icon: "music.mic",
+                                tint: OLEDTheme.primaryText,
+                                title: AMRLocalization.string("track.action.go_artist", en: "Go to Artist in Library", ru: "Перейти к артисту в медиатеке"),
+                                subtitle: track.artist
+                            ) {
+                                HapticsManager.tap()
+                                showArtistSheet = true
+                            }
                         }
 
                         if availableBooklet?.isAvailable == true {
@@ -113,7 +133,6 @@ public struct TrackActionsSheetView: View {
                         if session.deviceAuth?.allowLibraryModification ?? true {
                             Divider().background(OLEDTheme.hairlineBorder)
 
-                            let inLibrary = track.isLocal ?? false
                             actionRow(
                                 icon: inLibrary ? "trash" : "plus.circle",
                                 tint: inLibrary ? .red : OLEDTheme.primaryText,
@@ -123,13 +142,13 @@ public struct TrackActionsSheetView: View {
                                 subtitle: track.name
                             ) {
                                 HapticsManager.tap()
-                                Task {
-                                    if inLibrary {
-                                        await session.removeFromLibrary(track)
-                                    } else {
+                                if inLibrary {
+                                    showDeleteConfirm = true
+                                } else {
+                                    Task {
                                         await session.addToLibrary(track)
+                                        dismiss()
                                     }
-                                    dismiss()
                                 }
                             }
                         }
@@ -160,6 +179,19 @@ public struct TrackActionsSheetView: View {
                     }
                 }
             }
+            .confirmationDialog(
+                AMRLocalization.format("track.confirm_delete", en: "Remove “%@” from your Music Library?", ru: "Удалить «%@» из медиатеки Music?", track.name),
+                isPresented: $showDeleteConfirm,
+                titleVisibility: .visible
+            ) {
+                Button(AMRLocalization.string("track.action.remove_lib", en: "Remove from Library", ru: "Удалить из медиатеки"), role: .destructive) {
+                    Task {
+                        await session.removeFromLibrary(track)
+                        dismiss()
+                    }
+                }
+                Button(AMRLocalization.string("common.cancel", en: "Cancel", ru: "Отмена"), role: .cancel) {}
+            }
             .sheet(isPresented: $showAlbumSheet) {
                 if let resolvedAlbum {
                     NavigationStack {
@@ -167,8 +199,16 @@ public struct TrackActionsSheetView: View {
                     }
                 }
             }
+            .sheet(isPresented: $showArtistSheet) {
+                NavigationStack {
+                    ArtistDetailView(
+                        session: session,
+                        artist: ArtistInfo(name: track.artist, artwork: track.artworkUrl)
+                    )
+                }
+            }
             .sheet(item: $presentedBooklet) { booklet in
-                BookletSheetView(booklet: booklet, transport: session.currentTransport)
+                BookletSheetView(booklet: booklet, transport: session.currentTransport, session: session)
             }
             .task(id: "\(track.id)-\(track.album)-\(track.catalogId ?? "")") {
                 availableBooklet = nil
@@ -329,20 +369,8 @@ public struct TrackActionsSheetView: View {
 
     private func launchBridge() {
         HapticsManager.tap()
-        let seed = track.artist.isEmpty ? track.name : "\(track.artist) — \(track.name)"
-        if let onLaunchSonicBridge {
-            dismiss()
-            onLaunchSonicBridge(seed)
-        } else {
-            Task {
-                _ = try? await session.buildSonicBridge(
-                    from: seed,
-                    to: "Analog Electronica",
-                    autoPlay: true,
-                    requestId: Int.random(in: 100...99999)
-                )
-                dismiss()
-            }
-        }
+        let seed = [track.artist, track.name].filter { !$0.isEmpty }.joined(separator: " — ")
+        dismiss()
+        onLaunchSonicBridge?(seed)
     }
 }

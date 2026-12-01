@@ -26,6 +26,7 @@ public struct MainShellView: View {
     @State private var bridgeTriggerToken: Int = 0
     @State private var pushedAlbumFromPlayer: AlbumInfo?
     @State private var bottomDockHeight: CGFloat = 62
+    @State private var loadedTabs: Set<ShellTab> = [.home]
 
     #if DEBUG
     private var debugInitialSearchQuery: String? {
@@ -110,6 +111,35 @@ public struct MainShellView: View {
             }
             await session.extractLocalVisionPaletteIfNeeded(from: cgImage, artworkPath: path)
         }
+        .overlay(alignment: .top) {
+            if let message = session.toastMessage ?? session.bannerError {
+                let isError = session.bannerError != nil && session.toastMessage == nil
+                HStack(spacing: 8) {
+                    Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(isError ? OLEDTheme.amberWarn : OLEDTheme.emerald)
+                    Text(message)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(OLEDTheme.primaryText)
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(OLEDTheme.surfaceElevated.opacity(0.95), in: Capsule())
+                .overlay(Capsule().stroke(OLEDTheme.borderBright, lineWidth: 1))
+                .shadow(color: .black.opacity(0.45), radius: 12, y: 4)
+                .padding(.top, 8)
+                .padding(.horizontal, 16)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .task(id: message) {
+                    try? await Task.sleep(for: .seconds(2.6))
+                    guard !Task.isCancelled else { return }
+                    if session.toastMessage == message { session.toastMessage = nil }
+                    if session.bannerError == message { session.bannerError = nil }
+                }
+            }
+        }
+        .animation(.easeInOut(duration: 0.22), value: session.toastMessage ?? session.bannerError)
     }
 
     private var portraitTabShell: some View {
@@ -130,7 +160,7 @@ public struct MainShellView: View {
                 )
             }
 
-            tabLayer(for: .home) {
+                tabLayer(for: .home) {
                 NavigationStack {
                     HomeFeedContentView(
                         session: session,
@@ -140,6 +170,10 @@ public struct MainShellView: View {
                         onLaunchSonicBridge: { seed in
                             bridgeFromQuery = seed
                             bridgeTriggerToken += 1
+                            selectedTab = .search
+                        },
+                        onSelectGenreQuery: { query in
+                            searchText = query
                             selectedTab = .search
                         }
                     )
@@ -189,6 +223,12 @@ public struct MainShellView: View {
             }
         }
         .environment(\.amrBottomDockInset, bottomDockHeight)
+        .onAppear {
+            loadedTabs.insert(selectedTab)
+        }
+        .onChange(of: selectedTab) { _, newTab in
+            loadedTabs.insert(newTab)
+        }
         .overlay(alignment: .bottom) {
             PWABottomTabBar(
                 items: pwaTabDescriptors,
@@ -263,12 +303,15 @@ public struct MainShellView: View {
         @ViewBuilder content: () -> Content
     ) -> some View {
         let isActive = selectedTab == tab
-        content()
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .opacity(isActive ? 1 : 0)
-            .allowsHitTesting(isActive)
-            .zIndex(isActive ? 1 : 0)
-            .accessibilityHidden(!isActive)
+        if isActive || loadedTabs.contains(tab) {
+            content()
+                .environment(\.amrIsTabVisible, isActive)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .opacity(isActive ? 1 : 0)
+                .allowsHitTesting(isActive)
+                .zIndex(isActive ? 1 : 0)
+                .accessibilityHidden(!isActive)
+        }
     }
 }
 
@@ -474,7 +517,13 @@ private struct IPadSplitShellView: View {
                                     showEmbeddedPlayerCard: false,
                                     showBrandHeaderLogo: false,
                                     onOpenNowPlaying: {},
-                                    onLaunchSonicBridge: launchSonicBridge
+                                    onLaunchSonicBridge: launchSonicBridge,
+                                    onSelectGenreQuery: { query in
+                                        searchText = query
+                                        splitNavPath = nil
+                                        closeInlineBooklet()
+                                        rightPane = .search
+                                    }
                                 )
                             case .search:
                                 SearchAndAIContentView(

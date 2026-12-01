@@ -127,6 +127,8 @@ public enum AMRIncomingEvent: Sendable {
     case cloudSyncUpdated(CloudSyncStatus)
     case accountStatusUpdated(AccountHealthStatus)
     case userTokenStatusUpdated(UserTokenStatus)
+    case tvLibraryConfigUpdated(TVLibraryConfiguration)
+    case shareAccessQRUpdated(ShareAccessQRPayload)
     case searchResults(SearchResponse)
     case aiCurateResult(AICurateResult)
     case sonicBridgeResult(SonicBridgeResult)
@@ -174,6 +176,8 @@ public protocol AMRTransportProtocol: AnyObject, Sendable {
     func send(action: String, params: [String: AnyCodable]) async throws
     func request(action: String, params: [String: AnyCodable], timeout: Duration) async throws -> AMRRPCEnvelope
     func fetchHTTPData(pathAndQuery: String) async throws -> Data
+    func postHTTPData(pathAndQuery: String, contentType: String, additionalHeaders: [String: String], body: Data) async throws -> Data
+    func resolveAuthenticatedEndpoint(pathOrURL: String) async -> (url: URL, headers: [String: String])?
 }
 
 public extension AMRTransportProtocol {
@@ -183,5 +187,18 @@ public extension AMRTransportProtocol {
 
     func request(action: String, params: [String: AnyCodable] = [:]) async throws -> AMRRPCEnvelope {
         try await request(action: action, params: params, timeout: .seconds(15))
+    }
+
+    func postHTTPData(pathAndQuery: String, contentType: String, additionalHeaders: [String: String] = [:], body: Data) async throws -> Data {
+        throw AMRTransportError.invalidURL
+    }
+
+    func resolveAuthenticatedEndpoint(pathOrURL: String) async -> (url: URL, headers: [String: String])? {
+        let trimmed = pathOrURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://"), let url = URL(string: trimmed) {
+            return (url, [:])
+        }
+        return nil
     }
 }

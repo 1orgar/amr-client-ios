@@ -8,7 +8,7 @@ public enum ResolvedArtwork: Sendable, Equatable {
 }
 
 /// Memory + disk cache resolving CDN artwork URLs, AMRMac `/api/artwork*` routes,
-/// and bundled station covers (`/assets/stations/*`).
+/// inline `data:image/*;base64,...` payloads, and bundled station covers (`/assets/stations/*`).
 public actor ArtworkCacheManager {
     public static let shared = ArtworkCacheManager()
 
@@ -16,6 +16,8 @@ public actor ArtworkCacheManager {
     private let diskDirectoryURL: URL
     private let urlSession: URLSession
     private var inFlightTasks: [String: Task<ResolvedArtwork, Error>] = [:]
+    private var writesSinceSizeCheck: Int = 0
+    private let maxDiskCacheBytes: Int = 128 * 1024 * 1024
 
     public init(diskDirectoryURL: URL? = nil) {
         if let diskDirectoryURL {
@@ -79,6 +81,10 @@ public actor ArtworkCacheManager {
             return .bundledAsset(bundled)
         }
 
+        if let inlineData = Self.decodeDataURI(trimmed) {
+            return .imageData(inlineData)
+        }
+
         let key = Self.cacheKey(for: trimmed)
         if let memData = memoryCache.object(forKey: key as NSString) {
             return .imageData(memData as Data)
@@ -96,7 +102,7 @@ public actor ArtworkCacheManager {
         let task = Task<ResolvedArtwork, Error> {
             let data: Data
             if trimmed.hasPrefix("https://") || trimmed.hasPrefix("http://") {
-                if let url = URL(string: trimmed) {
+                if let url = Self.makeSafeURL(from: trimmed) {
                     let (downloaded, response) = try await urlSession.data(from: url)
                     if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                         throw AMRTransportError.serverError(action: "artwork", message: "HTTP \(http.statusCode)")
@@ -140,9 +146,66 @@ public actor ArtworkCacheManager {
         try? FileManager.default.createDirectory(at: diskDirectoryURL, withIntermediateDirectories: true)
         let fileURL = diskDirectoryURL.appendingPathComponent(key, isDirectory: false)
         try? data.write(to: fileURL, options: .atomic)
+
+        writesSinceSizeCheck += 1
+        if writesSinceSizeCheck >= 40 {
+            writesSinceSizeCheck = 0
+            trimDiskDirectoryIfOversized()
+        }
     }
 
-    private static func cacheKey(for input: String) -> String {
+    private func trimDiskDirectoryIfOversized() {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: diskDirectoryURL,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+
+        var entries: [(url: URL, size: Int)] = []
+        var totalBytes = 0
+        for file in files {
+            let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            entries.append((file, size))
+            totalBytes += size
+        }
+
+        guard totalBytes > maxDiskCacheBytes else { return }
+        let targetBytes = maxDiskCacheBytes / 2
+        for entry in entries {
+            try? FileManager.default.removeItem(at: entry.url)
+            totalBytes -= entry.size
+            if totalBytes <= targetBytes { break }
+        }
+    }
+
+    private static func decodeDataURI(_ input: String) -> Data? {
+        guard input.lowercased().hasPrefix("data:image/"),
+              let commaIdx = input.firstIndex(of: ",") else {
+            return nil
+        }
+        let header = input[..<commaIdx].lowercased()
+        let payload = String(input[input.index(after: commaIdx)...])
+        if header.contains(";base64") {
+            return Data(base64Encoded: payload, options: .ignoreUnknownCharacters)
+        }
+        return payload.removingPercentEncoding?.data(using: .utf8)
+    }
+
+    private static func makeSafeURL(from raw: String) -> URL? {
+        if let direct = URL(string: raw) {
+            return direct
+        }
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.insert(charactersIn: "#%[]")
+        guard let encoded = raw.addingPercentEncoding(withAllowedCharacters: allowed) else {
+            return nil
+        }
+        return URL(string: encoded)
+    }
+
+    public static func cacheKey(for input: String) -> String {
         let digest = SHA256.hash(data: Data(input.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }

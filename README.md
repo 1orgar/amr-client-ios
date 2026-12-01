@@ -108,24 +108,25 @@
 
 **AMR Client** is a pure control surface built specifically for macOS hosts running [**Audio & Music Remote (`AMRMac`)**](https://github.com/1orgar/amr) — audio always stays bit-perfect on your Mac’s USB DAC, TCP integrated amplifier, BluOS, or UPnP renderer while your iPhone or iPad controls every parameter over LAN.
 
-### 🎨 Pure `#000000` OLED + iOS 26 Liquid Glass
+### 🎨 Pure `#000000` OLED, Motion Artwork + iOS 26 Liquid Glass
 * **Adaptive Phone &amp; Tablet Layouts**: One-handed Liquid Glass navigation and persistent mini-player (`tabViewBottomAccessory`) on iPhone; full 2-column Split-View on landscape iPad with docked Now Playing controls and right-pane browsing.
-* **Dynamic Ambient Artwork Glow**: Extracts primary cover colors (`ambient_rgb`) to render subtle, zero-banding dark backdrops tailored for OLED displays.
+* **Animated Motion Artwork &amp; Ambient Glow**: Streams Apple Music animated album loops (`AVPlayerLooper`) with authenticated proxy headers alongside zero-banding `ambient_rgb` OLED backdrops.
 * **Built-In Offline Demo Mode**: Explore every screen cleanly without a running Mac host (`Explore Demo Mode`).
 
-### 🔬 Signal Path, DSP Telemetry &amp; Hardware Volume
-* **Bit-Perfect &amp; Audio Engine Inspector**: Inspect real-time source format (`ALAC 24-bit / 192 kHz`), True Hi-Res FFT status, Dynamic Range (`DR`), `LUFS`, hardware DAC clock rate, and Hog / Integer buffer telemetry.
-* **Full Remote DSP Control**: Switch Bit-Perfect Passthrough vs. Studio DSP presets, Mastering De-Clipper, Weiss-Style De-Esser, Late-Night DRC, Room Auto-PEQ profiles, DAC Muting Guard, and `100% Volume Lock`.
-* **Direct Hardware Attenuator &amp; Button Bridge**: Control external TCP integrated amplifiers or Mac output directly via continuous slider, swipe volume loupe, or optional physical `+`/`-` iPhone hardware buttons while active.
+### 🔬 Signal Path, Room Auto-PEQ Calibration, DSP &amp; WLED
+* **Bit-Perfect &amp; Audio Engine Inspector**: Inspect real-time source format (`ALAC 24-bit / 192 kHz`), True Hi-Res FFT status, Dynamic Range (`DR`), `LUFS`, Stereo Width &amp; L/R Balance, hardware DAC clock rate, and Hog / Integer buffer telemetry.
+* **Live Room Auto-PEQ Microphone Calibration**: Measure your listening room directly from iPhone/iPad (or external USB calibration mics like UMIK-1) via an 8192-point Accelerate `vDSP` 31-band ISO 1/3-octave pink-noise analyzer, import WAV/AIFF/M4A sweeps, or manage room profiles.
+* **Full Remote DSP, Renderer &amp; Ambilight Control**: Switch Bit-Perfect Passthrough vs. Studio PCM/DSD presets, Mastering De-Clipper, Weiss-Style De-Esser, Late-Night DRC, DAC Muting Guard, `100% Volume Lock`, BluOS/DLNA Discovery, Local UPnP DMR, and **WLED Ambilight** modes.
+* **Direct Hardware Attenuator &amp; Button Bridge**: Control external TCP integrated amplifiers (with SoundCheck dB readout) or Mac output via `60 ms` live-throttled sliders and optional foreground hardware volume stepping.
 
-### 📺 StandBy / TV Mode &amp; 📖 Inline Digital Booklets
-* **Fullscreen Living Room Mode**: Dedicated landscape / StandBy canvas featuring Hi-Res &amp; DR badges, 60 fps 32-band logarithmic RTA spectrum bars, quick AI Mood / Queue / TV Library drawers, and playback-gated screen wake-lock (`UIApplication.isIdleTimerDisabled`).
-* **Digital Booklets**: Read multi-page editorial booklets, track-by-track studio notes, and session credits via a modal sheet on iPhone or an inline side-panel workspace on iPad.
+### 📺 StandBy / TV Mode &amp; 📖 Original PDF / Editorial Booklets
+* **Fullscreen Living Room Mode**: Dedicated landscape / StandBy canvas featuring Motion Artwork, Hi-Res &amp; DR badges, 60 fps 32-band logarithmic RTA spectrum bars, WLED presets, quick AI Mood / Queue / `tv_library_config`-aware Library drawers, and playback-gated screen wake-lock.
+* **Digital Booklets (`PDFKit` + Studio Credits)**: View original Apple Digital Booklet PDFs (`PDFView`), `APPLE DIGITAL MASTER` badges, liner notes, and full track-by-track studio credits (`composers`, `vocals`, `instruments`, `producers`, `studios`, `samples`, `ISRC`) via a modal sheet on iPhone or an inline side-panel workspace on iPad.
 
-### 🪄 Library, Playlists, AI Curator &amp; Live Activities
-* **Complete AMR Protocol Support**: Browse Playlists (with live async track enrichment), Library (`Recent`, `Artists` → Artist Detail, `Albums` → Library/Catalog completeness views, `Songs` windowed playback), Queue (`History`, `Now Playing`, `Playing Next`, `Save Queue to Playlist`), Search, Neural AI Curator, and geodesic **Sonic Bridge**.
-* **Lock Screen &amp; Dynamic Island (`AMRWidgets`)**: Real-time `ActivityKit` Live Activities synced over the LAN session, plus optional Lock Screen controls gating (`lock_screen_controls`).
-* **Frictionless Pairing**: Automatic Bonjour (`_amr._tcp`) discovery, QR invite scanner (`?invite=...` / `amr://`), manual host entry, and per-device capability permissions (`DAC`, `DSP`, `Room EQ`, `Library`).
+### 🪄 Explore Home, Library CRUD, AI Curator &amp; Interactive Live Activities
+* **Full AMR Protocol Parity**: Browse rich Explore shelves (`Hero Cards`, `Personal Mixes`, `Personal Recommendations`, `Heavy Rotation`, `Recently Played`, `New Releases`, `Top Albums`, `Genres`), Playlists &amp; Library CRUD (add/remove tracks, albums, playlists, and artists with system-playlist protection), Queue (`History`, `Now Playing`, `Playing Next`, `Save Queue`), Search, Neural AI Curator, and geodesic **Sonic Bridge**.
+* **Interactive Lock Screen, Dynamic Island &amp; Remote Media**: `LiveActivityIntent`-powered Lock Screen and Dynamic Island transport buttons (`Play/Pause`, `Previous`, `Next`, `Favorite`) plus `MPNowPlayingInfoCenter` / `MPRemoteCommandCenter` integration.
+* **Frictionless Pairing &amp; Guest QR Sharing**: Automatic Bonjour (`_amr._tcp`) discovery, QR invite scanner (`?invite=...` / `amr://`), in-app **Guest Access QR** generator (`ShareLink`), and all 5 per-device capability permissions (`DAC`, `DSP`, `Room EQ`, `Late-Night`, `Library`).
 
 ---
 
@@ -143,8 +144,8 @@ All networking, state synchronization, keychain identity, artwork caching, and L
          │                   ├── KeychainIdentityStore, HostProfileStore & LibraryCacheStore
          │                   └── DemoAMRTransport (complete offline fixture implementation)
          │
-         ├──► Sources/AMRWidgets   ──► ActivityKit Live Activities & Dynamic Island
-         └──► Tests/AMRKitTests    ──► Swift Testing suite (decoding, stores, transport, queue & library)
+         ├──► Sources/AMRWidgets   ──► Interactive Live Activities (LiveActivityIntent) & Dynamic Island
+         └──► Tests/AMRKitTests    ──► 38 Swift Testing unit tests across 5 suites (contracts, vDSP FFT, stores, QR & Demo)
 ```
 
 ---
@@ -177,7 +178,7 @@ cd amr-client-ios
    ./build_app.sh run
    ```
 
-> **Language Support:** Both **English** and **Russian** localizations are bundled natively in [Localizable.xcstrings](Resources/Localizable.xcstrings) and follow iOS system language preferences automatically.
+> **Language Support:** **English (`en`)** is the primary development and default interface language, with full **Russian (`ru`)** localization bundled in [Localizable.xcstrings](Resources/Localizable.xcstrings) and an instant in-app **English / Русский / System** language selector inside *System & Device*.
 
 ---
 
