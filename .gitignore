@@ -1,0 +1,15 @@
+.DS_Store
+*.xcuserstate
+*.xcuserdatad
+AMRClient.xcodeproj/
+DEVELOPMENT_PLAN.md
+publish/
+build/
+DerivedData/
+.build/
+*.ipa
+*.dSYM.zip
+*.dSYM
+*.xcresult
+*.mobileprovision
+AuthKey_*.p8

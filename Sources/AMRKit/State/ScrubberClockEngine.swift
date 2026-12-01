@@ -1,0 +1,90 @@
+import Foundation
+
+/// Phase-locked loop (PLL) time interpolator for smooth scrubber progress between
+/// server `status_update` packets without jitter or visual snap-back.
+public struct ScrubberClockEngine: Sendable, Equatable {
+    public private(set) var anchorPosition: Double = 0
+    public private(set) var anchorDate: Date = Date()
+    public private(set) var duration: Double = 0
+    public private(set) var isPlaying: Bool = false
+    public private(set) var isScrubbing: Bool = false
+    public private(set) var scrubTargetPosition: Double?
+
+    public init() {}
+
+    /// Synchronizes local PLL clock with authoritative server player state.
+    public mutating func synchronize(
+        position: Double,
+        duration: Double,
+        isPlaying: Bool,
+        trackChanged: Bool = false,
+        at now: Date = Date()
+    ) {
+        let clampedDuration = max(0, duration)
+        let clampedPosition = max(0, min(clampedDuration > 0 ? clampedDuration : position, position))
+        self.duration = clampedDuration
+
+        if isScrubbing {
+            return
+        }
+
+        let currentInterpolated = self.position(at: now)
+        let drift = abs(currentInterpolated - clampedPosition)
+
+        if trackChanged || self.isPlaying != isPlaying || drift >= 0.85 || clampedPosition < 1.0 {
+            self.anchorPosition = clampedPosition
+            self.anchorDate = now
+        }
+        self.isPlaying = isPlaying
+    }
+
+    public mutating func beginScrubbing(at position: Double? = nil, now: Date = Date()) {
+        isScrubbing = true
+        scrubTargetPosition = position ?? self.position(at: now)
+    }
+
+    public mutating func updateScrubbing(to position: Double) {
+        let upper = duration > 0 ? duration : position
+        scrubTargetPosition = max(0, min(upper, position))
+    }
+
+    public mutating func commitScrubbing(at finalPosition: Double, now: Date = Date()) {
+        let upper = duration > 0 ? duration : finalPosition
+        let clamped = max(0, min(upper, finalPosition))
+        isScrubbing = false
+        scrubTargetPosition = nil
+        anchorPosition = clamped
+        anchorDate = now
+    }
+
+    public mutating func cancelScrubbing() {
+        isScrubbing = false
+        scrubTargetPosition = nil
+    }
+
+    public mutating func reset(at now: Date = Date()) {
+        anchorPosition = 0
+        anchorDate = now
+        duration = 0
+        isPlaying = false
+        isScrubbing = false
+        scrubTargetPosition = nil
+    }
+
+    /// Computes instantaneous track position in seconds for the given wall-clock instant.
+    public func position(at now: Date = Date()) -> Double {
+        if isScrubbing, let scrubTargetPosition {
+            return scrubTargetPosition
+        }
+        let raw: Double
+        if isPlaying {
+            raw = anchorPosition + max(0, now.timeIntervalSince(anchorDate))
+        } else {
+            raw = anchorPosition
+        }
+        if duration > 0 {
+            return max(0, min(duration, raw))
+        }
+        return max(0, raw)
+    }
+}
