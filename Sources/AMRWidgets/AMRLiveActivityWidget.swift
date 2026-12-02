@@ -18,254 +18,359 @@ struct AMRWidgetsBundle: WidgetBundle {
     }
 }
 
+/// Native iOS 26+ Liquid Glass Lock Screen Media Player & Dynamic Island Live Activity.
+/// Uses translucent refractive Lock Screen platter tinting (`activityBackgroundTint` at low alpha)
+/// and Apple Now Playing layout hierarchy (crisp cover art, live scrubber + timestamps + centered Lossless badge,
+/// and borderless luminous white SF Symbol transport controls).
 struct AMRPlaybackLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: AMRPlaybackActivityAttributes.self) { context in
-            lockScreenView(context: context)
-                .activityBackgroundTint(Color.black)
+            lockScreenLiquidGlassPlayer(context: context)
+                .activityBackgroundTint(liquidGlassPlatterTint(for: context.state.tintRGB))
                 .activitySystemActionForegroundColor(.white)
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    artworkThumbnail(data: context.state.artworkJPEGData, size: 48, cornerRadius: 10, isPlaying: context.state.isPlaying)
+                    artworkThumbnail(
+                        data: context.state.artworkJPEGData,
+                        size: 50,
+                        cornerRadius: 12,
+                        isPlaying: context.state.isPlaying
+                    )
                 }
                 DynamicIslandExpandedRegion(.center) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(context.state.trackTitle)
-                            .font(.system(size: 15, weight: .bold))
+                            .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
-                        Text(context.state.artistName)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.68))
+                        Text(subtitleText(for: context.state))
+                            .font(.system(size: 13, weight: .regular))
+                            .foregroundStyle(.white.opacity(0.64))
                             .lineLimit(1)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    Text(shortRateBadge(context.state.qualityLabel))
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundStyle(Color(red: 0.39, green: 0.82, blue: 1.0))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3.5)
-                        .background(Color.white.opacity(0.10), in: Capsule())
+                    Image(systemName: "waveform")
+                        .font(.system(size: 16, weight: .semibold))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(.white.opacity(context.state.isPlaying ? 0.86 : 0.45))
+                        .padding(.trailing, 2)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(spacing: 10) {
-                        if context.state.duration > 1 {
-                            ProgressView(
-                                value: min(max(0, context.state.progress), context.state.duration),
-                                total: max(1, context.state.duration)
-                            )
-                            .tint(.white)
-                        }
-
-                        HStack(spacing: 0) {
-                            Button(intent: AMRPlaybackCommandIntent(command: .toggleFavorite)) {
-                                Image(systemName: context.state.isFavorited ? "star.fill" : "star")
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(context.state.isFavorited ? .white : .white.opacity(0.62))
-                                    .frame(width: 38, height: 34)
-                            }
-                            .buttonStyle(.plain)
-
-                            Spacer()
-
-                            Button(intent: AMRPlaybackCommandIntent(command: .previousTrack)) {
-                                Image(systemName: "backward.end.fill")
-                                    .font(.system(size: 17, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 42, height: 34)
-                            }
-                            .buttonStyle(.plain)
-
-                            Spacer()
-
-                            Button(intent: AMRPlaybackCommandIntent(command: .playPause)) {
-                                Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
-                                    .font(.system(size: 17, weight: .bold))
-                                    .foregroundStyle(.black)
-                                    .frame(width: 52, height: 36)
-                                    .background(Color.white, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-
-                            Spacer()
-
-                            Button(intent: AMRPlaybackCommandIntent(command: .nextTrack)) {
-                                Image(systemName: "forward.end.fill")
-                                    .font(.system(size: 17, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 42, height: 34)
-                            }
-                            .buttonStyle(.plain)
-
-                            Spacer()
-
-                            Image(systemName: "hifispeaker.fill")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(Color(red: 0.19, green: 0.82, blue: 0.35))
-                                .frame(width: 38, height: 34)
-                        }
+                        scrubberAndTimestampsRow(state: context.state, compact: true)
+                        transportControlsRow(state: context.state, compact: true)
                     }
                     .padding(.top, 4)
                 }
             } compactLeading: {
-                artworkThumbnail(data: context.state.artworkJPEGData, size: 23, cornerRadius: 6, isPlaying: context.state.isPlaying)
+                artworkThumbnail(
+                    data: context.state.artworkJPEGData,
+                    size: 24,
+                    cornerRadius: 6,
+                    isPlaying: context.state.isPlaying
+                )
             } compactTrailing: {
-                HStack(spacing: 4) {
-                    Image(systemName: context.state.isPlaying ? "waveform" : "pause.fill")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(context.state.isPlaying ? Color(red: 0.19, green: 0.82, blue: 0.35) : .white.opacity(0.65))
-                    Text(ultraCompactRate(context.state.qualityLabel))
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundStyle(Color(red: 0.39, green: 0.82, blue: 1.0))
-                }
+                Image(systemName: context.state.isPlaying ? "waveform" : "pause.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(.white.opacity(context.state.isPlaying ? 0.90 : 0.58))
             } minimal: {
-                artworkThumbnail(data: context.state.artworkJPEGData, size: 22, cornerRadius: 11, isPlaying: context.state.isPlaying)
+                artworkThumbnail(
+                    data: context.state.artworkJPEGData,
+                    size: 22,
+                    cornerRadius: 11,
+                    isPlaying: context.state.isPlaying
+                )
             }
         }
     }
+
+    // MARK: - Lock Screen Liquid Glass Now Playing Platter
 
     @ViewBuilder
-    private func lockScreenView(context: ActivityViewContext<AMRPlaybackActivityAttributes>) -> some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 12) {
-                artworkThumbnail(data: context.state.artworkJPEGData, size: 52, cornerRadius: 10, isPlaying: context.state.isPlaying)
+    private func lockScreenLiquidGlassPlayer(context: ActivityViewContext<AMRPlaybackActivityAttributes>) -> some View {
+        VStack(spacing: 13) {
+            // 1. Header: Album Cover + Track / Artist + Subtle Waveform Indicator
+            HStack(spacing: 13) {
+                artworkThumbnail(
+                    data: context.state.artworkJPEGData,
+                    size: 54,
+                    cornerRadius: 12,
+                    isPlaying: context.state.isPlaying
+                )
 
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 2.5) {
                     Text(context.state.trackTitle)
-                        .font(.system(size: 15.5, weight: .bold))
+                        .font(.system(size: 15.5, weight: .semibold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
 
-                    Text("\(context.state.artistName) • \(context.attributes.hostName)")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.68))
+                    Text(subtitleText(for: context.state))
+                        .font(.system(size: 14, weight: .regular))
+                        .foregroundStyle(.white.opacity(0.65))
                         .lineLimit(1)
                 }
 
-                Spacer(minLength: 6)
+                Spacer(minLength: 8)
 
-                Text(shortRateBadge(context.state.qualityLabel))
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(Color(red: 0.39, green: 0.82, blue: 1.0))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.white.opacity(0.10), in: Capsule())
+                Image(systemName: "waveform")
+                    .font(.system(size: 16.5, weight: .semibold))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(.white.opacity(context.state.isPlaying ? 0.84 : 0.42))
             }
 
-            if context.state.duration > 1 {
-                GeometryReader { geo in
-                    let frac = min(1.0, max(0.0, context.state.progress / max(1.0, context.state.duration)))
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(Color.white.opacity(0.16))
-                            .frame(height: 3.5)
-                        Capsule()
-                            .fill(Color.white)
-                            .frame(width: max(4, geo.size.width * frac), height: 3.5)
+            // 2. Live Scrubber Bar + Elapsed / Centered Lossless Badge / Remaining
+            scrubberAndTimestampsRow(state: context.state, compact: false)
+
+            // 3. Native iOS Lock Screen Transport Controls (borderless white SF Symbols)
+            transportControlsRow(state: context.state, compact: false)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+    }
+
+    // MARK: - Scrubber & Timestamps
+
+    @ViewBuilder
+    private func scrubberAndTimestampsRow(
+        state: AMRPlaybackActivityAttributes.ContentState,
+        compact: Bool
+    ) -> some View {
+        let total = max(0, state.duration)
+        let clampedPos = min(max(0, state.progress), max(1, total))
+        let showsHours = total >= 3600
+
+        VStack(spacing: 5) {
+            if total > 1 {
+                if state.isPlaying,
+                   let start = state.playbackStartDate,
+                   let end = state.playbackEndDate,
+                   end > start {
+                    ProgressView(
+                        timerInterval: start...end,
+                        countsDown: false,
+                        label: { EmptyView() },
+                        currentValueLabel: { EmptyView() }
+                    )
+                    .progressViewStyle(.linear)
+                    .tint(.white.opacity(0.88))
+                } else {
+                    ProgressView(value: clampedPos, total: max(1, total))
+                        .progressViewStyle(.linear)
+                        .tint(.white.opacity(0.82))
+                }
+
+                HStack(spacing: 6) {
+                    if state.isPlaying,
+                       let start = state.playbackStartDate,
+                       let end = state.playbackEndDate,
+                       end > start {
+                        Text(timerInterval: start...end, pauseTime: nil, countsDown: false, showsHours: showsHours)
+                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.54))
+                            .frame(width: 48, alignment: .leading)
+                    } else {
+                        Text(formatClock(clampedPos))
+                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.54))
+                            .frame(width: 48, alignment: .leading)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    losslessQualityPill(state.qualityLabel)
+
+                    Spacer(minLength: 4)
+
+                    if state.isPlaying,
+                       let start = state.playbackStartDate,
+                       let end = state.playbackEndDate,
+                       end > start {
+                        Text("-\(timerInterval: start...end, pauseTime: nil, countsDown: true, showsHours: showsHours)")
+                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                            .multilineTextAlignment(.trailing)
+                            .foregroundStyle(.white.opacity(0.54))
+                            .frame(width: 54, alignment: .trailing)
+                    } else {
+                        Text("-\(formatClock(max(0, total - clampedPos)))")
+                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.54))
+                            .frame(width: 54, alignment: .trailing)
                     }
                 }
-                .frame(height: 4)
-            }
-
-            HStack(spacing: 0) {
-                Button(intent: AMRPlaybackCommandIntent(command: .toggleFavorite)) {
-                    Image(systemName: context.state.isFavorited ? "star.fill" : "star")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(context.state.isFavorited ? .white : .white.opacity(0.65))
-                        .frame(width: 40, height: 34)
+            } else {
+                HStack {
+                    Text("LIVE")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .tracking(0.6)
+                        .foregroundStyle(.white.opacity(0.58))
+                    Spacer()
+                    losslessQualityPill(state.qualityLabel)
                 }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                Button(intent: AMRPlaybackCommandIntent(command: .previousTrack)) {
-                    Image(systemName: "backward.end.fill")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 44, height: 34)
-                        .background(Color.white.opacity(0.10), in: Capsule())
-                }
-                .buttonStyle(.plain)
-
-                Spacer().frame(width: 14)
-
-                Button(intent: AMRPlaybackCommandIntent(command: .playPause)) {
-                    Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 17, weight: .bold))
-                        .foregroundStyle(.black)
-                        .frame(width: 56, height: 36)
-                        .background(Color.white, in: Capsule())
-                }
-                .buttonStyle(.plain)
-
-                Spacer().frame(width: 14)
-
-                Button(intent: AMRPlaybackCommandIntent(command: .nextTrack)) {
-                    Image(systemName: "forward.end.fill")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 44, height: 34)
-                        .background(Color.white.opacity(0.10), in: Capsule())
-                }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                Image(systemName: "hifispeaker.fill")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Color(red: 0.19, green: 0.82, blue: 0.35))
-                    .frame(width: 40, height: 34)
             }
         }
-        .padding(14)
+        .padding(.top, compact ? 0 : 1)
     }
+
+    // MARK: - Transport Controls (1:1 Native iOS Lock Screen Media Player)
+
+    @ViewBuilder
+    private func transportControlsRow(
+        state: AMRPlaybackActivityAttributes.ContentState,
+        compact: Bool
+    ) -> some View {
+        HStack(spacing: 0) {
+            Button(intent: AMRPlaybackCommandIntent(command: .toggleFavorite)) {
+                Image(systemName: state.isFavorited ? "star.fill" : "star")
+                    .font(.system(size: compact ? 17.5 : 19, weight: .medium))
+                    .foregroundStyle(.white.opacity(state.isFavorited ? 0.96 : 0.58))
+                    .frame(width: 40, height: compact ? 34 : 38)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+
+            Button(intent: AMRPlaybackCommandIntent(command: .previousTrack)) {
+                Image(systemName: "backward.fill")
+                    .font(.system(size: compact ? 21 : 23, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.94))
+                    .frame(width: 48, height: compact ? 34 : 38)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Spacer().frame(width: compact ? 18 : 24)
+
+            Button(intent: AMRPlaybackCommandIntent(command: .playPause)) {
+                Image(systemName: state.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: compact ? 27 : 30, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 54, height: compact ? 36 : 40)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Spacer().frame(width: compact ? 18 : 24)
+
+            Button(intent: AMRPlaybackCommandIntent(command: .nextTrack)) {
+                Image(systemName: "forward.fill")
+                    .font(.system(size: compact ? 21 : 23, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.94))
+                    .frame(width: 48, height: compact ? 34 : 38)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+
+            Image(systemName: "airplayaudio")
+                .font(.system(size: compact ? 17 : 18.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.58))
+                .frame(width: 40, height: compact ? 34 : 38)
+        }
+    }
+
+    // MARK: - Helpers
 
     @ViewBuilder
     private func artworkThumbnail(data: Data?, size: CGFloat, cornerRadius: CGFloat, isPlaying: Bool) -> some View {
         if let data, let uiImage = UIImage(data: data) {
             Image(uiImage: uiImage)
                 .resizable()
+                .interpolation(.high)
                 .scaledToFill()
                 .frame(width: size, height: size)
                 .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .stroke(Color.white.opacity(0.16), lineWidth: 0.5)
+                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.6)
                 )
+                .shadow(color: .black.opacity(size > 30 ? 0.28 : 0.0), radius: 7, y: 3)
         } else {
             ZStack {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color(red: 0.83, green: 0.08, blue: 0.26), Color(red: 0.23, green: 0.05, blue: 0.64)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                Image(systemName: isPlaying ? "waveform" : "hifispeaker.fill")
-                    .font(.system(size: size * 0.45, weight: .bold))
-                    .foregroundStyle(.white)
+                    .fill(Color.white.opacity(0.14))
+                Image(systemName: isPlaying ? "music.note" : "pause.fill")
+                    .font(.system(size: size * 0.42, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.82))
             }
             .frame(width: size, height: size)
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.6)
+            )
         }
     }
 
-    private func shortRateBadge(_ raw: String) -> String {
-        if raw.count <= 14 { return raw }
-        return String(raw.prefix(14))
+    @ViewBuilder
+    private func losslessQualityPill(_ raw: String) -> some View {
+        let label = appleStyleQualityLabel(raw)
+        if !label.isEmpty {
+            HStack(spacing: 3.5) {
+                Image(systemName: "waveform")
+                    .font(.system(size: 8.5, weight: .semibold))
+                Text(label)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(.white.opacity(0.60))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(Color.white.opacity(0.08), in: Capsule())
+        }
     }
 
-    private func ultraCompactRate(_ raw: String) -> String {
-        if raw.contains("192") { return "192k" }
-        if raw.contains("176") { return "176k" }
-        if raw.contains("96") { return "96k" }
-        if raw.contains("88") { return "88k" }
-        if raw.contains("48") { return "48k" }
-        if raw.contains("44") { return "44k" }
-        if raw.uppercased().contains("DSD") { return "DSD" }
-        return "HiFi"
+    private func subtitleText(for state: AMRPlaybackActivityAttributes.ContentState) -> String {
+        let artist = state.artistName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let album = state.albumName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if album.isEmpty || album.caseInsensitiveCompare(state.trackTitle) == .orderedSame {
+            return artist
+        }
+        return "\(artist) — \(album)"
+    }
+
+    private func appleStyleQualityLabel(_ raw: String) -> String {
+        let upper = raw.uppercased()
+        if upper.contains("DSD") {
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if upper.contains("ALAC") {
+            let suffix = raw.replacingOccurrences(of: "ALAC", with: "", options: .caseInsensitive)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if suffix.contains("192") || suffix.contains("176") || suffix.contains("96") || suffix.contains("88") {
+                return suffix.isEmpty ? "Hi-Res Lossless" : "Hi-Res \(suffix)"
+            }
+            return suffix.isEmpty ? "Lossless" : "Lossless \(suffix)"
+        }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func liquidGlassPlatterTint(for rgb: [Int]?) -> Color {
+        guard let rgb, rgb.count >= 3 else {
+            // Subtle smoked frosted glass so white text stays crisp over bright wallpapers
+            // while letting Lock Screen wallpaper blur & Liquid Glass refraction shine through.
+            return Color(red: 0.08, green: 0.08, blue: 0.11).opacity(0.26)
+        }
+        // Darken vibrant cover hue into smoked Liquid Glass wash (~26% opacity)
+        let r = (Double(max(0, min(255, rgb[0]))) / 255.0) * 0.42
+        let g = (Double(max(0, min(255, rgb[1]))) / 255.0) * 0.42
+        let b = (Double(max(0, min(255, rgb[2]))) / 255.0) * 0.42
+        return Color(red: r, green: g, blue: b).opacity(0.28)
+    }
+
+    private func formatClock(_ seconds: Double) -> String {
+        guard seconds.isFinite && seconds >= 0 else { return "0:00" }
+        let total = Int(seconds.rounded(.down))
+        let hrs = total / 3600
+        let mins = (total % 3600) / 60
+        let secs = total % 60
+        if hrs > 0 {
+            return String(format: "%d:%02d:%02d", hrs, mins, secs)
+        }
+        return String(format: "%d:%02d", mins, secs)
     }
 }

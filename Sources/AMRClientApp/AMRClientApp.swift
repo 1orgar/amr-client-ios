@@ -41,10 +41,13 @@ struct AMRClientApp: App {
         let progressBucket: Int
         let durationBucket: Int
         let isVolumeAvailable: Bool
+        let ambientTint: [Int]?
     }
 
     private var systemSyncTrigger: SystemSyncTrigger {
-        SystemSyncTrigger(
+        let safePos = session.playerStatus.position.isFinite ? max(0, session.playerStatus.position) : 0
+        let safeDur = session.playerStatus.duration.isFinite ? max(0, session.playerStatus.duration) : 0
+        return SystemSyncTrigger(
             connectionState: session.connectionState,
             preferLockScreen: session.preferLockScreenControls,
             preferHardwareVolume: session.preferHardwareVolumeControls,
@@ -56,9 +59,10 @@ struct AMRClientApp: App {
             isFavorited: session.playerStatus.track?.favorited ?? false,
             qualityPill: session.playerStatus.shortQualityPill,
             isPlaying: session.playerStatus.isPlaying,
-            progressBucket: Int((session.playerStatus.position / 15.0).rounded(.down)),
-            durationBucket: Int(session.playerStatus.duration.rounded()),
-            isVolumeAvailable: session.playerStatus.isVolumeControlAvailable
+            progressBucket: Int((safePos / 15.0).rounded(.down)),
+            durationBucket: Int(safeDur.rounded()),
+            isVolumeAvailable: session.playerStatus.isVolumeControlAvailable,
+            ambientTint: session.ambientRGB.first
         )
     }
 

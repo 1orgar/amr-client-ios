@@ -21,6 +21,7 @@ public final class AMRLiveActivityController {
         let isPlaying: Bool
         let isFavorited: Bool
         let hasThumb: Bool
+        let tintRGB: [Int]?
         let progressBucket: Int
     }
 
@@ -29,6 +30,7 @@ public final class AMRLiveActivityController {
     private var needsResync = false
     private var currentActivityID: String?
     private var lastSignature: SyncSignature?
+    private var lastAnchorEndDate: Date?
 
     private var thumbCacheByPath: [String: Data] = [:]
     private var inFlightThumbPath: String?
@@ -92,7 +94,29 @@ public final class AMRLiveActivityController {
 
         let safePosition = session.playerStatus.position.isFinite ? max(0, session.playerStatus.position) : 0
         let safeDuration = session.playerStatus.duration.isFinite ? max(0, session.playerStatus.duration) : 0
+        let now = Date()
+        let computedStart: Date?
+        let computedEnd: Date?
+        if safeDuration > 1 {
+            let clampedPos = min(safePosition, safeDuration)
+            computedStart = now.addingTimeInterval(-clampedPos)
+            computedEnd = now.addingTimeInterval(max(0.5, safeDuration - clampedPos))
+        } else {
+            computedStart = nil
+            computedEnd = nil
+        }
+
+        let primaryTint: [Int]? = {
+            guard let rgb = session.ambientRGB.first, rgb.count >= 3 else { return nil }
+            return [rgb[0], rgb[1], rgb[2]]
+        }()
+
         let progressBucket = Int((safePosition / 15.0).rounded(.down))
+        let didSeekJump: Bool = {
+            guard let prevEnd = lastAnchorEndDate, let newEnd = computedEnd else { return false }
+            return abs(prevEnd.timeIntervalSince(newEnd)) > 2.5
+        }()
+
         let signature = SyncSignature(
             hostName: hostName,
             trackId: track.id,
@@ -103,10 +127,12 @@ public final class AMRLiveActivityController {
             isPlaying: session.playerStatus.isPlaying,
             isFavorited: track.favorited,
             hasThumb: thumbData != nil,
+            tintRGB: primaryTint,
             progressBucket: progressBucket
         )
 
-        if signature == lastSignature,
+        if !didSeekJump,
+           signature == lastSignature,
            let currentActivityID,
            Self.isActivityActive(id: currentActivityID) {
             return
@@ -121,17 +147,22 @@ public final class AMRLiveActivityController {
             isFavorited: track.favorited,
             progress: safePosition,
             duration: safeDuration,
+            playbackStartDate: computedStart,
+            playbackEndDate: computedEnd,
+            tintRGB: primaryTint,
             artworkJPEGData: thumbData
         )
 
-        // 1. Update existing tracked or adopted active Live Activity in-place
-        if let adoptedID = await Self.updateOrAdoptExistingActivity(
-            preferredID: currentActivityID,
-            hostName: hostName,
-            state: contentState
-        ) {
+        // 1. Update existing tracked active Live Activity in-place (once owned by this launch)
+        if let existingID = currentActivityID,
+           let adoptedID = await Self.updateOrAdoptExistingActivity(
+               preferredID: existingID,
+               hostName: hostName,
+               state: contentState
+           ) {
             currentActivityID = adoptedID
             lastSignature = signature
+            lastAnchorEndDate = computedEnd
             return
         }
 
@@ -148,11 +179,13 @@ public final class AMRLiveActivityController {
             )
             currentActivityID = created.id
             lastSignature = signature
+            lastAnchorEndDate = computedEnd
             Self.logger.info("Started Live Activity \(created.id, privacy: .public) for \(track.name, privacy: .public)")
         } catch {
             Self.logger.error("Failed to start Live Activity: \(error.localizedDescription, privacy: .public)")
             currentActivityID = nil
             lastSignature = nil
+            lastAnchorEndDate = nil
         }
     }
 
@@ -178,7 +211,7 @@ public final class AMRLiveActivityController {
             }
 
             guard let sourceImage,
-                  let compactJPEG = Self.makeCompactActivityJPEG(from: sourceImage, maxBytes: 2200) else {
+                  let compactJPEG = Self.makeCompactActivityJPEG(from: sourceImage, maxBytes: 3150) else {
                 return
             }
 
@@ -192,10 +225,11 @@ public final class AMRLiveActivityController {
 
     private static func makeCompactActivityJPEG(from image: UIImage, maxBytes: Int) -> Data? {
         let attempts: [(side: CGFloat, quality: CGFloat)] = [
-            (64, 0.56),
-            (56, 0.48),
-            (48, 0.42),
-            (40, 0.36)
+            (112, 0.58),
+            (96, 0.54),
+            (84, 0.50),
+            (72, 0.46),
+            (60, 0.42)
         ]
         let format = UIGraphicsImageRendererFormat.default()
         format.scale = 1.0
@@ -218,6 +252,7 @@ public final class AMRLiveActivityController {
 
     public func endAllActivities() async {
         lastSignature = nil
+        lastAnchorEndDate = nil
         currentActivityID = nil
         for activity in Activity<AMRPlaybackActivityAttributes>.activities {
             await activity.end(nil, dismissalPolicy: .immediate)

@@ -2,7 +2,7 @@ import ActivityKit
 import Foundation
 
 /// Live Activity attributes shared between `AMRClientApp` and `AMRWidgets`
-/// for Dynamic Island and Lock Screen now-playing telemetry & interactive buttons.
+/// for Dynamic Island and Lock Screen Liquid Glass now-playing controls.
 public struct AMRPlaybackActivityAttributes: ActivityAttributes, Sendable {
     public struct ContentState: Codable, Hashable, Sendable {
         public var trackTitle: String
@@ -13,6 +13,9 @@ public struct AMRPlaybackActivityAttributes: ActivityAttributes, Sendable {
         public var isFavorited: Bool
         public var progress: Double
         public var duration: Double
+        public var playbackStartDate: Date?
+        public var playbackEndDate: Date?
+        public var tintRGB: [Int]?
         public var artworkJPEGData: Data?
 
         public init(
@@ -24,6 +27,9 @@ public struct AMRPlaybackActivityAttributes: ActivityAttributes, Sendable {
             isFavorited: Bool = false,
             progress: Double,
             duration: Double,
+            playbackStartDate: Date? = nil,
+            playbackEndDate: Date? = nil,
+            tintRGB: [Int]? = nil,
             artworkJPEGData: Data? = nil
         ) {
             self.trackTitle = trackTitle
@@ -34,6 +40,9 @@ public struct AMRPlaybackActivityAttributes: ActivityAttributes, Sendable {
             self.isFavorited = isFavorited
             self.progress = progress
             self.duration = duration
+            self.playbackStartDate = playbackStartDate
+            self.playbackEndDate = playbackEndDate
+            self.tintRGB = tintRGB
             self.artworkJPEGData = artworkJPEGData
         }
     }
