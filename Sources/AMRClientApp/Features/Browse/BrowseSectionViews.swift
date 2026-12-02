@@ -168,10 +168,7 @@ public struct HomeFeedContentView: View {
                 }
                 .padding(.top, 4)
 
-                // 2. Account Status Card (`#home-account-card` — always rendered like PWA)
-                homeAccountStatusCard
-
-                // 3. Section 1: `Подборка лучших` / `Top Picks` (`#home-hero-section`)
+                // 2. Section 1: `Подборка лучших` / `Top Picks` (`#home-hero-section`)
                 heroCarouselSection(resolvedHeroCards)
 
                 // 4. Section 2: `Еженедельные миксы ›` / `Weekly Mixes ›` (`#home-mixes-section`)
@@ -470,99 +467,6 @@ public struct HomeFeedContentView: View {
         .sheet(isPresented: $showSystemInfoSheet) {
             AMRSystemInfoSheet(session: session)
         }
-    }
-
-    // MARK: - Account Status Card (`#home-account-card`)
-
-    private var homeAccountStatusCard: some View {
-        let isAuthed = session.isCloudCatalogAuthorized || session.isDemoMode
-        let statusColor = isAuthed ? OLEDTheme.emerald : OLEDTheme.crimsonLive
-        let badgeText = isAuthed
-            ? AMRLocalization.string("home.acc.synced", en: "SYNCHRONIZED", ru: "СИНХРОНИЗИРОВАНО")
-            : AMRLocalization.string("home.acc.sign_in", en: "SIGN IN REQUIRED", ru: "ТРЕБУЕТСЯ ВХОД")
-        let titleText: String = {
-            if session.isDemoMode {
-                return "Apple Music • Studio Demo"
-            }
-            if let email = session.accountStatus?.macAppleId, !email.isEmpty {
-                return email
-            }
-            return "Apple Music Cloud Catalog"
-        }()
-        let subText: String = {
-            if let sf = session.accountStatus?.storefront, !sf.isEmpty {
-                let syncMsg = session.cloudSyncStatus?.message ?? ""
-                return syncMsg.isEmpty ? "Storefront: \(sf.uppercased())" : "\(sf.uppercased()) • \(syncMsg)"
-            }
-            if isAuthed {
-                return AMRLocalization.string("home.acc.ready_sub", en: "Personal mixes, stations & library active", ru: "Персональные миксы, станции и медиатека активны")
-            }
-            return AMRLocalization.string("home.account.sub", en: "Unlock My Station, Discovery mixes & recommendations", ru: "Откройте Мою станцию, миксы и рекомендации")
-        }()
-
-        return Button {
-            HapticsManager.tap()
-            showSystemInfoSheet = true
-        } label: {
-            HStack(spacing: 12) {
-                ZStack(alignment: .bottomTrailing) {
-                    Circle()
-                        .fill(Color.white.opacity(0.08))
-                        .frame(width: 40, height: 40)
-                        .overlay {
-                            Image(systemName: "apple.logo")
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundStyle(.white)
-                        }
-
-                    Circle()
-                        .fill(statusColor)
-                        .frame(width: 10, height: 10)
-                        .overlay(Circle().stroke(OLEDTheme.surfaceCard, lineWidth: 1.5))
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(titleText)
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(OLEDTheme.primaryText)
-                            .lineLimit(1)
-
-                        Text(badgeText)
-                            .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(statusColor)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(statusColor.opacity(0.14), in: Capsule())
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-
-                    Text(subText)
-                        .font(.system(size: 12))
-                        .foregroundStyle(OLEDTheme.secondaryText)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 6)
-
-                HStack(spacing: 3) {
-                    Text(AMRLocalization.string("home.acc.diag", en: "Diagnostics", ru: "Диагностика"))
-                        .font(.system(size: 12, weight: .semibold))
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .bold))
-                }
-                .foregroundStyle(OLEDTheme.secondaryText)
-                .fixedSize(horizontal: true, vertical: false)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 13)
-            .background(OLEDTheme.surfaceCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(isAuthed ? OLEDTheme.hairlineBorder : OLEDTheme.crimsonLive.opacity(0.35), lineWidth: 1)
-            )
-        }
-        .buttonStyle(.plain)
     }
 
     // MARK: - Section 1: Hero Carousel (`#home-hero-carousel`)

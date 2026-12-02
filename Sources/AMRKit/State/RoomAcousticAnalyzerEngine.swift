@@ -234,14 +234,7 @@ public final class RoomMicrophoneCalibrator {
             }
 
             let ring = self.collector
-            inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, _ in
-                guard let channelData = buffer.floatChannelData?[0] else { return }
-                ring.append(
-                    channelSamples: channelData,
-                    count: Int(buffer.frameLength),
-                    sampleRate: buffer.format.sampleRate
-                )
-            }
+            Self.installMicrophoneTap(on: inputNode, format: format, ring: ring)
             engine.prepare()
             try engine.start()
             self.audioEngine = engine
@@ -378,6 +371,21 @@ public final class RoomMicrophoneCalibrator {
             ?? session.dspSettings?.outputDeviceName
             ?? AMRLocalization.string("room.default_label", en: "Listening Room", ru: "Комната")
         return "\(outName) (\(formatter.string(from: Date())))"
+    }
+
+    nonisolated private static func installMicrophoneTap(
+        on inputNode: AVAudioInputNode,
+        format: AVAudioFormat,
+        ring: AudioSampleRingCollector
+    ) {
+        inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, _ in
+            guard let channelData = buffer.floatChannelData?[0] else { return }
+            ring.append(
+                channelSamples: channelData,
+                count: Int(buffer.frameLength),
+                sampleRate: buffer.format.sampleRate
+            )
+        }
     }
 
     private func teardownAudioEngine() {

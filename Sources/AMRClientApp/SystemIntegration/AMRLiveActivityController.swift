@@ -90,7 +90,9 @@ public final class AMRLiveActivityController {
             triggerThumbnailFetch(for: artPath, session: session)
         }
 
-        let progressBucket = Int((session.playerStatus.position / 15.0).rounded(.down))
+        let safePosition = session.playerStatus.position.isFinite ? max(0, session.playerStatus.position) : 0
+        let safeDuration = session.playerStatus.duration.isFinite ? max(0, session.playerStatus.duration) : 0
+        let progressBucket = Int((safePosition / 15.0).rounded(.down))
         let signature = SyncSignature(
             hostName: hostName,
             trackId: track.id,
@@ -117,8 +119,8 @@ public final class AMRLiveActivityController {
             qualityLabel: quality,
             isPlaying: session.playerStatus.isPlaying,
             isFavorited: track.favorited,
-            progress: session.playerStatus.position,
-            duration: max(0, session.playerStatus.duration),
+            progress: safePosition,
+            duration: safeDuration,
             artworkJPEGData: thumbData
         )
 

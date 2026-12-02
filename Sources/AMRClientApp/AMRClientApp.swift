@@ -74,10 +74,16 @@ struct AMRClientApp: App {
                     #if DEBUG
                     if ProcessInfo.processInfo.arguments.contains("--landscape"),
                        let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
-                        windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
+                        windowScene.requestGeometryUpdate(
+                            .iOS(interfaceOrientations: .landscapeRight),
+                            errorHandler: Self.noopGeometryErrorHandler()
+                        )
                     } else if ProcessInfo.processInfo.arguments.contains("--portrait"),
                               let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
-                        windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
+                        windowScene.requestGeometryUpdate(
+                            .iOS(interfaceOrientations: .portrait),
+                            errorHandler: Self.noopGeometryErrorHandler()
+                        )
                     }
                     if ProcessInfo.processInfo.arguments.contains("--demo") {
                         await session.startDemoMode()
@@ -118,6 +124,10 @@ struct AMRClientApp: App {
                     }
                 }
         }
+    }
+
+    nonisolated private static func noopGeometryErrorHandler() -> (any Error) -> Void {
+        { _ in }
     }
 }
 

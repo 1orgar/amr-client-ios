@@ -81,7 +81,7 @@ public final class AMRRemoteMediaController {
                 image = nil
             }
             guard let image, self.cachedArtworkPath == artPath else { return }
-            let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+            let artwork = Self.makeMediaArtwork(image: image, boundsSize: image.size)
             self.cachedMediaArtwork = artwork
             if var current = MPNowPlayingInfoCenter.default().nowPlayingInfo {
                 current[MPMediaItemPropertyArtwork] = artwork
@@ -90,47 +90,62 @@ public final class AMRRemoteMediaController {
         }
     }
 
+    /// Creates `MPMediaItemArtwork` in a `nonisolated` context so Swift 6 never injects a `@MainActor`
+    /// runtime executor assertion into `requestHandler` (which `MediaPlayer` invokes on a background queue).
+    nonisolated private static func makeMediaArtwork(image: UIImage, boundsSize: CGSize) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: boundsSize) { _ in image }
+    }
+
+    nonisolated private static func registerCommandTarget(
+        on command: MPRemoteCommand,
+        action: @escaping @Sendable () -> Void
+    ) {
+        command.isEnabled = true
+        command.addTarget { _ in
+            action()
+            return .success
+        }
+    }
+
+    nonisolated private static func registerSeekCommandTarget(
+        on command: MPChangePlaybackPositionCommand,
+        action: @escaping @Sendable (TimeInterval) -> Void
+    ) {
+        command.isEnabled = true
+        command.addTarget { event in
+            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            action(posEvent.positionTime)
+            return .success
+        }
+    }
+
     private func ensureRemoteCommandsRegistered() {
         guard !commandsRegistered else { return }
         commandsRegistered = true
         let center = MPRemoteCommandCenter.shared()
 
-        center.playCommand.isEnabled = true
-        center.playCommand.addTarget { [weak self] _ in
+        Self.registerCommandTarget(on: center.playCommand) { [weak self] in
             Task { @MainActor in await self?.session?.play() }
-            return .success
         }
 
-        center.pauseCommand.isEnabled = true
-        center.pauseCommand.addTarget { [weak self] _ in
+        Self.registerCommandTarget(on: center.pauseCommand) { [weak self] in
             Task { @MainActor in await self?.session?.pause() }
-            return .success
         }
 
-        center.togglePlayPauseCommand.isEnabled = true
-        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+        Self.registerCommandTarget(on: center.togglePlayPauseCommand) { [weak self] in
             Task { @MainActor in await self?.session?.togglePlayPause() }
-            return .success
         }
 
-        center.nextTrackCommand.isEnabled = true
-        center.nextTrackCommand.addTarget { [weak self] _ in
+        Self.registerCommandTarget(on: center.nextTrackCommand) { [weak self] in
             Task { @MainActor in await self?.session?.nextTrack() }
-            return .success
         }
 
-        center.previousTrackCommand.isEnabled = true
-        center.previousTrackCommand.addTarget { [weak self] _ in
+        Self.registerCommandTarget(on: center.previousTrackCommand) { [weak self] in
             Task { @MainActor in await self?.session?.previousTrack() }
-            return .success
         }
 
-        center.changePlaybackPositionCommand.isEnabled = true
-        center.changePlaybackPositionCommand.addTarget { [weak self] event in
-            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
-            let target = posEvent.positionTime
+        Self.registerSeekCommandTarget(on: center.changePlaybackPositionCommand) { [weak self] target in
             Task { @MainActor in await self?.session?.commitScrub(to: target) }
-            return .success
         }
     }
 
