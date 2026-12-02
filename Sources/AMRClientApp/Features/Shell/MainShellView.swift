@@ -157,6 +157,17 @@ public struct MainShellView: View {
             }
         }
         .animation(.easeInOut(duration: 0.22), value: session.toastMessage ?? session.bannerError)
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("AMRDeepLinkOpenNotification"))) { note in
+            guard let target = note.object as? String else { return }
+            switch target {
+            case "standby", "tv":
+                showTVMode = true
+            case "signal", "dsp":
+                showSignalPathSheet = true
+            default:
+                break
+            }
+        }
     }
 
     private var portraitTabShell: some View {

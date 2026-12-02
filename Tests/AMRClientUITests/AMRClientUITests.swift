@@ -6,7 +6,9 @@ final class AMRClientUITests: XCTestCase {
         XCUIDevice.shared.orientation = .landscapeLeft
 
         let env = ProcessInfo.processInfo.environment
-        guard let outputDir = env["AMR_SCREENSHOT_DIR"], !outputDir.isEmpty else {
+        let defaults = UserDefaults.standard
+        guard let outputDir = env["AMR_SCREENSHOT_DIR"] ?? defaults.string(forKey: "AMR_SCREENSHOT_DIR"),
+              !outputDir.isEmpty else {
             // Simple rotation / Demo Mode smoke check when run via standard test schemes.
             let app = XCUIApplication()
             app.launchArguments = ["--demo"]
@@ -15,8 +17,8 @@ final class AMRClientUITests: XCTestCase {
             return
         }
 
-        let lang = env["AMR_SCREENSHOT_LANG"] ?? "en"
-        let locale = env["AMR_SCREENSHOT_LOCALE"] ?? "en_US"
+        let lang = env["AMR_SCREENSHOT_LANG"] ?? defaults.string(forKey: "AMR_SCREENSHOT_LANG") ?? "en"
+        let locale = env["AMR_SCREENSHOT_LOCALE"] ?? defaults.string(forKey: "AMR_SCREENSHOT_LOCALE") ?? "en_US"
 
         struct ShotSpec {
             let filename: String
@@ -41,7 +43,7 @@ final class AMRClientUITests: XCTestCase {
         for spec in specs {
             let app = XCUIApplication()
             app.terminate()
-            app.launchArguments = ["-AppleLanguages", "(\(lang))", "-AppleLocale", locale] + spec.args
+            app.launchArguments = ["-amr.preferred_language.v1", lang, "-AppleLanguages", "(\(lang))", "-AppleLocale", locale] + spec.args
             app.launch()
             XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
             XCUIDevice.shared.orientation = .landscapeLeft

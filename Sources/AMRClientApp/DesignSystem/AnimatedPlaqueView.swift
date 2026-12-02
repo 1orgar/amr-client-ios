@@ -41,6 +41,11 @@ public struct AMRAnimatedPlaqueSpec: Equatable, Sendable {
         artwork: String = "",
         itemType: String = ""
     ) -> AMRAnimatedPlaqueSpec? {
+        let lowerItemType = itemType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lowerItemType == "album" || lowerItemType == "song" || lowerItemType == "track" {
+            return nil
+        }
+
         let lowerTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let lowerSub = subtitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let lowerTag = tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

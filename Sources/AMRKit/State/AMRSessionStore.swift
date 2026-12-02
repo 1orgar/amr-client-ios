@@ -36,7 +36,13 @@ public final class AMRSessionStore {
     // MARK: - Live Playback & Catalog State
 
     public private(set) var playerStatus: PlayerStatus = PlayerStatus()
-    public private(set) var ambientRGB: [[Int]] = defaultAmbientRGB
+    public private(set) var ambientRGB: [[Int]] = defaultAmbientRGB {
+        didSet {
+            if ambientRGB != oldValue {
+                syncWLEDPaletteIfEnabled(ambientRGB)
+            }
+        }
+    }
     public private(set) var currentTrackBooklet: BookletInfo?
     public private(set) var currentMotionArtworkURL: URL?
     public private(set) var currentMotionArtworkHeaders: [String: String] = [:]
@@ -50,8 +56,10 @@ public final class AMRSessionStore {
     public private(set) var recentTracks: [TrackInfo] = []
     public private(set) var recentAlbums: [AlbumInfo] = []
     public private(set) var stations: [StationInfo] = []
+    public private(set) var catalogCharts: [TrackInfo] = []
     public private(set) var exploreFeed: ExploreFeedResponse?
     public private(set) var tvLibraryConfig: TVLibraryConfiguration = TVLibraryConfiguration()
+    public private(set) var isDuckingActive: Bool = false
 
     // MARK: - DSP, Acoustic & Hardware Telemetry
 
@@ -1044,6 +1052,8 @@ public final class AMRSessionStore {
         cloudSyncStatus = nil
         serverInfo = nil
         shareAccessQR = nil
+        catalogCharts = []
+        isDuckingActive = false
         tvLibraryConfig = TVLibraryConfiguration()
         dlnaDiscoveryStatus = DLNADiscoveryStatus()
         localDMRStatus = LocalDMRStatus()
@@ -2440,6 +2450,180 @@ public final class AMRSessionStore {
         }
         let cleanId = (albumId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return cleanId
+    }
+
+    // MARK: - Additional Server Parity & Shortcut Actions
+
+    private func syncWLEDPaletteIfEnabled(_ colors: [[Int]]) {
+        guard !isDemoMode,
+              wledSettings?.enabled == true,
+              !colors.isEmpty,
+              let transport = activeTransport else {
+            return
+        }
+        let encodedColors: [AnyCodable] = colors.prefix(4).map { rgb in
+            .array(rgb.prefix(3).map { .int($0) })
+        }
+        Task {
+            try? await transport.send(action: "update_wled_palette", params: ["colors": .array(encodedColors)])
+        }
+    }
+
+    public func fetchCatalogCharts() async {
+        guard let transport = activeTransport else { return }
+        struct ChartsEnvelope: Decodable {
+            let songs: [TrackInfo]
+        }
+        do {
+            let env = try await transport.request(action: "get_catalog_charts", params: [:], timeout: .seconds(12))
+            if let decoded = try? env.decode(ChartsEnvelope.self), !decoded.songs.isEmpty {
+                self.catalogCharts = decoded.songs
+            }
+        } catch {
+            // Best-effort catalog charts hydration
+        }
+    }
+
+    public func appendTracksToQueue(_ tracks: [TrackInfo]) async {
+        guard !tracks.isEmpty else { return }
+        let payload = tracks.map(Self.trackPayload)
+        await sendBestEffort(action: "append_search_results", params: ["tracks": .array(payload)])
+        toastMessage = AMRLocalization.format(
+            "queue.appended_many",
+            en: "Added %d tracks to end of queue",
+            ru: "Добавлено в конец очереди: %d",
+            tracks.count
+        )
+        if let qEnv = try? await activeTransport?.request(action: "get_queue"),
+           let q = try? qEnv.decode(PlaybackQueueInfo.self) {
+            self.queue = q
+        }
+    }
+
+    public func deselectDLNARenderer() async {
+        guard let transport = activeTransport else { return }
+        do {
+            _ = try await transport.request(action: "deselect_dlna_renderer")
+            if let devEnv = try? await transport.request(action: "get_audio_devices"),
+               let devices = try? devEnv.decode(AudioDevicesResponse.self) {
+                self.audioDevices = devices
+            }
+            if let statusEnv = try? await transport.request(action: "get_status"),
+               let updatedStatus = try? statusEnv.decode(PlayerStatus.self) {
+                applyPlayerStatus(updatedStatus, trackChanged: false)
+            }
+            toastMessage = AMRLocalization.string(
+                "signal.dlna_disconnected",
+                en: "Switched back to local Mac DAC",
+                ru: "Вывод возвращён на локальный ЦАП Mac"
+            )
+        } catch {
+            bannerError = error.localizedDescription
+        }
+    }
+
+    public func setVoiceDucking(_ enabled: Bool, reductionPercent: Double = 80.0) async {
+        guard let transport = activeTransport else { return }
+        isDuckingActive = enabled
+        do {
+            let env = try await transport.request(
+                action: "set_ducking",
+                params: [
+                    "enabled": .bool(enabled),
+                    "reduction": .double(reductionPercent)
+                ]
+            )
+            struct DuckResponse: Decodable {
+                let is_ducked: Bool?
+                let volume: Int?
+            }
+            if let resp = try? env.decode(DuckResponse.self) {
+                isDuckingActive = resp.is_ducked ?? enabled
+                if let vol = resp.volume {
+                    playerStatus.volume = vol
+                }
+            }
+            toastMessage = enabled
+                ? AMRLocalization.string("signal.duck_on", en: "Audio ducking enabled (-80%)", ru: "Приглушение звука включено (-80%)")
+                : AMRLocalization.string("signal.duck_off", en: "Volume restored", ru: "Громкость восстановлена")
+        } catch {
+            isDuckingActive = !enabled
+            bannerError = error.localizedDescription
+        }
+    }
+
+    public func toggleVoiceDucking() async {
+        await setVoiceDucking(!isDuckingActive)
+    }
+
+    public func updateTVLibraryConfiguration(_ config: TVLibraryConfiguration) async {
+        guard let transport = activeTransport else { return }
+        tvLibraryConfig = config
+        let albumDicts: [AnyCodable] = config.selectedAlbums.map { item in
+            .dictionary([
+                "name": .string(item.name),
+                "artist": .string(item.artist)
+            ])
+        }
+        let params: [String: AnyCodable] = [
+            "show_my_station": .bool(config.showMyStation),
+            "show_discovery_station": .bool(config.showDiscoveryStation),
+            "show_favorites_mix": .bool(config.showFavoritesMix),
+            "show_heavy_rotation": .bool(config.showHeavyRotation),
+            "playlists_mode": .string(config.playlistsMode),
+            "selected_playlist_names": .array(config.selectedPlaylistNames.map { .string($0) }),
+            "albums_mode": .string(config.albumsMode),
+            "selected_albums": .array(albumDicts)
+        ]
+        do {
+            let env = try await transport.request(action: "set_tv_library_config", params: params)
+            if let updated = try? env.decode(TVLibraryConfiguration.self) {
+                self.tvLibraryConfig = updated
+            }
+            toastMessage = AMRLocalization.string(
+                "tv.config_saved",
+                en: "StandBy TV library updated",
+                ru: "Библиотека ТВ-режима обновлена"
+            )
+        } catch {
+            bannerError = error.localizedDescription
+        }
+    }
+
+    public func triggerCloudSyncNow() async {
+        guard let transport = activeTransport else { return }
+        do {
+            let env = try await transport.request(action: "trigger_cloud_sync", params: [:], timeout: .seconds(15))
+            if let updated = try? env.decode(CloudSyncStatus.self) {
+                self.cloudSyncStatus = updated
+            }
+            toastMessage = AMRLocalization.string(
+                "cloud.sync_triggered",
+                en: "Cloud settings synchronized",
+                ru: "Облачные настройки синхронизированы"
+            )
+        } catch {
+            bannerError = error.localizedDescription
+        }
+    }
+
+    public func playMyPersonalStation() async {
+        let card = ExploreHeroCard(
+            index: 0,
+            title: AMRLocalization.string("plaque.personal_title", en: "My Station", ru: "Моя станция"),
+            subtitle: "Apple Music",
+            tag: "RADIO STATION",
+            id: "station_personal",
+            type: "station",
+            artwork: "/assets/stations/personal.png"
+        )
+        await playHeroCard(card)
+    }
+
+    public func toggleLateNightDRCQuick() async {
+        let isCurrentlyOn = lateNightDRC?.enabled == true
+        let nextMode = isCurrentlyOn ? "off" : "gentle"
+        await setLateNightDRCMode(nextMode)
     }
 
     private func sendBestEffort(action: String, params: [String: AnyCodable] = [:]) async {

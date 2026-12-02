@@ -23,6 +23,7 @@ struct AMRClientApp: App {
             deviceType: isPad ? .tablet : .mobile
         )
         AMRPlaybackIntentDispatcher.shared.bind(to: store)
+        AMRAppShortcutsProvider.updateAppShortcutParameters()
         _session = State(initialValue: store)
     }
 
@@ -113,6 +114,13 @@ struct AMRClientApp: App {
                     liveActivityController.enqueueSync(with: session)
                 }
                 .onOpenURL { url in
+                    if url.scheme?.lowercased() == "amr", url.host?.lowercased() == "open" {
+                        NotificationCenter.default.post(
+                            name: Notification.Name("AMRDeepLinkOpenNotification"),
+                            object: url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+                        )
+                        return
+                    }
                     Task {
                         if let invite = try? QRInviteParser.parse(url.absoluteString) {
                             await session.connect(invite: invite)

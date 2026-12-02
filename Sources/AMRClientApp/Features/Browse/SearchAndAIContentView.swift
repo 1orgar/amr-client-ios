@@ -291,14 +291,71 @@ public struct SearchAndAIContentView: View {
 
     @ViewBuilder
     private var emptySearchLanding: some View {
-        if session.isAICuratorEnabled {
-            aiCuratorLandingCard
-        } else {
-            Text(AMRLocalization.string("search.empty_hint", en: "Type a song, album, playlist, or artist name", ru: "Введите название песни, альбома, плейлиста или артиста"))
-                .font(.subheadline)
-                .foregroundStyle(OLEDTheme.secondaryText)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.vertical, 44)
+        VStack(alignment: .leading, spacing: 20) {
+            if session.isAICuratorEnabled {
+                aiCuratorLandingCard
+            } else {
+                Text(AMRLocalization.string("search.empty_hint", en: "Type a song, album, playlist, or artist name", ru: "Введите название песни, альбома, плейлиста или артиста"))
+                    .font(.subheadline)
+                    .foregroundStyle(OLEDTheme.secondaryText)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 24)
+            }
+
+            if !session.catalogCharts.isEmpty {
+                catalogChartsCard(session.catalogCharts)
+            }
+        }
+        .task {
+            if session.catalogCharts.isEmpty {
+                await session.fetchCatalogCharts()
+            }
+        }
+    }
+
+    private func catalogChartsCard(_ charts: [TrackInfo]) -> some View {
+        let topSongs = Array(charts.prefix(10))
+        let queueTitle = AMRLocalization.string("search.charts_title", en: "Apple Music Top Charts", ru: "Топ-чарты Apple Music")
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                sectionHeading(queueTitle)
+                Spacer()
+                actionPill(
+                    icon: "play.fill",
+                    title: AMRLocalization.string("search.play_all", en: "Play All", ru: "Слушать"),
+                    tint: OLEDTheme.crimsonLive
+                ) {
+                    HapticsManager.transportAction()
+                    Task {
+                        await session.playSearchResults(
+                            tracks: charts,
+                            startIndex: 0,
+                            shuffle: false,
+                            queueName: queueTitle,
+                            query: nil
+                        )
+                    }
+                }
+
+                actionPill(
+                    icon: "text.append",
+                    title: AMRLocalization.string("queue.add_short", en: "To Queue", ru: "В очередь"),
+                    tint: OLEDTheme.primaryText
+                ) {
+                    HapticsManager.tap()
+                    Task { await session.appendTracksToQueue(charts) }
+                }
+            }
+
+            songsListCard(
+                topSongs,
+                allQueueTracks: charts,
+                queueName: queueTitle,
+                searchQuery: nil,
+                curatorPrompt: nil,
+                showLibraryBadge: true
+            )
         }
     }
 
@@ -778,6 +835,14 @@ public struct SearchAndAIContentView: View {
                                     )
                                 }
                             }
+                            actionPill(
+                                icon: "text.append",
+                                title: AMRLocalization.string("queue.add_short", en: "To Queue", ru: "В очередь"),
+                                tint: OLEDTheme.primaryText
+                            ) {
+                                HapticsManager.tap()
+                                Task { await session.appendTracksToQueue(songs) }
+                            }
                         }
 
                         let previewLimit = 5
@@ -1005,6 +1070,15 @@ public struct SearchAndAIContentView: View {
                             HapticsManager.tap()
                             savedPlaylistKey = playlistSaveName
                             Task { await session.savePlaylistToLibrary(name: playlistSaveName, tracks: songs) }
+                        }
+
+                        actionPill(
+                            icon: "text.append",
+                            title: AMRLocalization.string("queue.add_short", en: "To Queue", ru: "В очередь"),
+                            tint: OLEDTheme.primaryText
+                        ) {
+                            HapticsManager.tap()
+                            Task { await session.appendTracksToQueue(songs) }
                         }
                     }
                 }

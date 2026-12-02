@@ -29,6 +29,7 @@ public actor DemoAMRTransport: AMRTransportProtocol {
     private var demoUserTokenAuthorized: Bool = true
     private var dlnaDiscoveryEnabled: Bool = false
     private var localDMREnabled: Bool = true
+    private var tvConfig: TVLibraryConfiguration = TVLibraryConfiguration()
 
     private var playbackTickerTask: Task<Void, Never>?
     private var rtaTickerTask: Task<Void, Never>?
@@ -843,8 +844,65 @@ public actor DemoAMRTransport: AMRTransportProtocol {
         case "get_personal_mixes", "get_personal_recommendations":
             return try .encoding(PersonalMixesResponse(mixes: playlists, stations: stations), action: action)
 
+        case "get_catalog_charts", "catalog_charts", "charts":
+            struct DemoChartsPayload: Encodable {
+                let songs: [TrackInfo]
+            }
+            return try .encoding(DemoChartsPayload(songs: demoTracks), action: action)
+
+        case "append_search_results", "append_queue":
+            eventContinuation.yield(.queueUpdated(currentQueueInfo()))
+            return try .encoding(["status": "ok"], action: action)
+
         case "get_tv_library_config":
-            return try .encoding(TVLibraryConfiguration(), action: action)
+            return try .encoding(tvConfig, action: action)
+
+        case "set_tv_library_config":
+            if let v = params["show_my_station"]?.boolValue { tvConfig.showMyStation = v }
+            if let v = params["show_discovery_station"]?.boolValue { tvConfig.showDiscoveryStation = v }
+            if let v = params["show_favorites_mix"]?.boolValue { tvConfig.showFavoritesMix = v }
+            if let v = params["show_heavy_rotation"]?.boolValue { tvConfig.showHeavyRotation = v }
+            if let m = params["playlists_mode"]?.stringValue { tvConfig.playlistsMode = m }
+            if let arr = params["selected_playlist_names"]?.arrayValue {
+                tvConfig.selectedPlaylistNames = arr.compactMap(\.stringValue)
+            }
+            if let m = params["albums_mode"]?.stringValue { tvConfig.albumsMode = m }
+            eventContinuation.yield(.tvLibraryConfigUpdated(tvConfig))
+            return try .encoding(tvConfig, action: action)
+
+        case "deselect_dlna_renderer":
+            if let local = audioDevices.devices.first(where: { !$0.isDLNA }) {
+                audioDevices.currentDevice = local
+                status.audioDeviceName = local.name
+                status.isDlnaActive = false
+                eventContinuation.yield(.audioDevicesUpdated(audioDevices))
+                eventContinuation.yield(.statusUpdated(status))
+            }
+            return try .encoding(["status": "ok"], action: action)
+
+        case "set_ducking", "ducking", "duck", "unduck":
+            let enabled = params["enabled"]?.boolValue ?? (action != "unduck")
+            status.volume = enabled ? max(8, status.volume / 4) : 42
+            eventContinuation.yield(.statusUpdated(status))
+            struct DemoDuckAck: Encodable {
+                let status: String
+                let is_ducked: Bool
+                let volume: Int
+            }
+            return try .encoding(DemoDuckAck(status: "ok", is_ducked: enabled, volume: status.volume), action: action)
+
+        case "trigger_cloud_sync":
+            let synced = CloudSyncStatus(
+                enabled: true,
+                status: "ok",
+                lastSyncAt: Date().timeIntervalSince1970,
+                message: "iCloud Drive synchronized"
+            )
+            eventContinuation.yield(.cloudSyncUpdated(synced))
+            return try .encoding(synced, action: action)
+
+        case "update_wled_palette", "wled_palette":
+            return try .encoding(["status": "ok"], action: action)
 
         case "get_dlna_discovery_status":
             return try .encoding(

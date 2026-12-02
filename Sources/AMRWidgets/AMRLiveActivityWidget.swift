@@ -15,6 +15,10 @@ struct AMRWidgetsIntentsPackage: AppIntentsPackage {
 struct AMRWidgetsBundle: WidgetBundle {
     var body: some Widget {
         AMRPlaybackLiveActivity()
+        AMRHomeQuickWidget()
+        AMRPlayPauseControlWidget()
+        AMRMyStationControlWidget()
+        AMRLateNightControlWidget()
     }
 }
 

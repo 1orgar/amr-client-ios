@@ -1,11 +1,13 @@
 import AMRKit
 import SwiftUI
 
-/// Detailed Library Artist view matching PWA (`get_library_artist_detail`):
-/// shows the artist's albums and songs in the user's Library, Play/Shuffle controls,
-/// plus an explicit Artist Radio button instead of launching radio directly from the Library list.
+/// Detailed Library Artist view matching PWA (`15-artist-detail-albums-and-songs.js`):
+/// shows the artist's albums and songs in the user's Library, PWA capsule controls
+/// (solid white `▶ Play`, `🔀 Shuffle`, `Artist Radio`, crimson `🗑 Remove from Library`),
+/// and inline album/song management.
 public struct ArtistDetailView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Bindable var session: AMRSessionStore
     public let artist: ArtistInfo
     public var onLaunchSonicBridge: ((String) -> Void)?
@@ -15,6 +17,9 @@ public struct ArtistDetailView: View {
     @State private var selectedAlbum: AlbumInfo?
     @State private var actionTrack: TrackInfo?
     @State private var showRemoveArtistConfirm = false
+
+    private var isWide: Bool { horizontalSizeClass == .regular }
+    private var canModifyLibrary: Bool { session.deviceAuth?.allowLibraryModification ?? true }
 
     public init(
         session: AMRSessionStore,
@@ -61,8 +66,8 @@ public struct ArtistDetailView: View {
         let songTotal = max(detail?.trackCount ?? 0, songs.count, artist.trackCount ?? 0)
         return AMRLocalization.format(
             "artist.detail.stats",
-            en: "%d albums • %d songs",
-            ru: "Альбомов: %d • Треков: %d",
+            en: "%d albums • %d tracks in Library",
+            ru: "Альбомов: %d • Треков в медиатеке: %d",
             albumTotal,
             songTotal
         )
@@ -70,8 +75,10 @@ public struct ArtistDetailView: View {
 
     public var body: some View {
         ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 20) {
-                headerCard
+            VStack(alignment: .leading, spacing: 24) {
+                pwaArtistHeader
+
+                Divider().background(OLEDTheme.hairlineBorder)
 
                 if isLoading && albums.isEmpty && songs.isEmpty {
                     ProgressView()
@@ -90,8 +97,8 @@ public struct ArtistDetailView: View {
                         Text(
                             AMRLocalization.string(
                                 "artist.detail.empty",
-                                en: "No library albums or tracks found for this artist.",
-                                ru: "Для этого артиста в медиатеке не найдено альбомов и треков."
+                                en: "No saved albums or tracks found for this artist.",
+                                ru: "Нет сохранённых треков этого исполнителя."
                             )
                         )
                         .font(.subheadline)
@@ -130,11 +137,16 @@ public struct ArtistDetailView: View {
             )
         }
         .confirmationDialog(
-            AMRLocalization.format("artist.confirm_delete", en: "Remove all tracks by “%@” from your Music Library?", ru: "Удалить все треки «%@» из медиатеки Music?", displayName),
+            AMRLocalization.format(
+                "artist.confirm_delete",
+                en: "Remove all tracks by “%@” from your Music Library?",
+                ru: "Удалить все треки «%@» из медиатеки Music?",
+                displayName
+            ),
             isPresented: $showRemoveArtistConfirm,
             titleVisibility: .visible
         ) {
-            Button(AMRLocalization.string("artist.remove_btn", en: "Remove Artist", ru: "Удалить артиста"), role: .destructive) {
+            Button(AMRLocalization.string("artist.remove_btn", en: "Remove from Library", ru: "Удалить из медиатеки"), role: .destructive) {
                 Task {
                     await session.removeArtistFromLibrary(artist: displayName, id: artist.id)
                     dismiss()
@@ -144,15 +156,33 @@ public struct ArtistDetailView: View {
         }
     }
 
-    private var headerCard: some View {
+    // MARK: - PWA Header (`#library-artist-detail-pane`)
+
+    private var pwaArtistHeader: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(AMRLocalization.string("artist.eyebrow", en: "ARTIST", ru: "ИСПОЛНИТЕЛЬ"))
+                    .font(.system(size: 11, weight: .bold))
+                    .tracking(0.9)
+                    .foregroundStyle(OLEDTheme.secondaryText)
+
+                Text(displayName)
+                    .font(.system(size: 23, weight: .bold))
+                    .foregroundStyle(OLEDTheme.primaryText)
+                    .lineLimit(2)
+
+                Text(statsText)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(OLEDTheme.secondaryText)
+            }
+
+            HStack(alignment: .top, spacing: 14) {
                 Group {
                     if let artworkPath, !artworkPath.isEmpty {
                         ArtworkImageView(
                             artworkPath: artworkPath,
                             transport: session.currentTransport,
-                            cornerRadius: 42,
+                            cornerRadius: 48,
                             fallbackSymbol: "music.mic"
                         )
                     } else {
@@ -172,108 +202,126 @@ public struct ArtistDetailView: View {
                         }
                     }
                 }
-                .frame(width: 84, height: 84)
+                .frame(width: 96, height: 96)
                 .clipShape(Circle())
-                .shadow(color: .black.opacity(0.28), radius: 12, y: 5)
+                .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
+                .shadow(color: .black.opacity(0.32), radius: 12, y: 5)
 
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(displayName)
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(OLEDTheme.primaryText)
-                        .lineLimit(2)
-
-                    Text(statsText)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(OLEDTheme.secondaryText)
-                        .singleLineNoWrap()
-                }
-            }
-
-            HStack(spacing: 10) {
-                if !songs.isEmpty {
-                    Button {
-                        HapticsManager.transportAction()
-                        Task {
-                            await session.playTrackWindow(
-                                tracks: songs,
-                                at: 0,
-                                shuffle: false,
-                                queueName: displayName
-                            )
-                        }
-                    } label: {
-                        Label(AMRLocalization.string("common.play", en: "Play", ru: "Слушать"), systemImage: "play.fill")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.white)
+                WrappingPillsLayout(spacing: 8) {
+                    if !songs.isEmpty {
+                        // Solid White Play Pill
+                        Button {
+                            HapticsManager.transportAction()
+                            Task {
+                                await session.playTrackWindow(
+                                    tracks: songs,
+                                    at: 0,
+                                    shuffle: false,
+                                    queueName: displayName
+                                )
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 12, weight: .bold))
+                                Text(AMRLocalization.string("common.play", en: "Play", ru: "Слушать"))
+                                    .font(.system(size: 13.5, weight: .bold))
+                            }
+                            .foregroundStyle(Color.black)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
+                            .background(Color.white, in: Capsule())
                             .singleLineNoWrap(fixedHorizontal: true)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(OLEDTheme.crimsonLive)
+                        }
+                        .buttonStyle(.plain)
 
+                        // Shuffle Pill
+                        Button {
+                            HapticsManager.transportAction()
+                            Task {
+                                await session.playTrackWindow(
+                                    tracks: songs,
+                                    at: 0,
+                                    shuffle: true,
+                                    queueName: displayName
+                                )
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "shuffle")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text(AMRLocalization.string("common.shuffle", en: "Shuffle", ru: "Перемешать"))
+                                    .font(.system(size: 13.5, weight: .semibold))
+                            }
+                            .foregroundStyle(OLEDTheme.primaryText)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(OLEDTheme.surfaceCard, in: Capsule())
+                            .overlay(Capsule().stroke(OLEDTheme.hairlineBorder, lineWidth: 1))
+                            .singleLineNoWrap(fixedHorizontal: true)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    // Artist Radio Pill
                     Button {
                         HapticsManager.transportAction()
-                        Task {
-                            await session.playTrackWindow(
-                                tracks: songs,
-                                at: 0,
-                                shuffle: true,
-                                queueName: displayName
-                            )
+                        Task { await session.createRadioFromArtist(displayName) }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "dot.radiowaves.left.and.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(OLEDTheme.cyanICE)
+                            Text(AMRLocalization.string("artist.radio", en: "Artist Radio", ru: "Радио по артисту"))
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(OLEDTheme.primaryText)
                         }
-                    } label: {
-                        Image(systemName: "shuffle")
-                            .font(.subheadline.weight(.bold))
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(OLEDTheme.primaryText)
-                }
-
-                Button {
-                    HapticsManager.transportAction()
-                    Task { await session.createRadioFromArtist(displayName) }
-                } label: {
-                    Label(AMRLocalization.string("artist.radio_btn", en: "Radio", ru: "Радио"), systemImage: "dot.radiowaves.left.and.right")
-                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(OLEDTheme.surfaceCard, in: Capsule())
+                        .overlay(Capsule().stroke(OLEDTheme.hairlineBorder, lineWidth: 1))
                         .singleLineNoWrap(fixedHorizontal: true)
-                }
-                .buttonStyle(.bordered)
-                .tint(OLEDTheme.cyanICE)
-
-                if (session.deviceAuth?.allowLibraryModification ?? true) && (!albums.isEmpty || !songs.isEmpty) {
-                    Button(role: .destructive) {
-                        HapticsManager.tap()
-                        showRemoveArtistConfirm = true
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.subheadline.weight(.semibold))
                     }
-                    .buttonStyle(.bordered)
-                    .tint(OLEDTheme.crimsonLive)
-                    .accessibilityLabel(AMRLocalization.string("artist.remove_btn", en: "Remove Artist", ru: "Удалить артиста"))
-                }
+                    .buttonStyle(.plain)
 
-                Spacer(minLength: 0)
+                    // Crimson Remove Artist Pill
+                    if canModifyLibrary && (!albums.isEmpty || !songs.isEmpty) {
+                        Button {
+                            HapticsManager.tap()
+                            showRemoveArtistConfirm = true
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text(AMRLocalization.string("album.remove_lib", en: "Remove from Library", ru: "Удалить из медиатеки"))
+                                    .font(.system(size: 13.5, weight: .semibold))
+                            }
+                            .foregroundStyle(OLEDTheme.crimsonLive)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(OLEDTheme.crimsonLive.opacity(0.12), in: Capsule())
+                            .overlay(Capsule().stroke(OLEDTheme.crimsonLive.opacity(0.32), lineWidth: 1))
+                            .singleLineNoWrap(fixedHorizontal: true)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(OLEDTheme.surfaceCard, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(OLEDTheme.hairlineBorder, lineWidth: 1)
-        )
     }
 
     private var albumsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(AMRLocalization.string("artist.albums_in_lib", en: "Albums in Library", ru: "Альбомы в медиатеке"))
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(OLEDTheme.primaryText)
+        let cols: [GridItem] = isWide
+            ? [GridItem(.adaptive(minimum: 155, maximum: 200), spacing: 16)]
+            : [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
 
-            LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 140, maximum: 185), spacing: 14)],
-                spacing: 16
-            ) {
+        return VStack(alignment: .leading, spacing: 12) {
+            Text(AMRLocalization.string("artist.albums_in_lib_caps", en: "ALBUMS IN LIBRARY", ru: "АЛЬБОМЫ В МЕДИАТЕКЕ"))
+                .font(.system(size: 11.5, weight: .bold))
+                .tracking(0.8)
+                .foregroundStyle(OLEDTheme.secondaryText)
+
+            LazyVGrid(columns: cols, spacing: 16) {
                 ForEach(albums) { album in
                     Button {
                         HapticsManager.tap()
@@ -302,6 +350,23 @@ public struct ArtistDetailView: View {
                         }
                     }
                     .buttonStyle(.plain)
+                    .contextMenu {
+                        Button {
+                            Task { await session.playAlbum(album) }
+                        } label: {
+                            Label(AMRLocalization.string("album.play", en: "Play Album", ru: "Слушать альбом"), systemImage: "play.fill")
+                        }
+                        if canModifyLibrary {
+                            Button(role: .destructive) {
+                                Task {
+                                    await session.removeAlbumFromLibrary(album)
+                                    detail = try? await session.fetchLibraryArtistDetail(artist: artist.name)
+                                }
+                            } label: {
+                                Label(AMRLocalization.string("album.remove_lib", en: "Remove from Library", ru: "Удалить из медиатеки"), systemImage: "trash")
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -309,15 +374,18 @@ public struct ArtistDetailView: View {
 
     private var songsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(AMRLocalization.string("artist.songs_in_lib", en: "Songs in Library", ru: "Треки в медиатеке"))
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(OLEDTheme.primaryText)
+            Text(AMRLocalization.string("artist.songs_in_lib_caps", en: "TRACKS IN LIBRARY", ru: "ТРЕКИ В МЕДИАТЕКЕ"))
+                .font(.system(size: 11.5, weight: .bold))
+                .tracking(0.8)
+                .foregroundStyle(OLEDTheme.secondaryText)
 
             VStack(spacing: 0) {
                 ForEach(Array(songs.enumerated()), id: \.offset) { idx, track in
                     TrackRowView(
                         session: session,
                         track: track,
+                        showInlineLibraryAction: true,
+                        forceLibrarySavedState: true,
                         onPlay: {
                             Task {
                                 await session.playTrackWindow(

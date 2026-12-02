@@ -314,4 +314,37 @@ struct PWAParityAndDSPTests {
         #expect(AMRLocalization.currentLanguageCode == "ru")
         #expect(AMRLocalization.string("tab.home", en: "Home", ru: "Главная") == "Главная")
     }
+
+    @Test("AMRSessionStore catalog charts, voice ducking, TV library config, and cloud sync RPCs")
+    @MainActor
+    func sessionStoreChartsDuckingTVConfigAndCloudSync() async throws {
+        let store = AMRSessionStore(deviceName: "Test iPhone", deviceType: .mobile)
+        await store.startDemoMode()
+        try await Task.sleep(for: .milliseconds(250))
+
+        await store.fetchCatalogCharts()
+        #expect(!store.catalogCharts.isEmpty)
+
+        await store.setVoiceDucking(true)
+        #expect(store.isDuckingActive == true)
+        await store.toggleVoiceDucking()
+        #expect(store.isDuckingActive == false)
+
+        let updatedTV = TVLibraryConfiguration(
+            showMyStation: true,
+            showDiscoveryStation: false,
+            showFavoritesMix: true,
+            showHeavyRotation: false,
+            playlistsMode: "selected",
+            selectedPlaylistNames: ["Audiophile Reference"],
+            albumsMode: "none"
+        )
+        await store.updateTVLibraryConfiguration(updatedTV)
+        #expect(store.tvLibraryConfig.showDiscoveryStation == false)
+        #expect(store.tvLibraryConfig.playlistsMode == "selected")
+        #expect(store.tvLibraryConfig.selectedPlaylistNames == ["Audiophile Reference"])
+
+        await store.triggerCloudSyncNow()
+        #expect(store.cloudSyncStatus?.enabled == true)
+    }
 }

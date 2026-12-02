@@ -24,6 +24,7 @@ public struct TVModeView: View {
     @State private var showHistoryTracks = false
     @State private var aiPoolRotation = 0
     @State private var tvToast: String?
+    @State private var showTVLibraryConfigSheet = false
 
     private enum StandByDrawer: Equatable {
         case queue
@@ -170,6 +171,9 @@ public struct TVModeView: View {
             if let track = session.playerStatus.track {
                 TrackActionsSheetView(session: session, track: track)
             }
+        }
+        .sheet(isPresented: $showTVLibraryConfigSheet) {
+            StandByLibraryConfigSheet(session: session)
         }
     }
 
@@ -1158,6 +1162,26 @@ public struct TVModeView: View {
                     .buttonStyle(.plain)
                 }
 
+                if drawer == .library {
+                    Button {
+                        HapticsManager.tap()
+                        showTVLibraryConfigSheet = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(AMRLocalization.string("tv.configure_tiles", en: "Configure", ru: "Настроить"))
+                                .font(.system(size: 13.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .frame(height: 38)
+                        .background(Color.white.opacity(0.08), in: Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 if drawer == .aiMood {
                     Button {
                         HapticsManager.tap()
@@ -1877,6 +1901,101 @@ private struct TVEqualizerBars: View {
                 }
             }
             .frame(height: 20, alignment: .bottom)
+        }
+    }
+}
+
+/// Interactive configurator for `set_tv_library_config` allowing the user to customize
+/// which stations, personal mixes, playlists, and album shelves appear in StandBy / TV Mode.
+private struct StandByLibraryConfigSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Bindable var session: AMRSessionStore
+
+    @State private var draft: TVLibraryConfiguration
+
+    init(session: AMRSessionStore) {
+        self.session = session
+        _draft = State(initialValue: session.tvLibraryConfig)
+    }
+
+    private var userPlaylists: [PlaylistInfo] {
+        session.playlists.filter { pl in
+            let n = pl.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !n.isEmpty && !n.contains("Очередь AMR") && !n.hasPrefix("AMR ")
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(AMRLocalization.string("tv.cfg.stations_mixes", en: "Stations & Personal Mixes", ru: "Станции и персональные миксы")) {
+                    Toggle(AMRLocalization.string("plaque.personal_title", en: "My Station", ru: "Моя станция"), isOn: $draft.showMyStation)
+                    Toggle(AMRLocalization.string("plaque.discovery_title", en: "Discovery Station", ru: "Станция открытий"), isOn: $draft.showDiscoveryStation)
+                    Toggle(AMRLocalization.string("plaque.favorites_title", en: "Favorites Mix", ru: "В моём вкусе"), isOn: $draft.showFavoritesMix)
+                    Toggle(AMRLocalization.string("plaque.heavy_title", en: "Heavy Rotation Mix", ru: "Сейчас на повторе"), isOn: $draft.showHeavyRotation)
+                }
+
+                Section(AMRLocalization.string("tab.playlists", en: "Playlists", ru: "Плейлисты")) {
+                    Picker(AMRLocalization.string("tv.cfg.display", en: "Display", ru: "Отображение"), selection: $draft.playlistsMode) {
+                        Text(AMRLocalization.string("tv.cfg.all", en: "All", ru: "Все")).tag("all")
+                        Text(AMRLocalization.string("tv.cfg.selected", en: "Selected", ru: "Выбранные")).tag("selected")
+                        Text(AMRLocalization.string("tv.cfg.hidden", en: "Hidden", ru: "Скрыть")).tag("none")
+                    }
+
+                    if draft.playlistsMode == "selected" {
+                        ForEach(userPlaylists, id: \.stableId) { pl in
+                            let isChosen = draft.selectedPlaylistNames.contains {
+                                $0.caseInsensitiveCompare(pl.name) == .orderedSame
+                            }
+                            Button {
+                                HapticsManager.selection()
+                                if isChosen {
+                                    draft.selectedPlaylistNames.removeAll {
+                                        $0.caseInsensitiveCompare(pl.name) == .orderedSame
+                                    }
+                                } else {
+                                    draft.selectedPlaylistNames.append(pl.name)
+                                }
+                            } label: {
+                                HStack {
+                                    Text(pl.name)
+                                        .foregroundStyle(OLEDTheme.primaryText)
+                                    Spacer()
+                                    if isChosen {
+                                        Image(systemName: "checkmark")
+                                            .foregroundStyle(OLEDTheme.crimsonLive)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section(AMRLocalization.string("search.albums", en: "Albums", ru: "Альбомы")) {
+                    Picker(AMRLocalization.string("tv.cfg.display", en: "Display", ru: "Отображение"), selection: $draft.albumsMode) {
+                        Text(AMRLocalization.string("tv.cfg.all", en: "Recent / Library", ru: "Недавние / Медиатека")).tag("all")
+                        Text(AMRLocalization.string("tv.cfg.hidden", en: "Hidden", ru: "Скрыть")).tag("none")
+                    }
+                }
+            }
+            .navigationTitle(AMRLocalization.string("tv.cfg.title", en: "StandBy Library", ru: "Плитки ТВ-режима"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AMRLocalization.string("common.cancel", en: "Cancel", ru: "Отмена")) {
+                        dismiss()
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(AMRLocalization.string("common.save", en: "Save", ru: "Сохранить")) {
+                        Task {
+                            await session.updateTVLibraryConfiguration(draft)
+                            dismiss()
+                        }
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
         }
     }
 }

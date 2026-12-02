@@ -564,6 +564,23 @@ public struct AMRSystemInfoSheet: View {
                 .tint(OLEDTheme.primaryText)
                 .disabled(isRefreshingCatalog)
 
+                if session.cloudSyncStatus?.enabled == true || session.isDemoMode {
+                    Button {
+                        HapticsManager.tap()
+                        Task { await session.triggerCloudSyncNow() }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "icloud.and.arrow.up")
+                                .font(.caption.weight(.semibold))
+                            Text(AMRLocalization.string("cloud_auth.sync_now", en: "Sync Cloud", ru: "Синхр."))
+                                .font(.caption.weight(.semibold))
+                                .singleLineNoWrap(fixedHorizontal: true)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(OLEDTheme.cyanICE)
+                }
+
                 Spacer(minLength: 0)
             }
         }

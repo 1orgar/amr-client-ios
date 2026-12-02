@@ -411,10 +411,42 @@ public struct SignalPathSheetView: View {
                     .foregroundStyle(OLEDTheme.secondaryText)
             }
 
+            if isDLNA && canSelectDAC {
+                Button {
+                    HapticsManager.selection()
+                    Task { await session.deselectDLNARenderer() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.uturn.backward.circle.fill")
+                            .font(.caption)
+                        Text(AMRLocalization.string("signal.dlna_return_mac", en: "Disconnect DLNA → Local Mac DAC", ru: "Отключить DLNA → Локальный ЦАП Mac"))
+                            .font(.caption.weight(.semibold))
+                            .singleLineNoWrap()
+                        Spacer()
+                    }
+                    .foregroundStyle(OLEDTheme.amberWarn)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(OLEDTheme.amberWarn.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(OLEDTheme.amberWarn.opacity(0.35), lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+
             if canSelectDAC {
                 Divider().background(OLEDTheme.hairlineBorder).padding(.vertical, 4)
 
                 VStack(spacing: 8) {
+                    compactToggleRow(
+                        title: AMRLocalization.string("signal.voice_ducking", en: "Instant Voice / Call Ducking (-80%)", ru: "Быстрое приглушение звука (-80%)"),
+                        isOn: session.isDuckingActive
+                    ) { next in
+                        Task { await session.setVoiceDucking(next) }
+                    }
+
                     compactToggleRow(
                         title: AMRLocalization.string("signal.lock_volume_100", en: "100% Bit-Perfect Volume Lock", ru: "Блокировка громкости 100% (Bit-Perfect)"),
                         isOn: session.playerStatus.isVolumeLockedTo100

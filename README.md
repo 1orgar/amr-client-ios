@@ -116,17 +116,17 @@
 ### 🔬 Signal Path, Room Auto-PEQ Calibration, DSP &amp; WLED
 * **Bit-Perfect &amp; Audio Engine Inspector**: Inspect real-time source format (`ALAC 24-bit / 192 kHz`), True Hi-Res FFT status, Dynamic Range (`DR`), `LUFS`, Stereo Width &amp; L/R Balance, hardware DAC clock rate, and Hog / Integer buffer telemetry.
 * **Live Room Auto-PEQ Microphone Calibration**: Measure your listening room directly from iPhone/iPad (or external USB calibration mics like UMIK-1) via an 8192-point Accelerate `vDSP` 31-band ISO 1/3-octave pink-noise analyzer, import WAV/AIFF/M4A sweeps, or manage room profiles.
-* **Full Remote DSP, Renderer &amp; Ambilight Control**: Switch Bit-Perfect Passthrough vs. Studio PCM/DSD presets, Mastering De-Clipper, Weiss-Style De-Esser, Late-Night DRC, DAC Muting Guard, `100% Volume Lock`, BluOS/DLNA Discovery, Local UPnP DMR, and **WLED Ambilight** modes.
+* **Full Remote DSP, Renderer &amp; Ambilight Control**: Switch Bit-Perfect Passthrough vs. Studio PCM/DSD presets, Mastering De-Clipper, Weiss-Style De-Esser, Late-Night DRC, Instant Voice / Call Ducking (`-80%`), DAC Muting Guard, `100% Volume Lock`, BluOS/DLNA Discovery (`Disconnect DLNA → Local Mac DAC`), Local UPnP DMR, and **WLED Ambilight** modes (with automatic RGB cover-art palette sync).
 * **Direct Hardware Attenuator &amp; Button Bridge**: Control external TCP integrated amplifiers (with SoundCheck dB readout) or Mac output via `60 ms` live-throttled sliders and optional foreground hardware volume stepping.
 
 ### 📺 StandBy / TV Mode &amp; 📖 Original PDF / Editorial Booklets
-* **Fullscreen Living Room Mode**: Dedicated landscape / StandBy canvas featuring Motion Artwork, Hi-Res &amp; DR badges, 60 fps 32-band logarithmic RTA spectrum bars, WLED presets, quick AI Mood / Queue / `tv_library_config`-aware Library drawers, and playback-gated screen wake-lock.
+* **Fullscreen Living Room Mode**: Dedicated landscape / StandBy canvas featuring Motion Artwork, Hi-Res &amp; DR badges, 60 fps 32-band logarithmic RTA spectrum bars, WLED presets, quick AI Mood / Queue / configurable Library drawers (`set_tv_library_config` tile configurator), and playback-gated screen wake-lock.
 * **Digital Booklets (`PDFKit` + Studio Credits)**: View original Apple Digital Booklet PDFs (`PDFView`), `APPLE DIGITAL MASTER` badges, liner notes, and full track-by-track studio credits (`composers`, `vocals`, `instruments`, `producers`, `studios`, `samples`, `ISRC`) via a modal sheet on iPhone or an inline side-panel workspace on iPad.
 
-### 🪄 Explore Home, Library CRUD, AI Curator &amp; Interactive Live Activities
-* **Full AMR Protocol Parity**: Browse rich Explore shelves (`Hero Cards`, `Personal Mixes`, `Personal Recommendations`, `Heavy Rotation`, `Recently Played`, `New Releases`, `Top Albums`, `Genres`), Playlists &amp; Library CRUD (add/remove tracks, albums, playlists, and artists with system-playlist protection), Queue (`History`, `Now Playing`, `Playing Next`, `Save Queue`), Search, Neural AI Curator, and geodesic **Sonic Bridge**.
-* **Interactive Lock Screen, Dynamic Island &amp; Remote Media**: `LiveActivityIntent`-powered Lock Screen and Dynamic Island transport buttons (`Play/Pause`, `Previous`, `Next`, `Favorite`) plus `MPNowPlayingInfoCenter` / `MPRemoteCommandCenter` integration.
-* **Frictionless Pairing &amp; Guest QR Sharing**: Automatic Bonjour (`_amr._tcp`) discovery, QR invite scanner (`?invite=...` / `amr://`), in-app **Guest Access QR** generator (`ShareLink`), and all 5 per-device capability permissions (`DAC`, `DSP`, `Room EQ`, `Late-Night`, `Library`).
+### 🪄 Explore Home, Library CRUD, AI Curator, Widgets &amp; Siri Shortcuts
+* **Full AMR Protocol Parity**: Browse rich Explore shelves (`Top Picks`, `Weekly Mixes`, `New Releases & Albums`, `On Repeat`, `Personal Recommendations`, `Stations for You`, `Recently Played`, `Genres`, `Apple Music Top Charts`) with 10 procedural vector **Animated Plaques**, Playlists &amp; Library CRUD (add/remove tracks, albums, playlists, and artists with system-playlist protection), Queue (`History`, `Now Playing`, `Playing Next`, `Save Queue`, 1-tap `+ To Queue`), Search, Neural AI Curator, and geodesic **Sonic Bridge**.
+* **Liquid Glass Live Activity, Control Center, Home Screen Widgets &amp; Siri**: Native Liquid Glass Lock Screen &amp; Dynamic Island Live Activity (`LiveActivityIntent`), 3 iOS Control Center / Action Button `ControlWidget`s (`Play / Pause`, `My Station`, `Late Night DRC`), `SystemSmall` &amp; `SystemMedium` Home Screen **Quick Remote** widgets, Siri &amp; Shortcuts (`AMRAppShortcutsProvider`), plus `MPNowPlayingInfoCenter` / `MPRemoteCommandCenter` integration.
+* **Frictionless Pairing, Cloud Sync &amp; Guest QR Sharing**: Automatic Bonjour (`_amr._tcp`) discovery, QR invite scanner (`?invite=...` / `amr://`), manual Cloud Settings Sync (`Sync Now`), in-app **Guest Access QR** generator (`ShareLink`), and all 5 per-device capability permissions (`DAC`, `DSP`, `Room EQ`, `Late-Night`, `Library`).
 
 ---
 
@@ -135,7 +135,7 @@
 All networking, state synchronization, keychain identity, artwork caching, and Live Activity attributes live inside **`AMRKit`**, cleanly decoupled from SwiftUI views (**`AMRClientApp`**) and WidgetKit extensions (**`AMRWidgets`**) with **zero third-party dependencies**:
 
 ```text
-  Sources/AMRClientApp   ──► SwiftUI & Liquid Glass UI (iPhone Tabs, iPad Split-View, StandBy TV, Booklets)
+  Sources/AMRClientApp   ──► SwiftUI & Liquid Glass UI (iPhone Tabs, iPad Split-View, StandBy TV, Booklets, Siri Shortcuts)
          │
          ▼
   Sources/AMRKit         ──► @Observable AMRSessionStore + PLL ScrubberClock + Bonjour & QR Pairing
@@ -144,8 +144,8 @@ All networking, state synchronization, keychain identity, artwork caching, and L
          │                   ├── KeychainIdentityStore, HostProfileStore & LibraryCacheStore
          │                   └── DemoAMRTransport (complete offline fixture implementation)
          │
-         ├──► Sources/AMRWidgets   ──► Interactive Live Activities (LiveActivityIntent) & Dynamic Island
-         └──► Tests/AMRKitTests    ──► 38 Swift Testing unit tests across 5 suites (contracts, vDSP FFT, stores, QR & Demo)
+         ├──► Sources/AMRWidgets   ──► Liquid Glass Live Activity, Dynamic Island, Control Center & Home Screen Widgets
+         └──► Tests/AMRKitTests    ──► 39 Swift Testing unit tests across 5 suites (contracts, vDSP FFT, stores, QR & Demo)
 ```
 
 ---
