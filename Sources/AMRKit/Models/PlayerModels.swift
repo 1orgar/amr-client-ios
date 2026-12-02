@@ -191,6 +191,26 @@ public struct TrackInfo: Codable, Sendable, Identifiable, Equatable, Hashable {
         return String(format: "%d:%02d", mins, secs)
     }
 
+    /// Extracts a genuine Apple Music catalog **album** ID from `url` (`/album/<slug>/<albumId>`),
+    /// ignoring `?i=<songId>` and `/song/<songId>` so song IDs are never mistaken for album IDs.
+    public var extractedCatalogAlbumId: String? {
+        guard let rawURL = url?.trimmingCharacters(in: .whitespacesAndNewlines), !rawURL.isEmpty else {
+            return nil
+        }
+        let pathPart = String(rawURL.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+            .split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        guard pathPart.contains("/album/") else { return nil }
+        let segments = pathPart.split(separator: "/").map(String.init)
+        guard let albumIdx = segments.firstIndex(of: "album") else { return nil }
+        let tail = segments.dropFirst(albumIdx + 1)
+        for candidate in tail.reversed() {
+            if candidate.count >= 7, candidate.allSatisfy(\.isNumber) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
     enum CodingKeys: String, CodingKey {
         case id
         case numericId = "numeric_id"
@@ -684,5 +704,79 @@ public struct PlayerStatus: Codable, Sendable, Equatable {
         if q.contains("44.1") { return "ALAC 16/44.1" }
         if q.contains("AAC") { return "AAC 256" }
         return q
+    }
+
+    public enum QualityVerificationTier: Sendable, Equatable {
+        case unverified
+        case verified
+        case warning
+        case degraded
+    }
+
+    /// Verification color tier matching PWA `#audio-quality-badge` (`.quality-ok`, `.quality-warn`, `.quality-bad`).
+    public var pwaQualityVerificationTier: QualityVerificationTier {
+        if isStreamStalled == true {
+            return .warning
+        }
+        if let spec = spectralAnalysis, spec.isEnabled && spec.verdict != "analyzing" {
+            let v = spec.verdict.lowercased()
+            if v.contains("upsampled") || v.contains("lossy") || v.contains("fake") || spec.isAuthentic == false {
+                return .degraded
+            }
+            if spec.isZeroPadded {
+                return .warning
+            }
+            if isBitPerfect == false && (dspMode == nil || dspMode == "passthrough") {
+                return .warning
+            }
+            return .verified
+        }
+        if isBitPerfect == true {
+            return .verified
+        }
+        return .unverified
+    }
+
+    /// Exact uppercase Signal Path / DAC header pill text matching PWA `formatDacPill()` + `dspBadge`.
+    public var pwaQualityBadgeText: String {
+        if isStreamStalled == true {
+            return AMRLocalization.string("player.badge.cdn_wait", en: "CDN TIMEOUT • 0 KBPS", ru: "ОЖИДАНИЕ CDN • 0 КБИТ/С")
+        }
+        if isBuffering == true && (position < 0.3 || sourceSampleRate == nil) {
+            return AMRLocalization.string("player.badge.starting_cloud", en: "STARTING CLOUD STREAM…", ru: "ЗАПУСК ИЗ ОБЛАКА…")
+        }
+        if let dspMode, dspMode != "passthrough", !dspMode.isEmpty,
+           let badge = dspBadge?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !badge.isEmpty, badge.lowercased() != "bit-perfect" {
+            if dspMode == "hq_nos_pcm", let outRate = dspOutputSampleRate, outRate > 0, !badge.lowercased().contains("khz") {
+                let khz = Double(outRate) / 1000.0
+                let khzText = khz.truncatingRemainder(dividingBy: 1) == 0 ? String(format: "%.0f KHZ", khz) : String(format: "%.1f KHZ", khz)
+                return "\(badge.uppercased()) · \(khzText)"
+            }
+            return badge.uppercased()
+        }
+
+        let rateHz = sourceSampleRate ?? audioDeviceSampleRate.map { Int($0.rounded()) }
+        let bits = sourceBitDepth ?? audioDeviceBitDepth
+        let qUpper = audioQuality.uppercased()
+
+        if qUpper.contains("AAC") {
+            let kbps = sourceBitRate ?? 256
+            return "AAC • \(kbps) KBPS"
+        }
+
+        if let rateHz, rateHz > 0 {
+            let khz = Double(rateHz) / 1000.0
+            let khzStr = khz.truncatingRemainder(dividingBy: 1) == 0 ? String(format: "%.0f KHZ", khz) : String(format: "%.1f KHZ", khz)
+            let bitStr = (bits ?? 0) > 0 ? " / \(bits!)-BIT" : ""
+            let prefix = (isBitPerfect == true) ? "BIT-PERFECT" : "LOSSLESS"
+            return "\(prefix) • \(khzStr)\(bitStr)"
+        }
+
+        if isBitPerfect == true {
+            return qUpper.contains("HI-RES") ? "HI-RES LOSSLESS BIT-PERFECT" : "LOSSLESS BIT-PERFECT"
+        }
+        let cleaned = qUpper.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "LOSSLESS" : cleaned
     }
 }

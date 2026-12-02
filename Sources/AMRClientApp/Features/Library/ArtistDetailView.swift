@@ -293,7 +293,7 @@ public struct ArtistDetailView: View {
                                 .foregroundStyle(OLEDTheme.primaryText)
                                 .lineLimit(1)
 
-                            if let year = album.releaseDate, !year.isEmpty {
+                            if let year = album.formattedReleaseYear, !year.isEmpty {
                                 Text(year)
                                     .font(.system(size: 11.5))
                                     .foregroundStyle(OLEDTheme.secondaryText)

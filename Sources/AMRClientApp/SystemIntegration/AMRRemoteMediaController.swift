@@ -2,6 +2,7 @@ import AMRKit
 import AVFAudio
 import Foundation
 import MediaPlayer
+import UIKit
 
 /// Public-SDK integration with `MPNowPlayingInfoCenter`, `MPRemoteCommandCenter` (Control Center, AirPods, Watch),
 /// and optional foreground hardware volume-button stepping (`AVAudioSession.outputVolume` KVO).
@@ -12,6 +13,8 @@ public final class AMRRemoteMediaController {
     private var volumeObservation: NSKeyValueObservation?
     private var lastObservedSystemVolume: Float?
     private var isHardwareVolumeActive = false
+    private var cachedArtworkPath: String?
+    private var cachedMediaArtwork: MPMediaItemArtwork?
 
     public init() {}
 
@@ -43,6 +46,12 @@ public final class AMRRemoteMediaController {
             if session.playerStatus.isRadio {
                 info[MPNowPlayingInfoPropertyIsLiveStream] = true
             }
+            let artPath = track.artworkUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !artPath.isEmpty, artPath == cachedArtworkPath, let cachedMediaArtwork {
+                info[MPMediaItemPropertyArtwork] = cachedMediaArtwork
+            } else if !artPath.isEmpty {
+                loadNowPlayingArtwork(for: artPath, session: session)
+            }
             MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         } else {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
@@ -54,6 +63,31 @@ public final class AMRRemoteMediaController {
             && session.preferHardwareVolumeControls
             && session.playerStatus.isVolumeControlAvailable
         updateHardwareVolumeObservation(enabled: shouldObserveHardwareVolume)
+    }
+
+    private func loadNowPlayingArtwork(for artPath: String, session: AMRSessionStore) {
+        cachedArtworkPath = artPath
+        cachedMediaArtwork = nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let image: UIImage?
+            if let bundled = ArtworkCacheManager.bundledAssetName(for: artPath),
+               let bundledImg = UIImage(named: bundled) {
+                image = bundledImg
+            } else if let data = await session.resolveRawArtworkData(for: artPath),
+                      let decoded = UIImage(data: data) {
+                image = decoded
+            } else {
+                image = nil
+            }
+            guard let image, self.cachedArtworkPath == artPath else { return }
+            let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+            self.cachedMediaArtwork = artwork
+            if var current = MPNowPlayingInfoCenter.default().nowPlayingInfo {
+                current[MPMediaItemPropertyArtwork] = artwork
+                MPNowPlayingInfoCenter.default().nowPlayingInfo = current
+            }
+        }
     }
 
     private func ensureRemoteCommandsRegistered() {

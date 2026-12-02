@@ -95,7 +95,7 @@ if matches:
             "restart the device, and confirm with your passcode.\n"
         )
         sys.exit(2)
-    print(f"{d['udid']}\t{d['name']}\t{d['os']}")
+    print(f"{d['identifier'] or d['udid']}\t{d['name']}\t{d['os']}")
     sys.exit(0)
 
 sys.stderr.write("❌ No connected physical iPhone/iPad found.\n")
@@ -201,7 +201,7 @@ case "$ACTION" in
 
     if [ "$ACTION" = "run" ]; then
       echo "🚀 Launching ${BUNDLE_ID} on ${DEVICE_NAME}..."
-      xcrun devicectl device process launch --device "$DEVICE_UDID" "$BUNDLE_ID"
+      xcrun devicectl device process launch --terminate-existing --device "$DEVICE_UDID" "$BUNDLE_ID"
     fi
     ;;
   *)

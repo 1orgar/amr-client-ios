@@ -636,6 +636,41 @@ public actor DemoAMRTransport: AMRTransportProtocol {
             }
             return try .encoding(currentQueueInfo(), action: action)
 
+        case "queue_play_next":
+            if let dict = params["track"]?.dictionaryValue,
+               let name = dict["name"]?.stringValue, !name.isEmpty {
+                let inserted = TrackInfo(
+                    id: dict["id"]?.stringValue ?? UUID().uuidString,
+                    name: name,
+                    artist: dict["artist"]?.stringValue ?? "",
+                    album: dict["album"]?.stringValue ?? "",
+                    duration: dict["duration"]?.doubleValue ?? 210,
+                    hasArtwork: true,
+                    artworkUrl: dict["artwork_url"]?.stringValue ?? "/assets/stations/jazz.png"
+                )
+                let insertIdx = min(demoTracks.count, currentTrackIndex + 1)
+                demoTracks.insert(inserted, at: insertIdx)
+                eventContinuation.yield(.queueUpdated(currentQueueInfo()))
+            }
+            return try .encoding(currentQueueInfo(), action: action)
+
+        case "queue_add", "add_to_queue":
+            if let dict = params["track"]?.dictionaryValue,
+               let name = dict["name"]?.stringValue, !name.isEmpty {
+                let appended = TrackInfo(
+                    id: dict["id"]?.stringValue ?? UUID().uuidString,
+                    name: name,
+                    artist: dict["artist"]?.stringValue ?? "",
+                    album: dict["album"]?.stringValue ?? "",
+                    duration: dict["duration"]?.doubleValue ?? 210,
+                    hasArtwork: true,
+                    artworkUrl: dict["artwork_url"]?.stringValue ?? "/assets/stations/jazz.png"
+                )
+                demoTracks.append(appended)
+                eventContinuation.yield(.queueUpdated(currentQueueInfo()))
+            }
+            return try .encoding(currentQueueInfo(), action: action)
+
         case "queue_remove":
             let upcomingIdx = params["index"]?.intValue ?? -1
             let targetIdx = currentTrackIndex + 1 + upcomingIdx
@@ -728,30 +763,55 @@ public actor DemoAMRTransport: AMRTransportProtocol {
                 ExploreHeroCard(
                     index: 0,
                     title: AMRLocalization.pick(en: "My Station", ru: "Моя станция"),
-                    subtitle: AMRLocalization.pick(en: "Endless audiophile mix tailored to your taste", ru: "Бесконечный аудиофильский поток в вашем вкусе"),
-                    tag: AMRLocalization.pick(en: "PERSONAL RADIO", ru: "ПЕРСОНАЛЬНОЕ РАДИО"),
-                    id: "st-personal",
+                    subtitle: AMRLocalization.pick(en: "Apple Music for Studio Mac", ru: "Apple Music для Studio Mac"),
+                    tag: AMRLocalization.pick(en: "RADIO STATION", ru: "РАДИОСТАНЦИЯ"),
+                    id: "station_personal",
                     type: "station",
                     artwork: "/assets/stations/personal.png"
                 ),
                 ExploreHeroCard(
                     index: 1,
                     title: AMRLocalization.pick(en: "Discovery Station", ru: "Станция открытий"),
-                    subtitle: AMRLocalization.pick(en: "Unheard 24-bit studio masters curated for you", ru: "Новые студийные 24-bit мастера специально для вас"),
-                    tag: AMRLocalization.pick(en: "NEW DISCOVERIES", ru: "ОТКРЫТИЯ"),
-                    id: "st-discovery",
+                    subtitle: AMRLocalization.pick(en: "New music selected for your taste", ru: "Новая музыка специально для вас"),
+                    tag: AMRLocalization.pick(en: "RADIO STATION", ru: "РАДИОСТАНЦИЯ"),
+                    id: "station_discovery",
                     type: "station",
                     artwork: "/assets/stations/discovery.png"
                 ),
                 ExploreHeroCard(
                     index: 2,
-                    title: "24-bit Studio Masters Showcase",
-                    subtitle: "Bit-perfect USB playback through Chord Qutest",
-                    tag: "HI-RES REFERENCE",
+                    title: AMRLocalization.pick(en: "Favorites Mix", ru: "В моём вкусе"),
+                    subtitle: AMRLocalization.pick(en: "Updated every Tuesday", ru: "Обновляется каждый вторник"),
+                    tag: AMRLocalization.pick(en: "PERSONAL MIX", ru: "МИКС"),
+                    id: "favorites_mix",
+                    type: "playlist",
+                    artwork: "/assets/stations/favorites.png"
+                ),
+                ExploreHeroCard(
+                    index: 3,
+                    title: AMRLocalization.pick(en: "Heavy Rotation Mix", ru: "Сейчас на повторе"),
+                    subtitle: AMRLocalization.pick(en: "Tracks you can't stop playing", ru: "Треки, которые вы слушаете чаще всего"),
+                    tag: AMRLocalization.pick(en: "DAILY MIX", ru: "МИКС"),
+                    id: "heavy_rotation_mix",
+                    type: "playlist",
+                    artwork: "/assets/stations/heavy.png"
+                ),
+                ExploreHeroCard(
+                    index: 4,
+                    title: "24-bit Studio Masters",
+                    subtitle: "Kenji Sato Trio • Reference Session",
+                    tag: AMRLocalization.pick(en: "HI-RES ALBUM", ru: "HI-RES АЛЬБОМ"),
                     id: albums.first?.id ?? "demo-album-1",
                     type: "album",
                     artwork: "/assets/stations/jazz.png"
                 )
+            ]
+            let weeklyMixes: [PlaylistInfo] = [
+                PlaylistInfo(name: AMRLocalization.pick(en: "Favorites Mix", ru: "В моём вкусе"), trackCount: 25, artworkUrl: "/assets/stations/favorites.png", id: "favorites_mix", curatorName: "Apple Music", isLocal: false),
+                PlaylistInfo(name: AMRLocalization.pick(en: "New Music Mix", ru: "Новинки для вас"), trackCount: 25, artworkUrl: "/assets/stations/new_music.png", id: "new_music_mix", curatorName: "Apple Music", isLocal: false),
+                PlaylistInfo(name: AMRLocalization.pick(en: "Chill Mix", ru: "Чилл-микс"), trackCount: 25, artworkUrl: "/assets/stations/chill.png", id: "chill_mix", curatorName: "Apple Music", isLocal: false),
+                PlaylistInfo(name: AMRLocalization.pick(en: "Get Up! Mix", ru: "Драйв-микс"), trackCount: 25, artworkUrl: "/assets/stations/get_up.png", id: "get_up_mix", curatorName: "Apple Music", isLocal: false),
+                PlaylistInfo(name: AMRLocalization.pick(en: "Friends Mix", ru: "Микс для друзей"), trackCount: 25, artworkUrl: "/assets/stations/friends.png", id: "friends_mix", curatorName: "Apple Music", isLocal: false)
             ]
             let recGroups = [
                 PersonalRecommendationGroup(
@@ -771,10 +831,10 @@ public actor DemoAMRTransport: AMRTransportProtocol {
                     topAlbums: albums,
                     newReleases: albums,
                     recentlyPlayed: demoTracks,
-                    heavyRotation: Array(demoTracks.prefix(4)),
-                    recommendedSimilar: Array(albums.reversed()),
+                    heavyRotation: [],
+                    recommendedSimilar: [],
                     genres: ExploreGenre.defaultGenres,
-                    personalMixes: playlists,
+                    personalMixes: weeklyMixes,
                     personalRecommendations: recGroups
                 ),
                 action: action

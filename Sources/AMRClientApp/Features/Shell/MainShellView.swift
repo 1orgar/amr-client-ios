@@ -71,6 +71,7 @@ public struct MainShellView: View {
                     IPadSplitShellView(
                         session: session,
                         totalWidth: geo.size.width,
+                        isTVModePresented: showTVMode,
                         searchText: $searchText,
                         bridgeFromQuery: $bridgeFromQuery,
                         onOpenTVMode: { showTVMode = true }
@@ -100,7 +101,23 @@ public struct MainShellView: View {
         }
         .sheet(item: $pushedAlbumFromPlayer) { album in
             NavigationStack {
-                AlbumDetailView(session: session, album: album)
+                AlbumDetailView(
+                    session: session,
+                    album: album,
+                    onLaunchSonicBridge: { seed in
+                        pushedAlbumFromPlayer = nil
+                        bridgeFromQuery = seed
+                        bridgeTriggerToken += 1
+                        selectedTab = .search
+                    }
+                )
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(AMRLocalization.string("common.close", en: "Close", ru: "Закрыть")) {
+                            pushedAlbumFromPlayer = nil
+                        }
+                    }
+                }
             }
         }
         .task(id: session.playerStatus.track?.artworkUrl ?? "") {
@@ -148,6 +165,7 @@ public struct MainShellView: View {
                 NowPlayingPaneView(
                     session: session,
                     isModalSheet: false,
+                    isMotionSuppressed: showTVMode,
                     onOpenTVMode: isIPadDevice ? { showTVMode = true } : nil,
                     onNavigateToAlbum: { album in
                         pushedAlbumFromPlayer = album
@@ -408,6 +426,7 @@ private struct PWABottomTabBar<TabID: Hashable>: View {
 private struct IPadSplitShellView: View {
     @Bindable var session: AMRSessionStore
     let totalWidth: CGFloat
+    let isTVModePresented: Bool
     @Binding var searchText: String
     @Binding var bridgeFromQuery: String
     let onOpenTVMode: () -> Void
@@ -480,6 +499,7 @@ private struct IPadSplitShellView: View {
                 session: session,
                 isModalSheet: false,
                 isDesktopSplit: true,
+                isMotionSuppressed: isTVModePresented,
                 onOpenTVMode: nil,
                 onNavigateToAlbum: { album in
                     closeInlineBooklet()

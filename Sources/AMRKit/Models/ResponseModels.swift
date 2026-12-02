@@ -511,6 +511,15 @@ public struct AccountHealthStatus: Codable, Sendable, Equatable {
     public var message: String
     public var checkedAt: String?
 
+    public var storefront: String? {
+        for candidate in [webStorefront, macStorefront, macCountryCode] {
+            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return nil
+    }
+
     enum CodingKeys: String, CodingKey {
         case status
         case macAppleId = "mac_apple_id"

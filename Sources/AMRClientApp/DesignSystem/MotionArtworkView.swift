@@ -1,15 +1,16 @@
+import AMRKit
 import AVFoundation
 import SwiftUI
 import UIKit
 
-/// Muted seamless looping `.mp4` Motion Artwork overlay using `AVPlayerLooper` + `AVQueuePlayer`,
-/// matching PWA `23-gestures-resize-and-motion-video.js`.
+/// Muted seamless looping `.mp4` / HLS `.m3u8` Motion Artwork overlay matching PWA
+/// `23-gestures-resize-and-motion-video.js` (`#player-motion-video` & `#standby-motion-video`).
 struct MotionArtworkOverlayView: View {
     let videoURL: URL
     let headers: [String: String]
     let isPlaying: Bool
-    var cornerRadius: CGFloat = 22
-    var showBadge: Bool = true
+    var cornerRadius: CGFloat = 16
+    var showBadge: Bool = false
 
     @State private var isReadyToDisplay = false
 
@@ -22,21 +23,19 @@ struct MotionArtworkOverlayView: View {
                 isReady: $isReadyToDisplay
             )
             .opacity(isReadyToDisplay ? 1.0 : 0.0)
-            .animation(.easeInOut(duration: 0.45), value: isReadyToDisplay)
+            .animation(.easeInOut(duration: 0.55), value: isReadyToDisplay)
 
             if showBadge && isReadyToDisplay {
-                HStack(spacing: 4) {
-                    Image(systemName: "sparkles.tv.fill")
-                        .font(.system(size: 9, weight: .bold))
-                    Text("MOTION")
-                        .font(.system(size: 9, weight: .heavy, design: .rounded))
-                }
-                .foregroundStyle(.white.opacity(0.92))
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3.5)
-                .background(.ultraThinMaterial, in: Capsule())
-                .padding(10)
-                .transition(.opacity)
+                Text(AMRLocalization.string("motion.live_cover", en: "✦ LIVE ARTWORK", ru: "✦ ЖИВАЯ ОБЛОЖКА"))
+                    .font(.system(size: 9.5, weight: .heavy, design: .rounded))
+                    .tracking(0.4)
+                    .foregroundStyle(Color(red: 0.39, green: 0.82, blue: 1.0))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.black.opacity(0.62), in: Capsule())
+                    .overlay(Capsule().stroke(Color(red: 0.39, green: 0.82, blue: 1.0).opacity(0.36), lineWidth: 1))
+                    .padding(10)
+                    .transition(.opacity)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
@@ -77,10 +76,12 @@ private struct LoopingPlayerUIViewRepresentable: UIViewRepresentable {
 
 private final class LoopingVideoContainerUIView: UIView {
     private let playerLayer = AVPlayerLayer()
-    private var queuePlayer: AVQueuePlayer?
-    private var looper: AVPlayerLooper?
+    private var player: AVPlayer?
     private var readyObservation: NSKeyValueObservation?
+    private var itemStatusObservation: NSKeyValueObservation?
+    private var endObserver: NSObjectProtocol?
     private var currentURL: URL?
+    private var shouldBePlaying = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -104,6 +105,8 @@ private final class LoopingVideoContainerUIView: UIView {
         isPlaying: Bool,
         onReadyChanged: @escaping @Sendable (Bool) -> Void
     ) {
+        shouldBePlaying = isPlaying
+
         if currentURL != url {
             teardown()
             currentURL = url
@@ -115,35 +118,64 @@ private final class LoopingVideoContainerUIView: UIView {
             }
             let asset = AVURLAsset(url: url, options: assetOptions)
             let item = AVPlayerItem(asset: asset)
-            let player = AVQueuePlayer()
-            player.isMuted = true
-            player.preventsDisplaySleepDuringVideoPlayback = false
-            let newLooper = AVPlayerLooper(player: player, templateItem: item)
+            item.preferredForwardBufferDuration = 6.0
 
-            playerLayer.player = player
-            self.queuePlayer = player
-            self.looper = newLooper
+            let avPlayer = AVPlayer(playerItem: item)
+            avPlayer.isMuted = true
+            avPlayer.actionAtItemEnd = .none
+            avPlayer.preventsDisplaySleepDuringVideoPlayback = false
+            avPlayer.automaticallyWaitsToMinimizeStalling = true
+
+            playerLayer.player = avPlayer
+            self.player = avPlayer
 
             readyObservation = playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { layer, _ in
                 onReadyChanged(layer.isReadyForDisplay)
             }
+
+            itemStatusObservation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
+                if observedItem.status == .failed {
+                    onReadyChanged(false)
+                } else if observedItem.status == .readyToPlay {
+                    Task { @MainActor [weak self] in
+                        guard let self, self.shouldBePlaying else { return }
+                        self.player?.play()
+                    }
+                }
+            }
+
+            endObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime,
+                object: item,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self, let activePlayer = self.player else { return }
+                activePlayer.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                    guard let self, self.shouldBePlaying else { return }
+                    self.player?.play()
+                }
+            }
         }
 
         if isPlaying {
-            queuePlayer?.play()
+            player?.play()
         } else {
-            queuePlayer?.pause()
+            player?.pause()
         }
     }
 
     func teardown() {
         readyObservation?.invalidate()
         readyObservation = nil
-        looper?.disableLooping()
-        looper = nil
-        queuePlayer?.pause()
-        queuePlayer?.removeAllItems()
-        queuePlayer = nil
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+            self.endObserver = nil
+        }
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        player = nil
         playerLayer.player = nil
         currentURL = nil
     }

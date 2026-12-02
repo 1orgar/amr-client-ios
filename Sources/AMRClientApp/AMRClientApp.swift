@@ -34,9 +34,12 @@ struct AMRClientApp: App {
         let trackId: String?
         let trackName: String?
         let artistName: String?
+        let artworkUrl: String?
         let isFavorited: Bool
         let qualityPill: String
         let isPlaying: Bool
+        let progressBucket: Int
+        let durationBucket: Int
         let isVolumeAvailable: Bool
     }
 
@@ -49,9 +52,12 @@ struct AMRClientApp: App {
             trackId: session.playerStatus.track?.id,
             trackName: session.playerStatus.track?.name,
             artistName: session.playerStatus.track?.artist,
+            artworkUrl: session.playerStatus.track?.artworkUrl,
             isFavorited: session.playerStatus.track?.favorited ?? false,
             qualityPill: session.playerStatus.shortQualityPill,
             isPlaying: session.playerStatus.isPlaying,
+            progressBucket: Int((session.playerStatus.position / 15.0).rounded(.down)),
+            durationBucket: Int(session.playerStatus.duration.rounded()),
             isVolumeAvailable: session.playerStatus.isVolumeControlAvailable
         )
     }
@@ -65,7 +71,6 @@ struct AMRClientApp: App {
                 .task {
                     AMRPlaybackIntentDispatcher.shared.bind(to: session)
                     remoteMediaController.bind(to: session)
-                    await liveActivityController.cleanupStaleActivitiesOnLaunch()
                     #if DEBUG
                     if ProcessInfo.processInfo.arguments.contains("--landscape"),
                        let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
@@ -76,7 +81,7 @@ struct AMRClientApp: App {
                     }
                     if ProcessInfo.processInfo.arguments.contains("--demo") {
                         await session.startDemoMode()
-                        await liveActivityController.sync(with: session)
+                        liveActivityController.enqueueSync(with: session)
                         remoteMediaController.sync(with: session, isSceneActive: scenePhase == .active)
                         return
                     }
@@ -90,14 +95,12 @@ struct AMRClientApp: App {
                     if !session.isInitialStartupComplete {
                         await session.bootstrapOnLaunch()
                     }
-                    await liveActivityController.sync(with: session)
+                    liveActivityController.enqueueSync(with: session)
                     remoteMediaController.sync(with: session, isSceneActive: scenePhase == .active)
                 }
                 .onChange(of: systemSyncTrigger) { _, _ in
                     remoteMediaController.sync(with: session, isSceneActive: scenePhase == .active)
-                    Task {
-                        await liveActivityController.sync(with: session)
-                    }
+                    liveActivityController.enqueueSync(with: session)
                 }
                 .onOpenURL { url in
                     Task {

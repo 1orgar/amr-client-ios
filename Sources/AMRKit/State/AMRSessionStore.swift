@@ -367,13 +367,19 @@ public final class AMRSessionStore {
         )
         await activeTransport.updateRegistration(updatedReg)
         if !isDemoMode {
-            _ = try? await activeTransport.request(
+            if let env = try? await activeTransport.request(
                 action: "update_device_settings",
                 params: [
                     "device_id": .string(deviceId),
                     "lock_screen_controls": .bool(enabled)
                 ]
-            )
+            ), let updatedAuth = try? env.decode(ClientDeviceAuth.self) {
+                self.deviceAuth = updatedAuth
+            } else {
+                self.deviceAuth?.lockScreenControls = enabled
+            }
+        } else {
+            self.deviceAuth?.lockScreenControls = enabled
         }
     }
 
@@ -549,6 +555,23 @@ public final class AMRSessionStore {
             if !isDemoMode, let hostId = activeHostProfile?.id, let secret = auth.deviceSecret, !secret.isEmpty {
                 try? await identityStore.setDeviceSecret(secret, for: hostId)
             }
+            if auth.authorized, !isDemoMode, preferLockScreenControls, !auth.lockScreenControls, deviceType == .mobile {
+                self.deviceAuth?.lockScreenControls = true
+                if let activeTransport {
+                    let devId = self.deviceId
+                    Task { [weak self] in
+                        if let env = try? await activeTransport.request(
+                            action: "update_device_settings",
+                            params: [
+                                "device_id": .string(devId),
+                                "lock_screen_controls": .bool(true)
+                            ]
+                        ), let refreshed = try? env.decode(ClientDeviceAuth.self) {
+                            self?.deviceAuth = refreshed
+                        }
+                    }
+                }
+            }
 
         case .statusUpdated(let status):
             applyPlayerStatus(status, trackChanged: false)
@@ -656,7 +679,7 @@ public final class AMRSessionStore {
         }
 
         let bKey = Self.makeBookletLookupKey(
-            albumId: incoming.track?.catalogId,
+            albumId: incoming.track?.extractedCatalogAlbumId,
             album: incoming.track?.album,
             artist: incoming.track?.artist
         )
@@ -1220,7 +1243,20 @@ public final class AMRSessionStore {
             cur.favorited = nextFav
             playerStatus.track = cur
         }
+        toastMessage = nextFav
+            ? AMRLocalization.string("player.fav_added", en: "★ Added to Favorites", ru: "★ Добавлено в избранное")
+            : AMRLocalization.string("player.fav_removed", en: "☆ Removed from Favorites", ru: "☆ Удалено из избранного")
         await sendBestEffort(action: "favorite", params: ["favorited": .bool(nextFav)])
+    }
+
+    public func playNextInQueue(_ track: TrackInfo) async {
+        await sendBestEffort(action: "queue_play_next", params: ["track": Self.trackPayload(track)])
+        toastMessage = AMRLocalization.format("queue.playing_next_toast", en: "Playing next: “%@”", ru: "Сыграет следующим: «%@»", track.name)
+    }
+
+    public func addTrackToQueue(_ track: TrackInfo) async {
+        await sendBestEffort(action: "queue_add", params: ["track": Self.trackPayload(track)])
+        toastMessage = AMRLocalization.format("queue.added_toast", en: "Added “%@” to Queue", ru: "«%@» добавлено в очередь", track.name)
     }
 
     public func playQueueIndex(_ index: Int) async {
@@ -1689,9 +1725,13 @@ public final class AMRSessionStore {
     public func fetchAlbumDetail(for album: AlbumInfo, source: String? = nil) async throws -> AlbumInfo {
         guard let transport = activeTransport else { throw AMRTransportError.notConnected }
         var params: [String: AnyCodable] = ["name": .string(album.name), "artist": .string(album.artist)]
-        if !album.id.isEmpty {
-            params["id"] = .string(album.id)
-            params["album_id"] = .string(album.id)
+        let resolvedAlbumId = (album.catalogAlbumId?.isEmpty == false ? album.catalogAlbumId : nil) ?? album.id
+        if !resolvedAlbumId.isEmpty {
+            params["id"] = .string(resolvedAlbumId)
+            params["album_id"] = .string(resolvedAlbumId)
+        }
+        if let sf = accountStatus?.storefront, !sf.isEmpty {
+            params["country"] = .string(sf)
         }
         if let source, !source.isEmpty {
             params["source"] = .string(source)
@@ -1706,9 +1746,9 @@ public final class AMRSessionStore {
         return Self.mergeAlbum(decoded, fallback: album)
     }
 
-    public func fetchAlbumDetail(forTrack track: TrackInfo, source: String? = nil) async throws -> AlbumInfo {
+    public func fetchAlbumDetail(forTrack track: TrackInfo, source: String? = "catalog") async throws -> AlbumInfo {
         let stub = AlbumInfo(
-            id: track.catalogId ?? "",
+            id: track.extractedCatalogAlbumId ?? "",
             name: track.album,
             artist: track.artist,
             artwork: track.artworkUrl
@@ -1830,15 +1870,20 @@ public final class AMRSessionStore {
     }
 
     public func addAlbumToLibrary(_ album: AlbumInfo, tracks: [TrackInfo]? = nil) async {
-        let resolvedTracks = tracks ?? album.tracks ?? []
+        let isPartialLibrarySlice = (album.isLibraryView == true && album.isCompleteInLibrary == false)
+        let resolvedTracks = isPartialLibrarySlice ? [] : (tracks ?? album.tracks ?? [])
+        let targetId = (album.catalogAlbumId?.isEmpty == false ? album.catalogAlbumId : nil) ?? album.id
         var params: [String: AnyCodable] = [
-            "id": .string(album.catalogAlbumId ?? album.id),
-            "album_id": .string(album.catalogAlbumId ?? album.id),
+            "id": .string(targetId),
+            "album_id": .string(targetId),
             "name": .string(album.name),
             "artist": .string(album.artist),
             "artwork": .string(album.artwork),
             "is_album": .bool(true)
         ]
+        if let total = album.catalogTrackCount ?? album.trackCount, total > 0 {
+            params["track_count"] = .int(total)
+        }
         if !resolvedTracks.isEmpty {
             params["tracks"] = .array(resolvedTracks.map(Self.trackPayload))
         }
@@ -2262,7 +2307,8 @@ public final class AMRSessionStore {
 
         currentMotionArtworkURL = nil
         currentMotionArtworkHeaders = [:]
-        let reqAlbumId = track.catalogId
+        // CRITICAL: Never pass `track.catalogId` (a song ID!) as `album_id` — only pass a real extracted album ID if available.
+        let reqAlbumId = track.extractedCatalogAlbumId
         let reqTrack = track.name
         let reqArtist = track.artist
         let reqAlbum = track.album
@@ -2277,18 +2323,29 @@ public final class AMRSessionStore {
             if let reqAlbumId, !reqAlbumId.isEmpty {
                 params["album_id"] = .string(reqAlbumId)
             }
-            guard let env = try? await transport.request(action: "get_motion_artwork", params: params, timeout: .seconds(10)),
+            guard let env = try? await transport.request(action: "get_motion_artwork", params: params, timeout: .seconds(12)),
                   !Task.isCancelled,
                   let resp = try? env.decode(MotionArtworkResponse.self) else {
                 return
             }
             let cleanURL = resp.motionURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            if self.motionURLCache.count >= 150 {
+            if self.motionURLCache.count >= 200 {
                 self.motionURLCache.removeAll()
             }
             self.motionURLCache[lookupKey] = cleanURL
             await self.applyResolvedMotionPath(cleanURL, expectedKey: lookupKey)
         }
+    }
+
+    public func resolveRawArtworkData(for artworkPath: String?) async -> Data? {
+        guard let raw = artworkPath?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        if let resolved = try? await artworkCacheManager.resolveArtwork(for: raw, transport: activeTransport),
+           case .imageData(let data) = resolved {
+            return data
+        }
+        return nil
     }
 
     private func applyResolvedMotionPath(_ rawPath: String, expectedKey: String) async {
@@ -2343,7 +2400,7 @@ public final class AMRSessionStore {
         // Clear stale booklet button immediately while checking new release
         currentTrackBooklet = nil
 
-        let trackAlbumId = track.catalogId
+        let trackAlbumId = track.extractedCatalogAlbumId
         let trackAlbum = track.album
         let trackArtist = track.artist
         let trackTitle = track.name
@@ -2358,7 +2415,7 @@ public final class AMRSessionStore {
             )
             guard !Task.isCancelled else { return }
             let activeKey = Self.makeBookletLookupKey(
-                albumId: self.playerStatus.track?.catalogId,
+                albumId: self.playerStatus.track?.extractedCatalogAlbumId,
                 album: self.playerStatus.track?.album,
                 artist: self.playerStatus.track?.artist
             )

@@ -210,6 +210,20 @@ public struct AlbumInfo: Codable, Sendable, Equatable, Hashable, Identifiable {
     public var isLibraryView: Bool?
     public var dateAdded: Double?
 
+    /// Clean 4-digit release year extracted from ISO-8601 (`2024-10-25T12:00:00Z`) or `YYYY-MM-DD` strings.
+    public var formattedReleaseYear: String? {
+        guard let raw = releaseDate?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        if raw.count >= 4 {
+            let prefix4 = String(raw.prefix(4))
+            if let yr = Int(prefix4), (1900...2100).contains(yr) {
+                return prefix4
+            }
+        }
+        return raw
+    }
+
     enum CodingKeys: String, CodingKey {
         case id
         case name

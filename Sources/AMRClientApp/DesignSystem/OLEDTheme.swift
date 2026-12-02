@@ -134,6 +134,7 @@ public struct AMRSlimSlider: View {
     public var trackTint: Color
     public var thumbDiameter: CGFloat
     public var activeThumbDiameter: CGFloat
+    public var isIndeterminateLoading: Bool
     public var onEditingChanged: (Bool) -> Void
 
     @State private var isDragging = false
@@ -142,9 +143,10 @@ public struct AMRSlimSlider: View {
         value: Binding<Double>,
         in range: ClosedRange<Double>,
         fillTint: Color = OLEDTheme.primaryText,
-        trackTint: Color = Color.white.opacity(0.18),
-        thumbDiameter: CGFloat = 9,
-        activeThumbDiameter: CGFloat = 13,
+        trackTint: Color = OLEDTheme.hairlineBorder,
+        thumbDiameter: CGFloat = 12.6,
+        activeThumbDiameter: CGFloat = 16.8,
+        isIndeterminateLoading: Bool = false,
         onEditingChanged: @escaping (Bool) -> Void = { _ in }
     ) {
         self._value = value
@@ -153,6 +155,7 @@ public struct AMRSlimSlider: View {
         self.trackTint = trackTint
         self.thumbDiameter = thumbDiameter
         self.activeThumbDiameter = activeThumbDiameter
+        self.isIndeterminateLoading = isIndeterminateLoading
         self.onEditingChanged = onEditingChanged
     }
 
@@ -164,7 +167,7 @@ public struct AMRSlimSlider: View {
 
     public var body: some View {
         let currentThumb = isDragging ? activeThumbDiameter : thumbDiameter
-        let trackHeight: CGFloat = isDragging ? 5.5 : 4
+        let trackHeight: CGFloat = isDragging ? 6 : 4
 
         GeometryReader { geo in
             let width = max(1, geo.size.width)
@@ -174,20 +177,39 @@ public struct AMRSlimSlider: View {
 
             ZStack(alignment: .leading) {
                 Capsule()
-                    .fill(trackTint)
+                    .fill(isIndeterminateLoading ? Color.white.opacity(0.14) : trackTint)
                     .frame(height: trackHeight)
+                    .overlay {
+                        if isIndeterminateLoading {
+                            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+                                let phase = ctx.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.2) / 1.2
+                                let barW = width * 0.42
+                                let offsetX = -barW * 1.1 + (width + barW * 1.6) * CGFloat(phase)
+                                LinearGradient(
+                                    colors: [.clear, .white.opacity(0.92), .clear],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                                .frame(width: barW, height: trackHeight)
+                                .offset(x: offsetX - width * 0.5 + barW * 0.5)
+                            }
+                            .clipShape(Capsule())
+                        }
+                    }
 
-                Capsule()
-                    .fill(fillTint)
-                    .frame(width: fillWidth, height: trackHeight)
+                if !isIndeterminateLoading {
+                    Capsule()
+                        .fill(fillTint)
+                        .frame(width: fillWidth, height: trackHeight)
 
-                Circle()
-                    .fill(OLEDTheme.primaryText)
-                    .frame(width: currentThumb, height: currentThumb)
-                    .shadow(color: .black.opacity(0.55), radius: 3, y: 1)
-                    .offset(x: thumbX)
+                    Circle()
+                        .fill(OLEDTheme.primaryText)
+                        .frame(width: currentThumb, height: currentThumb)
+                        .shadow(color: .black.opacity(0.6), radius: 3, y: 2)
+                        .offset(x: thumbX)
+                }
             }
-            .frame(height: 28)
+            .frame(height: 34)
             .contentShape(Rectangle())
             .animation(.easeOut(duration: 0.14), value: isDragging)
             .gesture(
@@ -210,7 +232,7 @@ public struct AMRSlimSlider: View {
                     }
             )
         }
-        .frame(height: 28)
+        .frame(height: 34)
         .accessibilityElement(children: .ignore)
         .accessibilityAdjustableAction { direction in
             let step = max(0.01, (range.upperBound - range.lowerBound) * 0.05)

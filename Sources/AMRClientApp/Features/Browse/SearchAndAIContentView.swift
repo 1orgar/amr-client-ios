@@ -1097,6 +1097,13 @@ public struct SearchAndAIContentView: View {
                     } label: {
                         Label(AMRLocalization.string("album.play", en: "Play Album", ru: "Слушать альбом"), systemImage: "play.fill")
                     }
+                    if (session.deviceAuth?.allowLibraryModification ?? true) && !session.isAlbumInLibrary(album) {
+                        Button {
+                            Task { await session.addAlbumToLibrary(album) }
+                        } label: {
+                            Label(AMRLocalization.string("album.add_lib", en: "Add to Library", ru: "В медиатеку"), systemImage: "plus")
+                        }
+                    }
                     if !album.artist.isEmpty {
                         Button {
                             Task { await session.createRadioFromArtist(album.artist) }
@@ -1140,6 +1147,13 @@ public struct SearchAndAIContentView: View {
                         Task { await session.playPlaylist(playlist) }
                     } label: {
                         Label(AMRLocalization.string("playlist.play", en: "Play Playlist", ru: "Слушать плейлист"), systemImage: "play.fill")
+                    }
+                    if (session.deviceAuth?.allowLibraryModification ?? true) && !isInLib {
+                        Button {
+                            Task { await session.addCatalogPlaylistToLibrary(playlist) }
+                        } label: {
+                            Label(AMRLocalization.string("playlist.add_lib", en: "Add to Playlists", ru: "В плейлисты"), systemImage: "plus")
+                        }
                     }
                 }
             }

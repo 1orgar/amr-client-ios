@@ -121,6 +121,62 @@ struct PWAParityAndDSPTests {
         let trackCall = try #require(await recorder.calls.last(where: { $0.action == "play_cloud" }))
         #expect(trackCall.params["id"]?.stringValue == "1440857781")
         #expect(trackCall.params["name"]?.stringValue == "Blue in Green")
+
+        // 6. Go-to-Album NEVER passes song `catalogId` as `album_id`, and extracts album ID from `/album/<slug>/<albumId>?i=<songId>`
+        let songWithoutURL = TrackInfo(
+            id: "1780123499",
+            name: "Puppets Can't Control You",
+            artist: "ONE OK ROCK",
+            album: "DETOX",
+            catalogId: "1780123499"
+        )
+        #expect(songWithoutURL.extractedCatalogAlbumId == nil)
+        _ = try? await store.fetchAlbumDetail(forTrack: songWithoutURL)
+        let albumCallNoURL = try #require(await recorder.calls.last(where: { $0.action == "get_album" }))
+        #expect(albumCallNoURL.params["id"] == nil)
+        #expect(albumCallNoURL.params["album_id"] == nil)
+        #expect(albumCallNoURL.params["source"]?.stringValue == "catalog")
+        #expect(albumCallNoURL.params["name"]?.stringValue == "DETOX")
+
+        let songWithURL = TrackInfo(
+            id: "1780123499",
+            name: "Puppets Can't Control You",
+            artist: "ONE OK ROCK",
+            album: "DETOX",
+            url: "https://music.apple.com/us/album/detox/1780123456?i=1780123499",
+            catalogId: "1780123499"
+        )
+        #expect(songWithURL.extractedCatalogAlbumId == "1780123456")
+        _ = try? await store.fetchAlbumDetail(forTrack: songWithURL)
+        let albumCallWithURL = try #require(await recorder.calls.last(where: { $0.action == "get_album" }))
+        #expect(albumCallWithURL.params["album_id"]?.stringValue == "1780123456")
+
+        // 7. Partial-library album add omits local track subset so server adds full catalog album
+        let partialAlbum = AlbumInfo(
+            id: "l.abc123",
+            name: "A Decade Of Greatest Hits (2015-2025)",
+            artist: "ONE OK ROCK",
+            releaseDate: "2024-10-25T12:00:00Z",
+            tracks: [songWithoutURL],
+            inLibrary: true,
+            libraryTrackCount: 4,
+            catalogTrackCount: 18,
+            catalogAlbumId: "1775551111",
+            isCompleteInLibrary: false,
+            isLibraryView: true
+        )
+        #expect(partialAlbum.formattedReleaseYear == "2024")
+        await store.addAlbumToLibrary(partialAlbum, tracks: partialAlbum.tracks)
+        let addAlbumCall = try #require(await recorder.calls.last(where: { $0.action == "add_playlist_to_library" }))
+        #expect(addAlbumCall.params["id"]?.stringValue == "1775551111")
+        #expect(addAlbumCall.params["is_album"]?.boolValue == true)
+        #expect(addAlbumCall.params["tracks"] == nil)
+
+        // 8. Queue Play Next & Add to Queue send exact `queue_play_next` and `queue_add` actions
+        await store.playNextInQueue(track)
+        #expect(await recorder.calls.contains(where: { $0.action == "queue_play_next" }))
+        await store.addTrackToQueue(track)
+        #expect(await recorder.calls.contains(where: { $0.action == "queue_add" }))
     }
 
     @Test("RoomAcousticDSPAnalyzer computes 31 ISO 1/3-octave bands and detects 1 kHz sine peak")
@@ -159,11 +215,11 @@ struct PWAParityAndDSPTests {
         await store.bootstrapOnLaunch()
         await store.startDemoMode()
 
-        // ExploreFeed has Hero Cards, Personal Recommendations, Heavy Rotation, Genres
+        // ExploreFeed has Hero Cards, Personal Mixes, Personal Recommendations, Genres
         let feed = try #require(store.exploreFeed)
-        #expect(!feed.heroCards.isEmpty)
+        #expect(feed.heroCards.count >= 5)
+        #expect(!feed.personalMixes.isEmpty)
         #expect(!feed.personalRecommendations.isEmpty)
-        #expect(!feed.heavyRotation.isEmpty)
         #expect(!feed.genres.isEmpty)
 
         // Share Guest Access QR

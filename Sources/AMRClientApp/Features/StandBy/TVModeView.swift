@@ -238,7 +238,8 @@ public struct TVModeView: View {
                             videoURL: motionURL,
                             headers: session.currentMotionArtworkHeaders,
                             isPlaying: session.playerStatus.isPlaying,
-                            cornerRadius: 26
+                            cornerRadius: 26,
+                            showBadge: true
                         )
                     }
                 }
@@ -1572,11 +1573,19 @@ public struct TVModeView: View {
             HapticsManager.transportAction()
             onTap()
         } label: {
+            let plaque = AMRAnimatedPlaqueSpec.match(
+                title: title,
+                subtitle: subtitle,
+                artwork: artwork ?? "",
+                itemType: subtitle.lowercased().contains("station") || subtitle.lowercased().contains("станц") ? "station" : ""
+            )
             ZStack(alignment: .bottomLeading) {
-                ArtworkImageView(
+                PlaqueOrArtworkView(
+                    spec: plaque,
                     artworkPath: artwork,
                     transport: session.currentTransport,
-                    cornerRadius: 22
+                    cornerRadius: 22,
+                    showTypographyOnPlaque: false
                 )
                 .aspectRatio(1, contentMode: .fit)
 
