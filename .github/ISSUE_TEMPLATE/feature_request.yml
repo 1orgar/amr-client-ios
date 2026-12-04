@@ -1,0 +1,25 @@
+name: Feature Request
+description: Propose an enhancement for AMR Client on iPhone, iPad, Widgets, or Live Activities
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component Area
+      options:
+        - Now Playing / Queue / Library UI
+        - iPadOS Split-View / StandBy TV Mode
+        - Signal Path / DSP / Room EQ Controls
+        - Live Activities / Dynamic Island / Widgets
+        - Bonjour Discovery / Pairing / Networking
+        - Neural AI Curator / Sonic Bridge / Booklets
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Proposal & Use Case
+      placeholder: Describe the feature and how you would use it on iPhone or iPad.
+    validations:
+      required: true

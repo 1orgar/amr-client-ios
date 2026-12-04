@@ -1,0 +1,37 @@
+name: Bug Report
+description: Report a reproducible bug in AMR Client for iOS or iPadOS
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please include both your iOS/iPadOS device info and your Mac AMR server version.
+  - type: input
+    id: client_env
+    attributes:
+      label: AMR Client Version & iPhone / iPad Model
+      placeholder: "e.g. AMR Client 1.0 (App Store) on iPhone 16 Pro, iOS 26.0"
+    validations:
+      required: true
+  - type: input
+    id: server_env
+    attributes:
+      label: Mac AMR Server Version
+      placeholder: "e.g. AMR v3.0.0 on macOS 15.3 Sequoia"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce & Observed Behavior
+      placeholder: |
+        1. Connect to Mac server via Bonjour / QR...
+        2. Open Signal Path / Live Activity...
+        3. Observed: ...
+    validations:
+      required: true
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots or Diagnostic Logs (Optional)

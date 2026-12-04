@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 💬 AMR Ecosystem & Hardware Discussions
+    url: https://github.com/1orgar/amr/discussions
+    about: Share your Hi-Fi setup, ask questions about Mac server pairing, DACs, DSP, or suggest ideas.
+  - name: 🌐 Official Website & App Store
+    url: https://amraudio.app
+    about: Documentation, Interactive Signal Lab, and download links for macOS & iOS/iPadOS.
