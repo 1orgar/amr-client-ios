@@ -16,39 +16,68 @@ public extension EnvironmentValues {
 }
 
 /// Reusable Digital Booklet content pane usable standalone (e.g. iPad right pane)
-/// or presented inside a modal sheet, supporting both native PDFKit documents and editorial liner credits.
+/// or presented inside a modal sheet, supporting both native PDFKit documents and Roon-style interactive editorial credits.
 public struct BookletContentView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     public let booklet: BookletInfo?
     public var transport: (any AMRTransportProtocol)?
+    public var session: AMRSessionStore?
     public var isLoading: Bool
     public var headerTitle: String?
     public var topInset: CGFloat
     public var onRefresh: (() async -> Void)?
+    public var onNavigateToSearch: ((String) -> Void)?
 
     private enum DisplayMode: String, CaseIterable {
         case editorial
         case pdf
     }
 
+    private enum CreditKind {
+        case person
+        case studio
+        case label
+        case sample
+    }
+
+    private struct AggregatedCreditChip: Identifiable {
+        let id: String
+        let name: String
+        let rolesText: String?
+        let query: String
+        let kind: CreditKind
+    }
+
+    private struct BookletCreditSearchQuery: Identifiable {
+        let id = UUID()
+        let query: String
+    }
+
     @State private var displayMode: DisplayMode = .editorial
     @State private var loadedPDFDocument: PDFDocument?
     @State private var isLoadingPDF = false
+    @State private var selectedCreditArtist: ArtistInfo?
+    @State private var creditSearchDestination: BookletCreditSearchQuery?
+    @State private var pendingCreditSearchQuery: String?
 
     public init(
         booklet: BookletInfo?,
         transport: (any AMRTransportProtocol)? = nil,
+        session: AMRSessionStore? = nil,
         isLoading: Bool = false,
         headerTitle: String? = nil,
         topInset: CGFloat = 0,
-        onRefresh: (() async -> Void)? = nil
+        onRefresh: (() async -> Void)? = nil,
+        onNavigateToSearch: ((String) -> Void)? = nil
     ) {
         self.booklet = booklet
-        self.transport = transport
+        self.transport = transport ?? session?.currentTransport
+        self.session = session
         self.isLoading = isLoading
         self.headerTitle = headerTitle
         self.topInset = topInset
         self.onRefresh = onRefresh
+        self.onNavigateToSearch = onNavigateToSearch
     }
 
     private var isWide: Bool { horizontalSizeClass == .regular }
@@ -82,7 +111,8 @@ public struct BookletContentView: View {
                         .pickerStyle(.segmented)
                     }
 
-                    if displayMode == .pdf || (booklet.hasPDFDocument && !booklet.hasEditorialContent && booklet.pages.isEmpty) {
+                    if (displayMode == .pdf && booklet.hasPDFDocument)
+                        || (booklet.hasPDFDocument && !booklet.hasEditorialContent && booklet.pages.isEmpty) {
                         pdfSection(booklet)
                     } else {
                         editorialAndPagesSection(booklet)
@@ -101,21 +131,97 @@ public struct BookletContentView: View {
             .frame(maxWidth: .infinity, alignment: headerTitle != nil ? .leading : .center)
         }
         .background(OLEDTheme.canvasBackground)
-        .task(id: booklet?.pdfURL ?? "") {
+        .task(id: "\(booklet?.id ?? "")|\(booklet?.pdfURL ?? "")") {
             loadedPDFDocument = nil
             if booklet?.isOriginalPDF == true && booklet?.hasPDFDocument == true && booklet?.pages.isEmpty == true {
                 displayMode = .pdf
+            } else {
+                displayMode = .editorial
             }
             guard let pdfPath = booklet?.pdfURL?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !pdfPath.isEmpty else { return }
             isLoadingPDF = true
             defer { isLoadingPDF = false }
-            if let transport, let data = try? await transport.fetchHTTPData(pathAndQuery: pdfPath),
-               let doc = PDFDocument(data: data) {
-                loadedPDFDocument = doc
-            } else if let directURL = URL(string: pdfPath), let doc = PDFDocument(url: directURL) {
-                loadedPDFDocument = doc
+            let rawData: Data?
+            if let transport, let fetched = try? await transport.fetchHTTPData(pathAndQuery: pdfPath) {
+                rawData = fetched
+            } else if let directURL = URL(string: pdfPath),
+                      let (fetched, _) = try? await URLSession.shared.data(from: directURL) {
+                rawData = fetched
+            } else {
+                rawData = nil
             }
+            guard !Task.isCancelled, let rawData else { return }
+            loadedPDFDocument = PDFDocument(data: rawData)
+        }
+        .sheet(item: $selectedCreditArtist, onDismiss: {
+            if let q = pendingCreditSearchQuery {
+                pendingCreditSearchQuery = nil
+                openSearchQuery(q)
+            }
+        }) { artist in
+            if let session {
+                NavigationStack {
+                    ArtistDetailView(
+                        session: session,
+                        artist: artist,
+                        initialSource: "catalog",
+                        fallbackToSearchOnEmpty: true,
+                        onFallbackToSearch: { fallbackQuery in
+                            pendingCreditSearchQuery = fallbackQuery
+                            selectedCreditArtist = nil
+                        }
+                    )
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button(AMRLocalization.string("common.close", en: "Close", ru: "Закрыть")) {
+                                selectedCreditArtist = nil
+                            }
+                        }
+                    }
+                }
+                .environment(\.openInlineBooklet, nil)
+                .amrModalToastOverlay(session: session)
+            }
+        }
+        .sheet(item: $creditSearchDestination) { item in
+            if let session {
+                NavigationStack {
+                    BookletCreditSearchHostView(session: session, initialQuery: item.query)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button(AMRLocalization.string("common.close", en: "Close", ru: "Закрыть")) {
+                                    creditSearchDestination = nil
+                                }
+                            }
+                        }
+                }
+                .environment(\.openInlineBooklet, nil)
+                .amrModalToastOverlay(session: session)
+            }
+        }
+    }
+
+    private func openSearchQuery(_ raw: String) {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        if let onNavigateToSearch {
+            onNavigateToSearch(cleaned)
+        } else if session != nil {
+            creditSearchDestination = BookletCreditSearchQuery(query: cleaned)
+        }
+    }
+
+    private func handleCreditTap(query: String, kind: CreditKind) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, session != nil else { return }
+        HapticsManager.tap()
+        let lower = trimmed.lowercased()
+        let isGenericArtist = lower == "various artists" || lower == "apple music" || lower == "разные артисты" || lower == "разные исполнители"
+        if kind == .person && !isGenericArtist {
+            selectedCreditArtist = ArtistInfo(name: trimmed)
+        } else {
+            openSearchQuery(Self.cleanLabelOrStudioQuery(trimmed))
         }
     }
 
@@ -129,7 +235,7 @@ public struct BookletContentView: View {
                     .foregroundStyle(OLEDTheme.crimsonLive)
 
                 if booklet.editorial?.isMasteredForItunes == true {
-                    Text("APPLE DIGITAL MASTER")
+                    Text(verbatim: "APPLE DIGITAL MASTER")
                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                         .foregroundStyle(OLEDTheme.cyanICE)
                         .padding(.horizontal, 7)
@@ -155,11 +261,17 @@ public struct BookletContentView: View {
                 }
 
                 if let edition = booklet.editorial?.recordLabel, !edition.isEmpty {
-                    Text(verbatim: edition.uppercased())
-                        .font(.system(size: 11, weight: .semibold))
-                        .tracking(0.8)
-                        .foregroundStyle(OLEDTheme.secondaryText)
-                        .lineLimit(1)
+                    Button {
+                        handleCreditTap(query: edition, kind: .label)
+                    } label: {
+                        Text(verbatim: edition.uppercased())
+                            .font(.system(size: 11, weight: .semibold))
+                            .tracking(0.8)
+                            .foregroundStyle(session != nil ? OLEDTheme.cyanICE : OLEDTheme.secondaryText)
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(session == nil)
                 }
             }
             .padding(.bottom, 4)
@@ -167,10 +279,23 @@ public struct BookletContentView: View {
             Text(booklet.albumName ?? AMRLocalization.string("booklet.digital", en: "Digital Booklet", ru: "Цифровой буклет"))
                 .font(.system(size: isWide ? 28 : 22, weight: .bold))
                 .foregroundStyle(OLEDTheme.primaryText)
-            if let artist = booklet.artistName {
-                Text(verbatim: artist)
-                    .font(.system(size: isWide ? 18 : 15, weight: .semibold))
-                    .foregroundStyle(OLEDTheme.crimsonLive)
+            if let artist = booklet.artistName, !artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button {
+                    handleCreditTap(query: artist, kind: .person)
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(verbatim: artist)
+                            .font(.system(size: isWide ? 18 : 15, weight: .semibold))
+                            .foregroundStyle(OLEDTheme.crimsonLive)
+                        if session != nil {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(OLEDTheme.crimsonLive.opacity(0.75))
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(session == nil)
             }
 
             if let traits = booklet.editorial?.audioTraits, !traits.isEmpty {
@@ -196,13 +321,30 @@ public struct BookletContentView: View {
                 .tint(OLEDTheme.crimsonLive)
                 .frame(maxWidth: .infinity, minHeight: 360)
         } else if let doc = loadedPDFDocument {
-            PDFKitDocumentView(document: doc)
-                .frame(minHeight: isWide ? 640 : 480)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(OLEDTheme.hairlineBorder, lineWidth: 1)
-                )
+            VStack(alignment: .leading, spacing: 8) {
+                PDFKitDocumentView(document: doc)
+                    .frame(minHeight: isWide ? 640 : 480)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(OLEDTheme.hairlineBorder, lineWidth: 1)
+                    )
+
+                if doc.pageCount > 1 {
+                    Text(
+                        AMRLocalization.format(
+                            "booklet.pdf_swipe_hint",
+                            en: "Swipe left or right to flip through %d PDF pages.",
+                            ru: "Листайте влево и вправо для просмотра %d стр. PDF.",
+                            doc.pageCount
+                        )
+                    )
+                    .font(.caption)
+                    .foregroundStyle(OLEDTheme.tertiaryText)
+                }
+            }
+
+            studioCreditsMatrixCard(for: booklet)
         } else {
             Text(AMRLocalization.string("booklet.pdf_unavailable", en: "PDF file could not be loaded.", ru: "Не удалось загрузить файл PDF."))
                 .font(.subheadline)
@@ -213,17 +355,29 @@ public struct BookletContentView: View {
     @ViewBuilder
     private func editorialAndPagesSection(_ booklet: BookletInfo) -> some View {
         if let editorial = booklet.editorial,
-           (editorial.headline != nil || editorial.summary != nil || editorial.linerNotes != nil || editorial.copyright != nil) {
+           (editorial.headline != nil || editorial.summary != nil || editorial.linerNotes != nil || editorial.creditsMarkdown != nil || editorial.copyright != nil) {
             VStack(alignment: .leading, spacing: 8) {
                 if let headline = editorial.headline {
                     Text(verbatim: headline)
                         .font(.headline)
                         .foregroundStyle(OLEDTheme.cyanICE)
                 }
-                if let summary = editorial.summary ?? editorial.linerNotes {
+                if let summary = editorial.summary, !summary.isEmpty {
                     Text(verbatim: summary)
                         .font(.subheadline)
                         .foregroundStyle(OLEDTheme.primaryText.opacity(0.88))
+                }
+                if let liner = editorial.linerNotes,
+                   !liner.isEmpty,
+                   liner != editorial.summary {
+                    Text(verbatim: liner)
+                        .font(.subheadline)
+                        .foregroundStyle(OLEDTheme.secondaryText)
+                }
+                if let creditsMD = editorial.creditsMarkdown, !creditsMD.isEmpty {
+                    Text(verbatim: creditsMD)
+                        .font(.caption)
+                        .foregroundStyle(OLEDTheme.secondaryText)
                 }
                 if let label = editorial.recordLabel {
                     Text(verbatim: "\(label)\(editorial.releaseDate.map { " • \($0)" } ?? "")")
@@ -245,7 +399,7 @@ public struct BookletContentView: View {
             )
         }
 
-        if !booklet.pages.isEmpty {
+        if !booklet.pages.isEmpty && (booklet.isOriginalPDF || booklet.editorial == nil) {
             ForEach(booklet.pages) { page in
                 VStack(alignment: .leading, spacing: 8) {
                     if let imageURL = page.imageURL, !imageURL.isEmpty {
@@ -253,7 +407,9 @@ public struct BookletContentView: View {
                             artworkPath: imageURL,
                             transport: transport,
                             cornerRadius: 10,
-                            fallbackSymbol: "book.pages"
+                            fallbackSymbol: "book.pages",
+                            maxPixelSize: 1800,
+                            contentMode: .fit
                         )
                         .aspectRatio(
                             CGFloat(max(0.5, Double(page.width ?? 3) / Double(max(1, page.height ?? 4)))),
@@ -287,18 +443,45 @@ public struct BookletContentView: View {
             }
         }
 
+        studioCreditsMatrixCard(for: booklet)
+
         if !booklet.trackCredits.isEmpty {
             Text(AMRLocalization.string("booklet.credits", en: "Session & Studio Credits", ru: "Студийные кредиты записи"))
                 .font(.headline)
                 .foregroundStyle(OLEDTheme.primaryText)
 
             VStack(spacing: 0) {
-                ForEach(booklet.trackCredits) { credit in
-                    VStack(alignment: .leading, spacing: 5) {
+                ForEach(Array(booklet.trackCredits.enumerated()), id: \.element.id) { idx, credit in
+                    VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 6) {
-                            Text(verbatim: "\(credit.trackNumber.map { String(format: "%02d  ", $0) } ?? "")\(credit.title)")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(OLEDTheme.primaryText)
+                            Button {
+                                guard let session else { return }
+                                HapticsManager.transportAction()
+                                let stub = AlbumInfo(
+                                    id: booklet.albumId ?? "",
+                                    name: booklet.albumName ?? "",
+                                    artist: booklet.artistName ?? ""
+                                )
+                                let trackNum = credit.trackNumber ?? (idx + 1)
+                                Task {
+                                    await session.playAlbum(stub, trackIndex: trackNum, shuffle: false)
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    if session != nil {
+                                        Image(systemName: "play.fill")
+                                            .font(.system(size: 9.5, weight: .bold))
+                                            .foregroundStyle(OLEDTheme.crimsonLive)
+                                    }
+                                    Text(verbatim: "\(credit.trackNumber.map { String(format: "%02d  ", $0) } ?? "")\(credit.title)")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(OLEDTheme.primaryText)
+                                        .multilineTextAlignment(.leading)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(session == nil)
+
                             if let badge = credit.audioBadge {
                                 Text(verbatim: badge)
                                     .font(.system(size: 9, weight: .bold, design: .monospaced))
@@ -315,26 +498,58 @@ public struct BookletContentView: View {
                             }
                         }
                         if !credit.composers.isEmpty {
-                            creditLine(label: AMRLocalization.string("booklet.composers", en: "Written by", ru: "Авторы"), values: credit.composers)
+                            interactiveCreditRow(
+                                label: AMRLocalization.string("booklet.composers", en: "Written by", ru: "Авторы"),
+                                values: credit.composers.flatMap { Self.splitComposers($0) },
+                                kind: .person
+                            )
                         }
                         if !credit.vocals.isEmpty {
-                            creditLine(label: AMRLocalization.string("booklet.vocals", en: "Vocals", ru: "Вокал"), values: credit.vocals)
+                            interactiveCreditRow(
+                                label: AMRLocalization.string("booklet.vocals", en: "Vocals", ru: "Вокал"),
+                                values: credit.vocals,
+                                kind: .person
+                            )
                         }
                         if !credit.instruments.isEmpty {
-                            creditLine(label: AMRLocalization.string("booklet.instruments", en: "Instruments", ru: "Инструменты"), values: credit.instruments)
+                            interactiveCreditRow(
+                                label: AMRLocalization.string("booklet.instruments", en: "Instruments", ru: "Инструменты"),
+                                values: credit.instruments,
+                                kind: .person
+                            )
                         } else if !credit.performers.isEmpty {
-                            creditLine(label: AMRLocalization.string("booklet.performers", en: "Performers", ru: "Исполнители"), values: credit.performers)
+                            interactiveCreditRow(
+                                label: AMRLocalization.string("booklet.performers", en: "Performers", ru: "Исполнители"),
+                                values: credit.performers,
+                                kind: .person
+                            )
                         }
                         if !credit.producers.isEmpty {
-                            creditLine(label: AMRLocalization.string("booklet.producers_lbl", en: "Producers", ru: "Продюсеры"), values: credit.producers)
+                            interactiveCreditRow(
+                                label: AMRLocalization.string("booklet.producers_lbl", en: "Producers", ru: "Продюсеры"),
+                                values: credit.producers,
+                                kind: .person
+                            )
                         }
                         if !credit.studios.isEmpty {
-                            creditLine(label: AMRLocalization.string("booklet.studios", en: "Studios & Engineering", ru: "Студия и сведение"), values: credit.studios)
+                            interactiveCreditRow(
+                                label: AMRLocalization.string("booklet.studios", en: "Studios & Engineering", ru: "Студия и сведение"),
+                                values: credit.studios,
+                                kind: .studio
+                            )
                         } else if !credit.engineers.isEmpty {
-                            creditLine(label: AMRLocalization.string("booklet.engineers", en: "Engineering", ru: "Инженеры"), values: credit.engineers)
+                            interactiveCreditRow(
+                                label: AMRLocalization.string("booklet.engineers", en: "Engineering", ru: "Инженеры"),
+                                values: credit.engineers,
+                                kind: .person
+                            )
                         }
                         if !credit.samples.isEmpty {
-                            creditLine(label: AMRLocalization.string("booklet.samples", en: "Samples", ru: "Сэмплы"), values: credit.samples)
+                            interactiveCreditRow(
+                                label: AMRLocalization.string("booklet.samples", en: "Samples", ru: "Сэмплы"),
+                                values: credit.samples,
+                                kind: .sample
+                            )
                         }
                         if let note = credit.note {
                             Text(verbatim: note)
@@ -361,10 +576,229 @@ public struct BookletContentView: View {
         }
     }
 
-    private func creditLine(label: String, values: [String]) -> some View {
-        Text(verbatim: "\(label): \(values.joined(separator: ", "))")
-            .font(.caption2)
-            .foregroundStyle(OLEDTheme.secondaryText)
+    @ViewBuilder
+    private func studioCreditsMatrixCard(for booklet: BookletInfo) -> some View {
+        let production = aggregateChips(
+            rawEntries: booklet.trackCredits.flatMap { $0.producers + $0.engineers },
+            kind: .person
+        )
+        let writers = aggregateChips(
+            rawEntries: booklet.trackCredits.flatMap { $0.composers.flatMap { Self.splitComposers($0) } },
+            kind: .person
+        )
+        let musicians = aggregateChips(
+            rawEntries: booklet.trackCredits.flatMap { $0.vocals + $0.instruments + $0.performers },
+            kind: .person
+        )
+        let studiosAndLabel: [AggregatedCreditChip] = {
+            var list = aggregateChips(rawEntries: booklet.trackCredits.flatMap { $0.studios }, kind: .studio)
+            if let label = booklet.editorial?.recordLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+                let cleaned = Self.cleanLabelOrStudioQuery(label)
+                if !cleaned.isEmpty && !list.contains(where: { $0.name.caseInsensitiveCompare(cleaned) == .orderedSame }) {
+                    list.append(AggregatedCreditChip(
+                        id: "label:\(cleaned.lowercased())",
+                        name: cleaned,
+                        rolesText: AMRLocalization.string("booklet.role.label", en: "Label", ru: "Лейбл"),
+                        query: cleaned,
+                        kind: .label
+                    ))
+                }
+            }
+            return list
+        }()
+
+        if !production.isEmpty || !writers.isEmpty || !musicians.isEmpty || !studiosAndLabel.isEmpty {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(
+                    AMRLocalization.string(
+                        "booklet.matrix.title",
+                        en: "ALBUM CREDITS & STUDIO PERSONNEL",
+                        ru: "УЧАСТНИКИ ЗАПИСИ И СТУДИЙНАЯ КОМАНДА"
+                    )
+                )
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                .tracking(0.8)
+                .foregroundStyle(OLEDTheme.cyanICE)
+
+                if !production.isEmpty {
+                    creditMatrixGroup(
+                        title: AMRLocalization.string("booklet.matrix.prod", en: "PRODUCTION, RECORDING & MASTERING", ru: "ПРОДЮСИРОВАНИЕ, ЗАПИСЬ И МАСТЕРИНГ"),
+                        chips: production
+                    )
+                }
+                if !writers.isEmpty {
+                    creditMatrixGroup(
+                        title: AMRLocalization.string("booklet.matrix.writers", en: "WRITERS & COMPOSERS", ru: "АВТОРЫ И КОМПОЗИТОРЫ"),
+                        chips: writers
+                    )
+                }
+                if !musicians.isEmpty {
+                    creditMatrixGroup(
+                        title: AMRLocalization.string("booklet.matrix.musicians", en: "MUSICIANS & VOCALS", ru: "МУЗЫКАНТЫ И ВОКАЛ"),
+                        chips: musicians
+                    )
+                }
+                if !studiosAndLabel.isEmpty {
+                    creditMatrixGroup(
+                        title: AMRLocalization.string("booklet.matrix.studios", en: "STUDIOS & RECORD LABEL", ru: "СТУДИИ И ЛЕЙБЛ"),
+                        chips: studiosAndLabel
+                    )
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(OLEDTheme.surfaceCard, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(OLEDTheme.hairlineBorder, lineWidth: 1)
+            )
+        }
+    }
+
+    private func creditMatrixGroup(title: String, chips: [AggregatedCreditChip]) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(title)
+                .font(.system(size: 10, weight: .bold))
+                .tracking(0.6)
+                .foregroundStyle(OLEDTheme.secondaryText)
+
+            WrappingPillsLayout(spacing: 6) {
+                ForEach(chips) { chip in
+                    creditChipButton(name: chip.name, role: chip.rolesText, query: chip.query, kind: chip.kind)
+                }
+            }
+        }
+    }
+
+    private func interactiveCreditRow(label: String, values: [String], kind: CreditKind) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: label)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(OLEDTheme.tertiaryText)
+
+            WrappingPillsLayout(spacing: 5) {
+                ForEach(Array(values.prefix(16).enumerated()), id: \.offset) { _, raw in
+                    let parsed = Self.parseCreditEntry(raw)
+                    creditChipButton(name: parsed.name, role: parsed.role, query: parsed.name, kind: kind)
+                }
+            }
+        }
+    }
+
+    private func creditChipButton(name: String, role: String?, query: String, kind: CreditKind) -> some View {
+        let isStudioTint = (kind == .studio || kind == .label)
+        let fgColor: Color = isStudioTint ? OLEDTheme.cyanICE : OLEDTheme.primaryText
+        let bgColor: Color = isStudioTint ? OLEDTheme.cyanICE.opacity(0.11) : Color.white.opacity(0.07)
+        let borderColor: Color = isStudioTint ? OLEDTheme.cyanICE.opacity(0.28) : Color.white.opacity(0.12)
+
+        return Button {
+            handleCreditTap(query: query, kind: kind)
+        } label: {
+            HStack(spacing: 4) {
+                Text(verbatim: name)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(fgColor)
+                if let role, !role.isEmpty {
+                    Text(verbatim: "(\(role))")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(OLEDTheme.secondaryText)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4.5)
+            .background(bgColor, in: Capsule())
+            .overlay(Capsule().stroke(borderColor, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .disabled(session == nil)
+    }
+
+    private func aggregateChips(rawEntries: [String], kind: CreditKind) -> [AggregatedCreditChip] {
+        var orderedKeys: [String] = []
+        var namesByKey: [String: String] = [:]
+        var rolesByKey: [String: [String]] = [:]
+
+        for raw in rawEntries {
+            let parsed = Self.parseCreditEntry(raw)
+            let cleanName = kind == .studio ? Self.cleanLabelOrStudioQuery(parsed.name) : parsed.name
+            guard !cleanName.isEmpty else { continue }
+            let key = cleanName.lowercased()
+            if namesByKey[key] == nil {
+                guard orderedKeys.count < 36 else { continue }
+                orderedKeys.append(key)
+                namesByKey[key] = cleanName
+                rolesByKey[key] = []
+            }
+            if let r = parsed.role, !r.isEmpty {
+                var existing = rolesByKey[key] ?? []
+                if existing.count < 3 && !existing.contains(where: { $0.caseInsensitiveCompare(r) == .orderedSame }) {
+                    existing.append(r)
+                    rolesByKey[key] = existing
+                }
+            }
+        }
+
+        return orderedKeys.map { key in
+            let displayName = namesByKey[key] ?? key
+            let roles = rolesByKey[key] ?? []
+            return AggregatedCreditChip(
+                id: "\(kind):\(key)",
+                name: displayName,
+                rolesText: roles.isEmpty ? nil : roles.joined(separator: ", "),
+                query: displayName,
+                kind: kind
+            )
+        }
+    }
+
+    private static func parseCreditEntry(_ raw: String) -> (name: String, role: String?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", nil) }
+        if let open = trimmed.firstIndex(of: "("), let close = trimmed.lastIndex(of: ")"), open < close {
+            let name = trimmed[..<open].trimmingCharacters(in: .whitespacesAndNewlines)
+            let role = trimmed[trimmed.index(after: open)..<close].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty {
+                return (String(name), role.isEmpty ? nil : String(role))
+            }
+        }
+        for sep in [" — ", " – ", ": "] {
+            if let range = trimmed.range(of: sep) {
+                let left = trimmed[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+                let right = trimmed[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !left.isEmpty {
+                    return (String(left), right.isEmpty ? nil : String(right))
+                }
+            }
+        }
+        return (trimmed, nil)
+    }
+
+    private static func splitComposers(_ raw: String) -> [String] {
+        let separators = CharacterSet(charactersIn: ",;/&")
+        return raw.components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func cleanLabelOrStudioQuery(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        s = s.replacingOccurrences(of: "℗", with: "")
+            .replacingOccurrences(of: "©", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let yearPrefix = s.range(of: #"^\d{4}\s+"#, options: .regularExpression) {
+            s.removeSubrange(yearPrefix)
+        }
+        for boilerplate in ["under exclusive license", "all rights reserved", "a division of"] {
+            if let range = s.range(of: boilerplate, options: .caseInsensitive) {
+                s = String(s[..<range.lowerBound]).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+            }
+        }
+        for suffix in [", Inc.", " Inc.", ", LLC", " LLC", ", Ltd.", " Ltd.", ", Corp.", " Corp."] {
+            if s.lowercased().hasSuffix(suffix.lowercased()) {
+                s = String(s.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -375,7 +809,8 @@ private struct PDFKitDocumentView: UIViewRepresentable {
         let view = PDFView()
         view.autoScales = true
         view.displayMode = .singlePageContinuous
-        view.displayDirection = .vertical
+        view.displayDirection = .horizontal
+        view.usePageViewController(true, withViewOptions: nil)
         view.backgroundColor = .black
         view.document = document
         return view
@@ -392,15 +827,18 @@ private struct PDFKitDocumentView: UIViewRepresentable {
 public struct InlineBookletPaneView: View {
     public let booklet: BookletInfo?
     public var transport: (any AMRTransportProtocol)?
+    public var session: AMRSessionStore?
     public let onClose: () -> Void
 
     public init(
         booklet: BookletInfo?,
         transport: (any AMRTransportProtocol)? = nil,
+        session: AMRSessionStore? = nil,
         onClose: @escaping () -> Void
     ) {
         self.booklet = booklet
-        self.transport = transport
+        self.transport = transport ?? session?.currentTransport
+        self.session = session
         self.onClose = onClose
     }
 
@@ -409,6 +847,7 @@ public struct InlineBookletPaneView: View {
             BookletContentView(
                 booklet: booklet,
                 transport: transport,
+                session: session,
                 topInset: 46
             )
 
@@ -461,10 +900,11 @@ public struct BookletSheetView: View {
     }
 
     public var body: some View {
-        NavigationStack {
+        let stack = NavigationStack {
             BookletContentView(
                 booklet: activeBooklet,
                 transport: transport,
+                session: session,
                 isLoading: isRefreshing,
                 onRefresh: session != nil ? {
                     await reloadBooklet()
@@ -480,6 +920,11 @@ public struct BookletSheetView: View {
                 }
             }
         }
+        if let session {
+            stack.amrModalToastOverlay(session: session)
+        } else {
+            stack
+        }
     }
 
     private func reloadBooklet() async {
@@ -494,5 +939,28 @@ public struct BookletSheetView: View {
         ) {
             activeBooklet = refreshed
         }
+    }
+}
+
+private struct BookletCreditSearchHostView: View {
+    @Bindable var session: AMRSessionStore
+    let initialQuery: String
+    @State private var searchText: String
+    @State private var bridgeFromQuery: String = ""
+
+    init(session: AMRSessionStore, initialQuery: String) {
+        self.session = session
+        self.initialQuery = initialQuery
+        self._searchText = State(initialValue: initialQuery)
+    }
+
+    var body: some View {
+        SearchAndAIContentView(
+            session: session,
+            searchText: $searchText,
+            bridgeFromQuery: $bridgeFromQuery,
+            initialQuery: initialQuery,
+            isDesktopSplit: false
+        )
     }
 }

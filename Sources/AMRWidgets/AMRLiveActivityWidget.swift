@@ -5,16 +5,9 @@ import SwiftUI
 import UIKit
 import WidgetKit
 
-struct AMRWidgetsIntentsPackage: AppIntentsPackage {
-    static var includedPackages: [any AppIntentsPackage.Type] {
-        [AMRKitAppIntentsPackage.self]
-    }
-}
-
 @main
 struct AMRWidgetsBundle: WidgetBundle {
     var body: some Widget {
-        AMRPlaybackLiveActivity()
         AMRHomeQuickWidget()
         AMRPlayPauseControlWidget()
         AMRMyStationControlWidget()
@@ -23,14 +16,14 @@ struct AMRWidgetsBundle: WidgetBundle {
 }
 
 /// Native iOS 26+ Liquid Glass Lock Screen Media Player & Dynamic Island Live Activity.
-/// Uses translucent refractive Lock Screen platter tinting (`activityBackgroundTint` at low alpha)
+/// Uses a fully transparent Lock Screen platter (`.activityBackgroundTint(.clear)`) matching native iOS system banners
 /// and Apple Now Playing layout hierarchy (crisp cover art, live scrubber + timestamps + centered Lossless badge,
 /// and borderless luminous white SF Symbol transport controls).
 struct AMRPlaybackLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: AMRPlaybackActivityAttributes.self) { context in
             lockScreenLiquidGlassPlayer(context: context)
-                .activityBackgroundTint(liquidGlassPlatterTint(for: context.state.tintRGB))
+                .activityBackgroundTint(.clear)
                 .activitySystemActionForegroundColor(.white)
         } dynamicIsland: { context in
             DynamicIsland {
@@ -207,7 +200,7 @@ struct AMRPlaybackLiveActivity: Widget {
                 }
             } else {
                 HStack {
-                    Text("LIVE")
+                    Text(AMRLocalization.string("badge.live", en: "LIVE", ru: "ЭФИР"))
                         .font(.system(size: 10.5, weight: .semibold))
                         .tracking(0.6)
                         .foregroundStyle(.white.opacity(0.58))
@@ -271,10 +264,15 @@ struct AMRPlaybackLiveActivity: Widget {
 
             Spacer()
 
-            Image(systemName: "airplayaudio")
-                .font(.system(size: compact ? 17 : 18.5, weight: .medium))
-                .foregroundStyle(.white.opacity(0.58))
-                .frame(width: 40, height: compact ? 34 : 38)
+            if let signalURL = URL(string: "amr://open/signal") {
+                Link(destination: signalURL) {
+                    Image(systemName: "airplayaudio")
+                        .font(.system(size: compact ? 17 : 18.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.68))
+                        .frame(width: 40, height: compact ? 34 : 38)
+                        .contentShape(Rectangle())
+                }
+            }
         }
     }
 
@@ -351,19 +349,6 @@ struct AMRPlaybackLiveActivity: Widget {
             return suffix.isEmpty ? "Lossless" : "Lossless \(suffix)"
         }
         return raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func liquidGlassPlatterTint(for rgb: [Int]?) -> Color {
-        guard let rgb, rgb.count >= 3 else {
-            // Subtle smoked frosted glass so white text stays crisp over bright wallpapers
-            // while letting Lock Screen wallpaper blur & Liquid Glass refraction shine through.
-            return Color(red: 0.08, green: 0.08, blue: 0.11).opacity(0.26)
-        }
-        // Darken vibrant cover hue into smoked Liquid Glass wash (~26% opacity)
-        let r = (Double(max(0, min(255, rgb[0]))) / 255.0) * 0.42
-        let g = (Double(max(0, min(255, rgb[1]))) / 255.0) * 0.42
-        let b = (Double(max(0, min(255, rgb[2]))) / 255.0) * 0.42
-        return Color(red: r, green: g, blue: b).opacity(0.28)
     }
 
     private func formatClock(_ seconds: Double) -> String {

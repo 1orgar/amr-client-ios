@@ -15,6 +15,7 @@ public struct SignalPathSheetView: View {
     @State private var showRenameProfileAlert = false
     @State private var renameProfileDraft = ""
     @State private var showDeleteProfileConfirm = false
+    @State private var sheetContainerWidth: CGFloat = 0
 
     public init(session: AMRSessionStore) {
         self.session = session
@@ -22,6 +23,103 @@ public struct SignalPathSheetView: View {
 
     private var isBitPerfect: Bool {
         session.playerStatus.isBitPerfect ?? true
+    }
+
+    private var isNetworkDspOutput: Bool {
+        session.isNetworkDSPCapableOutput
+    }
+
+    private var isTrueNativeDsd: Bool {
+        session.isTrueNativeDSDOutput
+    }
+
+    private var isSdmLink: Bool {
+        session.isActiveOutputSDMLink
+    }
+
+    private var sdmModeLabel: String {
+        let raw: String
+        if let dsp = session.dspSettings, !dsp.sdmLinkTransport.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            raw = dsp.sdmLinkTransport
+        } else {
+            raw = session.audioDevices?.currentDevice?.sdmLinkTransport ?? "udp-iso"
+        }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "tcp" ? "TCP" : "UDP-ISO"
+    }
+
+    private var sdmWireLabel: String {
+        let raw = [
+            session.dspSettings?.sdmLinkWireFormat,
+            session.playerStatus.upnpDsdContainer,
+            session.dspSettings?.upnpDsdContainer,
+            session.audioDevices?.currentDevice?.preferredDSDContainer
+        ]
+        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .first { !$0.isEmpty } ?? (isTrueNativeDsd ? "dsd_u32_be" : "s32_le")
+        return raw.uppercased()
+    }
+
+    /// Effective DSD rate multiplier derived from live output sample rate (reflecting server step-down e.g. DSD256->128/64).
+    private var effectiveDsdMult: Int {
+        let outRate = session.dspSettings?.outputSampleRate ?? session.playerStatus.dspOutputSampleRate ?? 0
+        if outRate >= 2_822_400 {
+            let base: Double = (outRate % 48_000 == 0 && outRate % 44_100 != 0) ? 48_000.0 : 44_100.0
+            let raw = Int((Double(outRate) / base).rounded())
+            if [64, 128, 256, 512, 1024].contains(raw) {
+                return raw
+            }
+        }
+        return session.dspSettings?.dsdRate ?? 256
+    }
+
+    private var uses48kDsdGrid: Bool {
+        let srcHz = session.playerStatus.sourceSampleRate ?? Int(session.playerStatus.audioDeviceSampleRate ?? 44_100)
+        guard srcHz > 0 && srcHz % 48_000 == 0 else { return false }
+        let policy = (session.dspSettings?.clockPolicy ?? "").lowercased()
+        if policy == "forcedualgriddop" || policy == "force_dual_grid_dop" {
+            return true
+        }
+        return (policy.isEmpty || policy == "adaptivedualgrid") && isTrueNativeDsd
+    }
+
+    private var dsdGridBaseHz: Int {
+        uses48kDsdGrid ? 48_000 : 44_100
+    }
+
+    private var liveSignalRateLabel: String {
+        let dsp = session.dspSettings
+        let dspMode = (dsp?.mode ?? session.playerStatus.dspMode ?? "passthrough").lowercased()
+        let isBlockedNet = dsp?.isBlockedNetworkDevice ?? ((session.playerStatus.isDlnaActive == true) && !isNetworkDspOutput)
+        let isEngineActive = (dspMode == "sdm_dop" || dspMode == "hq_nos_pcm")
+            && (dsp?.isRunning ?? true)
+            && !isBlockedNet
+        if isEngineActive {
+            if dspMode == "sdm_dop" {
+                let dsdMult = effectiveDsdMult
+                return isTrueNativeDsd ? "Native DSD\(dsdMult)" : "DoP DSD\(dsdMult)"
+            }
+            let carrierOrOut: Int = {
+                if let c = dsp?.dopCarrierRate, c > 0 { return c }
+                if let o = dsp?.outputSampleRate, o > 0 { return o }
+                if let p = session.playerStatus.dspOutputSampleRate, p > 0 { return p }
+                return 705_600
+            }()
+            return AMRLocalization.format(
+                "signal.topo.nos_rate",
+                en: "%.1f kHz NOS",
+                ru: "%.1f кГц NOS",
+                Double(carrierOrOut) / 1000.0
+            )
+        }
+        let bits = session.playerStatus.audioDeviceBitDepth ?? session.playerStatus.sourceBitDepth ?? 24
+        let rateHz = Int(session.playerStatus.audioDeviceSampleRate ?? Double(session.playerStatus.sourceSampleRate ?? 48_000))
+        return AMRLocalization.format(
+            "unit.bits_khz",
+            en: "%d-bit / %.1f kHz",
+            ru: "%d-бит / %.1f кГц",
+            bits,
+            Double(rateHz) / 1000.0
+        )
     }
 
     private var canSelectDAC: Bool {
@@ -40,15 +138,13 @@ public struct SignalPathSheetView: View {
         session.deviceAuth?.allowLateNightMode ?? true
     }
 
-    private var canModifySettings: Bool {
-        session.deviceAuth?.allowLibraryModification ?? true
-    }
-
     public var body: some View {
+        let useTwoColumns = horizontalSizeClass == .regular && sheetContainerWidth >= 820
+
         NavigationStack {
             ScrollView {
                 Group {
-                    if horizontalSizeClass == .regular {
+                    if useTwoColumns {
                         HStack(alignment: .top, spacing: 18) {
                             leftPipelineColumn
                                 .frame(maxWidth: .infinity)
@@ -64,6 +160,13 @@ public struct SignalPathSheetView: View {
                 }
                 .padding(16)
             }
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { newWidth in
+                if abs(sheetContainerWidth - newWidth) > 0.5 {
+                    sheetContainerWidth = newWidth
+                }
+            }
             .background(OLEDTheme.canvasBackground.ignoresSafeArea())
             .navigationTitle(AMRLocalization.string("signal.title", en: "Signal Path", ru: "Тракт сигнала"))
             .navigationBarTitleDisplayMode(.inline)
@@ -77,6 +180,10 @@ public struct SignalPathSheetView: View {
                     }
                 }
             }
+        }
+        .amrModalToastOverlay(session: session)
+        .task {
+            await session.loadSignalPathTopology(force: true)
         }
         .amrObserveSpectralRTA(session: session)
         .onDisappear {
@@ -119,7 +226,7 @@ public struct SignalPathSheetView: View {
             isPresented: $showDeleteProfileConfirm,
             titleVisibility: .visible
         ) {
-            Button(AMRLocalization.string("common.delete", en: "Delete Profile", ru: "Удалить профиль"), role: .destructive) {
+            Button(AMRLocalization.string("room.delete_profile", en: "Delete Profile", ru: "Удалить профиль"), role: .destructive) {
                 if let profId = session.roomAcousticState?.activeProfile?.id {
                     Task { await session.deleteRoomProfile(id: profId) }
                 }
@@ -131,69 +238,256 @@ public struct SignalPathSheetView: View {
     // MARK: - Left Column: Audio Pipeline Nodes
 
     private var leftPipelineColumn: some View {
-        VStack(spacing: 0) {
-            verifiedSummaryBanner
-                .padding(.bottom, 14)
+        let beforeDacNodes = session.signalPathTopology.enabledNodes(for: .beforeDac)
+        let afterDacNodes = session.signalPathTopology.enabledNodes(for: .afterDac)
+        let afterAmpNodes = session.signalPathTopology.enabledNodes(for: .afterAmp)
+
+        let shouldShowVerifiedBanner: Bool = {
+            let dspMode = (session.dspSettings?.mode ?? session.playerStatus.dspMode ?? "passthrough").lowercased()
+            let isLocalDspActive = (dspMode == "sdm_dop" || dspMode == "hq_nos_pcm")
+                && (session.dspSettings?.isRunning ?? true)
+                && !(session.dspSettings?.isBlockedNetworkDevice ?? false)
+            let spec = session.liveSpectralAnalysis ?? session.playerStatus.spectralAnalysis
+            let verdictLower = spec?.verdict.lowercased() ?? ""
+            let isSpectralFake = (spec?.isEnabled == true) && (spec?.isAuthentic == false || verdictLower.contains("upsampled") || verdictLower.contains("lossy") || verdictLower.contains("fake"))
+            let isZeroPad = (spec?.isEnabled == true) && (spec?.isZeroPadded == true)
+            if isLocalDspActive
+                && !session.playerStatus.isSpatialAtmos
+                && !session.playerStatus.isInsufficientDsd
+                && !isSpectralFake
+                && !isZeroPad {
+                return false
+            }
+            return true
+        }()
+
+        return VStack(spacing: 0) {
+            if shouldShowVerifiedBanner {
+                verifiedSummaryBanner
+                    .padding(.bottom, session.needsHiResBridgeDriver ? 10 : 14)
+            }
+
+            if session.needsHiResBridgeDriver {
+                hiresBridgeDriverWarningBanner
+                    .padding(.bottom, 14)
+            }
 
             sourceNodeCard
             nodeConnector(activeColor: isBitPerfect ? OLEDTheme.emerald : OLEDTheme.cyanICE)
 
             engineAndPlaybackControlsCard
-            nodeConnector(activeColor: isBitPerfect ? OLEDTheme.emerald : OLEDTheme.cyanICE)
 
-            outputDACNodeCard
-
-            if session.playerStatus.isExternalAmpActive, let ampName = session.playerStatus.ampBrandName {
-                nodeConnector(activeColor: OLEDTheme.emerald)
-                amplifierNodeCard(name: ampName)
+            ForEach(beforeDacNodes) { node in
+                nodeConnector(activeColor: OLEDTheme.cyanICE)
+                customTopologyStageCard(node: node, isDigital: true)
             }
 
-            if session.wledSettings != nil {
-                nodeConnector(activeColor: OLEDTheme.brandPink)
-                wledAmbilightCard
+            nodeConnector(activeColor: isBitPerfect ? OLEDTheme.emerald : OLEDTheme.cyanICE)
+            outputDACNodeCard
+
+            ForEach(afterDacNodes) { node in
+                nodeConnector(activeColor: OLEDTheme.violetDSP)
+                customTopologyStageCard(node: node, isDigital: false)
+            }
+
+            if session.playerStatus.isExternalAmpActive {
+                let overrideAmp = session.signalPathTopology.ampNameOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawAmp = (session.playerStatus.ampBrandName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let fallbackAmp = AMRLocalization.string("amp.default_name", en: "Amplifier", ru: "Усилитель")
+                let resolvedAmpName = !overrideAmp.isEmpty ? overrideAmp : (!rawAmp.isEmpty ? rawAmp : fallbackAmp)
+                nodeConnector(activeColor: (session.playerStatus.ampConnected == true) ? OLEDTheme.emerald : OLEDTheme.amberWarn)
+                amplifierNodeCard(name: resolvedAmpName)
+            }
+
+            ForEach(afterAmpNodes) { node in
+                nodeConnector(activeColor: OLEDTheme.violetDSP)
+                customTopologyStageCard(node: node, isDigital: false)
             }
         }
     }
 
+    private func customTopologyStageCard(node: SignalPathCustomNode, isDigital: Bool) -> some View {
+        let accent = isDigital ? OLEDTheme.cyanICE : OLEDTheme.violetDSP
+        let customNote = node.details.trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaultDesc: String = {
+            if isDigital {
+                return AMRLocalization.format(
+                    "signal.topo.digital_stage_rate",
+                    en: "Digital stage • %@",
+                    ru: "Цифровой каскад • %@",
+                    liveSignalRateLabel
+                )
+            }
+            if node.role == .dac {
+                return AMRLocalization.format(
+                    "signal.topo.dac_stage_rate",
+                    en: "D/A Conversion • %@",
+                    ru: "Цифро-аналоговое преобразование • %@",
+                    liveSignalRateLabel
+                )
+            }
+            return AMRLocalization.string(
+                "signal.topo.analog_stage",
+                en: "Analog signal stage",
+                ru: "Аналоговый каскад тракта"
+            )
+        }()
+        let detailLine = customNote.isEmpty ? defaultDesc : "\(defaultDesc) • \(customNote)"
+
+        return signalNodeCard(
+            badge: node.role.badgeLabel,
+            formatTag: node.connection.isEmpty ? node.role.defaultConnection : node.connection,
+            formatColor: accent,
+            dotColor: accent,
+            title: node.name
+        ) {
+            Text(detailLine)
+                .font(.caption)
+                .foregroundStyle(OLEDTheme.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var hiresBridgeDriverWarningBanner: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 16, weight: .bold))
+                .foregroundStyle(OLEDTheme.amberWarn)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(
+                    AMRLocalization.string(
+                        "signal.hires_bridge.title",
+                        en: "AMR Hi-Res Driver Required (192/384 kHz)",
+                        ru: "Требуется драйвер AMR Hi-Res (192/384 кГц)"
+                    )
+                )
+                .font(.caption.weight(.bold))
+                .foregroundStyle(OLEDTheme.amberWarn)
+
+                Text(
+                    AMRLocalization.string(
+                        "signal.hires_bridge.desc",
+                        en: "Install the AMR Hi-Res virtual audio driver on your Mac (Settings → Hybrid DSP) to route local USB DSD DoP & HQ NOS PCM streams.",
+                        ru: "Установите виртуальный драйвер AMR Hi-Res на Mac (Настройки → Hybrid DSP) для вывода DSD DoP и HQ NOS PCM на локальный USB ЦАП."
+                    )
+                )
+                .font(.caption2)
+                .foregroundStyle(OLEDTheme.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .background(OLEDTheme.amberWarn.opacity(0.11), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(OLEDTheme.amberWarn.opacity(0.36), lineWidth: 1)
+        )
+    }
+
     private var verifiedSummaryBanner: some View {
-        HStack(spacing: 12) {
+        let status = session.playerStatus
+        let isAtmos = status.isSpatialAtmos
+        let isInsufficientDsd = status.isInsufficientDsd
+        let spec = session.liveSpectralAnalysis ?? status.spectralAnalysis
+        let verdictLower = spec?.verdict.lowercased() ?? ""
+        let isSpectralFake = (spec?.isEnabled == true && spec?.verdict != "analyzing")
+            && (spec?.isAuthentic == false || verdictLower.contains("upsampled") || verdictLower.contains("lossy") || verdictLower.contains("fake"))
+        let isZeroPad = (spec?.isEnabled == true && spec?.verdict != "analyzing") && (spec?.isZeroPadded == true)
+
+        let bannerTint: Color = {
+            if isSpectralFake { return OLEDTheme.crimsonLive }
+            if isAtmos || isInsufficientDsd || isZeroPad { return OLEDTheme.amberWarn }
+            return isBitPerfect ? OLEDTheme.emerald : OLEDTheme.violetDSP
+        }()
+        let bannerIcon: String = {
+            if isSpectralFake { return "exclamationmark.octagon.fill" }
+            if isAtmos || isInsufficientDsd || isZeroPad { return "exclamationmark.triangle.fill" }
+            return isBitPerfect ? "checkmark.seal.fill" : "waveform.path.ecg"
+        }()
+        let bannerTitle: String = {
+            if isAtmos {
+                return AMRLocalization.string("signal.banner.atmos", en: "Dolby Atmos Downmix (48 kHz)", ru: "Даунмикс Dolby Atmos (48 кГц)")
+            }
+            if isSpectralFake {
+                return AMRLocalization.string("signal.banner.spectral_warn", en: "Non-Authentic Hi-Res / Upsampled Source", ru: "Признаки апсэмплинга / потерь")
+            }
+            if isZeroPad {
+                return AMRLocalization.string("signal.banner.zeropad", en: "Zero-Padded 16-Bit in 24-Bit Container", ru: "16-бит в 24-битном контейнере (Zero-Pad)")
+            }
+            if isInsufficientDsd {
+                return AMRLocalization.string("signal.banner.insuff_dsd", en: "DSD Rate Step-Down Active", ru: "Снижение кратности DSD")
+            }
+            return isBitPerfect
+                ? AMRLocalization.string("signal.banner.bitperfect", en: "Bit-Perfect Verified", ru: "Bit-Perfect подтверждён")
+                : AMRLocalization.string("signal.banner.dsp", en: "64-Bit Studio Processing Active", ru: "Активна 64-битная студийная обработка")
+        }()
+        let bannerDesc: String = {
+            if isAtmos {
+                return AMRLocalization.string(
+                    "signal.desc.atmos",
+                    en: "Apple Music is streaming lossy E-AC-3 Dolby Atmos downmixed to 48 kHz stereo. Enable Stereo Master Enforcement for lossless ALAC.",
+                    ru: "Apple Music отдаёт сжатый E-AC-3 Dolby Atmos с даунмиксом в 48 кГц стерео. Включите режим Stereo Master для чистого Lossless ALAC."
+                )
+            }
+            if isSpectralFake {
+                return spec?.verdictDescription.isEmpty == false
+                    ? (spec?.verdictDescription ?? "")
+                    : AMRLocalization.string(
+                        "signal.desc.spectral_warn",
+                        en: "Spectral integrity check detected band-limiting or lossy transcoding in the master stream.",
+                        ru: "Спектральный анализ обнаружил ограничение полосы или транскодирование с потерями в исходном потоке."
+                    )
+            }
+            if isZeroPad {
+                return AMRLocalization.string(
+                    "signal.desc.zeropad",
+                    en: "Lower 8 LSB bits carry zero energy — effective dynamic resolution is 16-bit.",
+                    ru: "Младшие 8 бит контейнера пусты — фактическая разрядность мастер-потока составляет 16 бит."
+                )
+            }
+            if isInsufficientDsd {
+                return AMRLocalization.string(
+                    "signal.desc.insuff_dsd",
+                    en: "Current DAC or transport bandwidth is limiting DSD rate below the optimal multiplier for this source.",
+                    ru: "Пропускная способность ЦАП или транспорта ограничивает кратность DSD ниже оптимальной для этого источника."
+                )
+            }
+            return isBitPerfect
+                ? AMRLocalization.string("signal.desc.bitperfect", en: "DAC clock is hardware-locked to the stream. Zero sample-rate or bit-depth degradation.", ru: "Частота ЦАП аппаратно синхронизирована с потоком. Деградация разрядности исключена.")
+                : AMRLocalization.string("signal.desc.dsp", en: "High-precision 64-bit floating-point pipeline active before DAC hardware output.", ru: "Активен 64-битный тракт обработки перед выводом на аппаратный ЦАП.")
+        }()
+
+        return HStack(spacing: 12) {
             ZStack {
                 Circle()
-                    .fill((isBitPerfect ? OLEDTheme.emerald : OLEDTheme.amberWarn).opacity(0.16))
+                    .fill(bannerTint.opacity(0.16))
                     .frame(width: 34, height: 34)
-                Image(systemName: isBitPerfect ? "checkmark.seal.fill" : "waveform.path.ecg")
+                Image(systemName: bannerIcon)
                     .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(isBitPerfect ? OLEDTheme.emerald : OLEDTheme.amberWarn)
+                    .foregroundStyle(bannerTint)
             }
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(
-                    isBitPerfect
-                        ? AMRLocalization.string("signal.banner.bitperfect", en: "Bit-Perfect Verified", ru: "Bit-Perfect подтверждён")
-                        : AMRLocalization.string("signal.banner.dsp", en: "64-Bit Studio Processing Active", ru: "Активна 64-битная студийная обработка")
-                )
-                .font(.subheadline.weight(.bold))
-                .foregroundStyle(isBitPerfect ? OLEDTheme.emerald : OLEDTheme.amberWarn)
+                Text(bannerTitle)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(bannerTint)
 
-                Text(
-                    isBitPerfect
-                        ? AMRLocalization.string("signal.desc.bitperfect", en: "DAC clock is hardware-locked to the stream. Zero sample-rate or bit-depth degradation.", ru: "Частота ЦАП аппаратно синхронизирована с потоком. Деградация разрядности исключена.")
-                        : AMRLocalization.string("signal.desc.dsp", en: "High-precision 64-bit floating-point pipeline active before DAC hardware output.", ru: "Активен 64-битный тракт обработки перед выводом на аппаратный ЦАП.")
-                )
-                .font(.caption)
-                .foregroundStyle(OLEDTheme.secondaryText)
+                Text(bannerDesc)
+                    .font(.caption)
+                    .foregroundStyle(OLEDTheme.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Spacer(minLength: 0)
         }
         .padding(12)
-        .background(
-            (isBitPerfect ? OLEDTheme.emerald : OLEDTheme.amberWarn).opacity(0.08),
-            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-        )
+        .background(bannerTint.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke((isBitPerfect ? OLEDTheme.emerald : OLEDTheme.amberWarn).opacity(0.28), lineWidth: 1)
+                .stroke(bannerTint.opacity(0.28), lineWidth: 1)
         )
     }
 
@@ -202,8 +496,17 @@ public struct SignalPathSheetView: View {
         let bits = session.playerStatus.sourceBitDepth ?? session.playerStatus.audioDeviceBitDepth ?? 24
         let kbps = session.playerStatus.sourceBitRate
         let qualityRaw = session.playerStatus.audioQuality
-        let isLossy = qualityRaw.localizedCaseInsensitiveContains("AAC") || qualityRaw.localizedCaseInsensitiveContains("MP3")
+        let isPendingFormat = session.playerStatus.isAwaitingFormatDetection
+        let isAtmos = session.playerStatus.isSpatialAtmos
+        let isLossy = !isPendingFormat && (isAtmos || qualityRaw.localizedCaseInsensitiveContains("AAC") || qualityRaw.localizedCaseInsensitiveContains("MP3"))
         let formatLabel: String = {
+            if isPendingFormat {
+                let trimmed = qualityRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty
+                    ? AMRLocalization.string("signal.format.detecting", en: "Detecting Format…", ru: "Определение формата…")
+                    : trimmed
+            }
+            if isAtmos { return "Dolby Atmos" }
             if qualityRaw.localizedCaseInsensitiveContains("FLAC") { return "FLAC Lossless" }
             if qualityRaw.localizedCaseInsensitiveContains("WAV") { return "WAV PCM" }
             if qualityRaw.localizedCaseInsensitiveContains("AIFF") { return "AIFF PCM" }
@@ -213,31 +516,73 @@ public struct SignalPathSheetView: View {
             return "ALAC Lossless"
         }()
         let sourceTitle = (session.playerStatus.track?.isLocal == true)
-            ? AMRLocalization.string("signal.source.local_or_am", en: "Music Library", ru: "Медиатека Music")
+            ? AMRLocalization.string("signal.source.local_or_am", en: "Apple Music Library", ru: "Медиатека Apple Music")
             : "Apple Music"
+        let sourceColor: Color = isPendingFormat ? OLEDTheme.secondaryText : (isLossy ? OLEDTheme.amberWarn : OLEDTheme.emerald)
 
         return signalNodeCard(
             badge: AMRLocalization.string("signal.node.source", en: "SOURCE", ru: "ИСТОЧНИК"),
             formatTag: formatLabel,
-            formatColor: isLossy ? OLEDTheme.amberWarn : OLEDTheme.emerald,
-            dotColor: isLossy ? OLEDTheme.amberWarn : OLEDTheme.emerald,
+            formatColor: sourceColor,
+            dotColor: sourceColor,
             title: sourceTitle
         ) {
             WrappingPillsLayout(spacing: 6) {
                 specPill(
-                    isLossy ? "LOSSY" : "LOSSLESS",
-                    fg: isLossy ? OLEDTheme.amberWarn : OLEDTheme.emerald,
-                    bg: (isLossy ? OLEDTheme.amberWarn : OLEDTheme.emerald).opacity(0.13)
+                    isPendingFormat
+                        ? AMRLocalization.string("signal.pill.detecting", en: "ANALYZING", ru: "АНАЛИЗ")
+                        : (isAtmos
+                            ? AMRLocalization.string("signal.pill.atmos_downmix", en: "DOLBY ATMOS (DOWNMIX)", ru: "ДАУНМИКС DOLBY ATMOS")
+                            : (isLossy ? AMRLocalization.string("signal.pill.lossy", en: "LOSSY", ru: "С ПОТЕРЯМИ") : "LOSSLESS")),
+                    fg: sourceColor,
+                    bg: sourceColor.opacity(0.13)
                 )
-                specPill(String(format: "%d-bit / %.1f kHz", bits, Double(rate) / 1000.0), fg: OLEDTheme.primaryText, bg: OLEDTheme.cyanICE.opacity(0.14), mono: true)
-                if let kbps, kbps > 0 {
-                    specPill("\(kbps) kbps", fg: OLEDTheme.primaryText.opacity(0.86), bg: OLEDTheme.subtleFill, mono: true)
+                if isAtmos {
+                    specPill(
+                        AMRLocalization.string("unit.kbps_eac3", en: "E-AC-3 ~768 kbps", ru: "E-AC-3 ~768 кбит/с"),
+                        fg: OLEDTheme.amberWarn,
+                        bg: OLEDTheme.amberWarn.opacity(0.13),
+                        mono: true
+                    )
+                }
+                specPill(
+                    AMRLocalization.format("unit.bits_khz", en: "%d-bit / %.1f kHz", ru: "%d-бит / %.1f кГц", bits, Double(rate) / 1000.0),
+                    fg: OLEDTheme.primaryText,
+                    bg: OLEDTheme.cyanICE.opacity(0.14),
+                    mono: true
+                )
+                if let kbps, kbps > 0, !isAtmos {
+                    specPill(
+                        AMRLocalization.format("unit.kbps", en: "%d kbps", ru: "%d кбит/с", kbps),
+                        fg: OLEDTheme.primaryText.opacity(0.86),
+                        bg: OLEDTheme.subtleFill,
+                        mono: true
+                    )
                 }
                 if let dr = session.playerStatus.spectralAnalysis?.ttDrScore {
                     specPill("DR\(dr)", fg: OLEDTheme.emerald, bg: OLEDTheme.emerald.opacity(0.13), mono: true)
                 }
                 if let dsp = session.dspSettings, dsp.mode != "passthrough" {
-                    let target = dsp.mode == "sdm_dop" ? "→ DSD\(dsp.dsdRate)" : "→ \(dsp.outputSampleRate / 1000) kHz"
+                    let target: String = {
+                        if dsp.mode == "sdm_dop" {
+                            let mult = effectiveDsdMult
+                            let modeSuffix = isTrueNativeDsd ? " Native" : (isSdmLink ? " DoP" : "")
+                            let activeB = session.playerStatus.dspTrellisBranches ?? dsp.trellisBranches
+                            let cfgB = session.playerStatus.dspConfiguredTrellisBranches ?? dsp.configuredTrellisBranches
+                            let gov = session.playerStatus.dspTrellisGovernorActive ?? dsp.trellisGovernorActive
+                            if gov && activeB < cfgB {
+                                return "→ DSD\(mult)\(modeSuffix) • \(activeB)/\(cfgB)"
+                            }
+                            if activeB > 1 {
+                                return "→ DSD\(mult)\(modeSuffix) • \(activeB)b"
+                            }
+                            return "→ DSD\(mult)\(modeSuffix)"
+                        }
+                        let srcR = max(44_100, rate)
+                        let outR = dsp.outputSampleRate > 0 ? dsp.outputSampleRate : 705_600
+                        let factor = max(1, Int((Double(outR) / Double(srcR)).rounded()))
+                        return "→ \(factor)× NOS"
+                    }()
                     specPill(target, fg: OLEDTheme.violetDSP, bg: OLEDTheme.brandPurple.opacity(0.18), mono: true)
                 }
             }
@@ -252,38 +597,226 @@ public struct SignalPathSheetView: View {
     }
 
     private var engineAndPlaybackControlsCard: some View {
-        let hog = session.dspSettings?.isHogMode ?? session.playerStatus.dspIsHogMode ?? true
-        let intMode = session.dspSettings?.isIntegerMode ?? session.playerStatus.dspIsIntegerMode ?? true
-        let cpu = session.dspSettings?.cpuLoadPercent ?? session.playerStatus.dspCpuLoadPercent ?? 0.4
-        let buf = session.dspSettings?.ringBufferFillPercent ?? session.playerStatus.dspRingBufferFillPercent ?? 50.0
+        let dsp = session.dspSettings
+        let dspMode = (dsp?.mode ?? session.playerStatus.dspMode ?? "passthrough").lowercased()
+        let isBlockedNet = dsp?.isBlockedNetworkDevice ?? ((session.playerStatus.isDlnaActive == true) && !isNetworkDspOutput)
+        let isEngineActive = (dspMode == "sdm_dop" || dspMode == "hq_nos_pcm")
+            && (dsp?.isRunning ?? true)
+            && !isBlockedNet
+        let hog = dsp?.isHogMode ?? session.playerStatus.dspIsHogMode ?? false
+        let intMode = dsp?.isIntegerMode ?? session.playerStatus.dspIsIntegerMode ?? false
+        let cpu = dsp?.cpuLoadPercent ?? session.playerStatus.dspCpuLoadPercent ?? 0.0
+        let buf = dsp?.ringBufferFillPercent ?? session.playerStatus.dspRingBufferFillPercent ?? 0.0
+        let engineTitle: String = {
+            if isEngineActive, let activeName = dsp?.activePresetName, !activeName.isEmpty {
+                return activeName
+            }
+            return AMRLocalization.string("signal.engine.default_title", en: "AMR CoreAudio Engine", ru: "Движок AMR CoreAudio")
+        }()
+
+        let kernelLabel: String = {
+            let backend = dsp?.oversamplerBackend ?? "accelerateAMX"
+            if backend == "metalOverlapSave" { return "Sinc-M 262k FP64" }
+            return "AMX 64k FP64"
+        }()
+
+        let engineDetailLine: String? = {
+            guard isEngineActive, let dsp else { return nil }
+            if dspMode == "sdm_dop" {
+                let order = session.playerStatus.dspTrellisOrder ?? dsp.activeTrellisOrder
+                let branches = session.playerStatus.dspTrellisBranches ?? dsp.trellisBranches
+                let cfgBranches = session.playerStatus.dspConfiguredTrellisBranches ?? dsp.configuredTrellisBranches
+                let govActive = session.playerStatus.dspTrellisGovernorActive ?? dsp.trellisGovernorActive
+                let branchText: String = govActive && branches < cfgBranches
+                    ? AMRLocalization.plural(
+                        cfgBranches,
+                        enOne: "\(branches) of \(cfgBranches) branch (Auto)",
+                        enOther: "\(branches) of \(cfgBranches) branches (Auto)",
+                        ruOne: "\(branches) из \(cfgBranches) ветви (Авто)",
+                        ruFew: "\(branches) из \(cfgBranches) ветвей (Авто)",
+                        ruMany: "\(branches) из \(cfgBranches) ветвей (Авто)"
+                    )
+                    : AMRLocalization.branchesCount(branches)
+                let tracebackSuffix = order > 1 ? ", L=\(dsp.trellisTracebackDepth)" : ""
+                return "\(kernelLabel) • Trellis M=\(order) • \(branchText)\(tracebackSuffix)"
+            }
+            if dspMode == "hq_nos_pcm" {
+                let shaper: String = {
+                    switch dsp.nosDitherMode.lowercased() {
+                    case "tpdf":
+                        return AMRLocalization.string("dsp.dither.tpdf", en: "Linear TPDF Dither", ru: "Линейный дизеринг TPDF")
+                    case "ns9_r2r20":
+                        return "Gerzon-Craven NS9 (-38 dB)"
+                    default:
+                        return "Gerzon-Craven LNS15 (-48 dB)"
+                    }
+                }()
+                let bitsTag = dsp.nosTargetBits <= 20
+                    ? "20-bit R2R"
+                    : AMRLocalization.format("unit.bit_depth", en: "%d-bit", ru: "%d-бит", dsp.nosTargetBits)
+                let zoh = dsp.zohCompensation ? " • ZOH sinc⁻¹" : ""
+                return "\(kernelLabel) • \(shaper) • \(bitsTag)\(zoh)"
+            }
+            return nil
+        }()
+
+        let sdmAlsaTelemetryLine: String? = {
+            guard isEngineActive, isSdmLink, let dsp else { return nil }
+            guard dsp.sdmLinkBufferPermille > 0 || dsp.sdmLinkXrunCount > 0 || dsp.sdmLinkRetransmitCount > 0 else {
+                return nil
+            }
+            let alsaPct = Double(dsp.sdmLinkBufferPermille) / 10.0
+            if sdmModeLabel == "TCP" && dsp.sdmLinkRetransmitCount == 0 {
+                return AMRLocalization.format(
+                    "signal.sdmlink.alsa_telemetry_tcp",
+                    en: "Direct ALSA DMA • Buffer %.1f%% • XRUN %d",
+                    ru: "Прямой ALSA DMA • Буфер %.1f%% • XRUN %d",
+                    alsaPct,
+                    dsp.sdmLinkXrunCount
+                )
+            }
+            return AMRLocalization.format(
+                "signal.sdmlink.alsa_telemetry",
+                en: "Direct ALSA DMA • Buffer %.1f%% • XRUN %d • ARQ %d",
+                ru: "Прямой ALSA DMA • Буфер %.1f%% • XRUN %d • ARQ %d",
+                alsaPct,
+                dsp.sdmLinkXrunCount,
+                dsp.sdmLinkRetransmitCount
+            )
+        }()
 
         return signalNodeCard(
             badge: AMRLocalization.string("signal.node.engine", en: "AUDIO ENGINE", ru: "АУДИОДВИЖОК"),
-            formatTag: isBitPerfect ? "0.0 dB FS" : "DSP Active",
+            formatTag: isBitPerfect ? "0.0 dB FS" : AMRLocalization.string("signal.dsp_active", en: "DSP Active", ru: "DSP Активен"),
             formatColor: isBitPerfect ? OLEDTheme.emerald : OLEDTheme.cyanICE,
             dotColor: isBitPerfect ? OLEDTheme.emerald : OLEDTheme.cyanICE,
-            title: "AMR CoreAudio Engine"
+            title: engineTitle
         ) {
-            Text(
-                String(
-                    format: "%@ • %@ • CPU %.1f%% • %@ %d%%",
-                    hog ? "Hog Mode" : "Shared Mode",
-                    intMode ? "Integer" : "Float",
-                    cpu,
-                    AMRLocalization.string("signal.buffer", en: "Buffer", ru: "Буфер"),
-                    Int(buf.rounded())
-                )
-            )
-            .font(.system(size: 11, weight: .medium, design: .monospaced))
-            .foregroundStyle(OLEDTheme.cyanICE)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(OLEDTheme.cyanICE.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            if isEngineActive {
+                VStack(alignment: .leading, spacing: 4) {
+                    if isSdmLink {
+                        let sdmLine: String = {
+                            if dspMode == "sdm_dop" {
+                                if isTrueNativeDsd {
+                                    let rawHz = dsp?.outputSampleRate ?? session.playerStatus.dspOutputSampleRate ?? 0
+                                    let effectiveHz = rawHz >= 2_822_400 ? rawHz : ((dsp?.dsdRate ?? 256) * 44_100)
+                                    let mhz = Double(effectiveHz) / 1_000_000.0
+                                    return AMRLocalization.format(
+                                        "signal.sdmlink.engine_native_dsd",
+                                        en: "SDM-Link %@ Native DSD (%@ • 1-bit / %.2f MHz) • CPU %.1f%%",
+                                        ru: "SDM-Link %@ Native DSD (%@ • 1-бит / %.2f МГц) • CPU %.1f%%",
+                                        sdmModeLabel,
+                                        sdmWireLabel,
+                                        mhz,
+                                        cpu
+                                    )
+                                } else {
+                                    let carrierHz: Int = {
+                                        if let c = dsp?.dopCarrierRate, c > 0 { return c }
+                                        if let p = session.playerStatus.dspDoPCarrierRate, p > 0 { return p }
+                                        return 705_600
+                                    }()
+                                    return AMRLocalization.format(
+                                        "signal.sdmlink.engine_dop_dsd",
+                                        en: "SDM-Link %@ DoP DSD (%@ / %.1f kHz) • CPU %.1f%%",
+                                        ru: "SDM-Link %@ DoP DSD (%@ / %.1f кГц) • CPU %.1f%%",
+                                        sdmModeLabel,
+                                        sdmWireLabel,
+                                        Double(carrierHz) / 1000.0,
+                                        cpu
+                                    )
+                                }
+                            } else {
+                                let nosHz: Int = {
+                                    if let o = dsp?.outputSampleRate, o > 0 { return o }
+                                    if let p = session.playerStatus.dspOutputSampleRate, p > 0 { return p }
+                                    return 705_600
+                                }()
+                                return AMRLocalization.format(
+                                    "signal.sdmlink.engine_nos",
+                                    en: "SDM-Link %@ HQ NOS PCM (%@ / %.1f kHz) • CPU %.1f%%",
+                                    ru: "SDM-Link %@ HQ NOS PCM (%@ / %.1f кГц) • CPU %.1f%%",
+                                    sdmModeLabel,
+                                    sdmWireLabel,
+                                    Double(nosHz) / 1000.0,
+                                    cpu
+                                )
+                            }
+                        }()
+                        Text(verbatim: sdmLine)
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(OLEDTheme.violetDSP)
+                            .fixedSize(horizontal: false, vertical: true)
 
-            Divider().background(OLEDTheme.hairlineBorder).padding(.vertical, 4)
+                        if let sdmAlsaTelemetryLine {
+                            Text(verbatim: sdmAlsaTelemetryLine)
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(OLEDTheme.cyanICE)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    } else if isNetworkDspOutput {
+                        let container = (session.playerStatus.upnpDsdContainer ?? dsp?.upnpDsdContainer ?? "dff").lowercased()
+                        let rawHz = dsp?.outputSampleRate ?? session.playerStatus.dspOutputSampleRate ?? 0
+                        let effectiveDsdHz = rawHz >= 2_822_400 ? rawHz : ((dsp?.dsdRate ?? 256) * 44_100)
+                        let mhz = Double(effectiveDsdHz) / 1_000_000.0
+                        let nosKhz = Double((rawHz > 0 ? rawHz : 768_000)) / 1000.0
+                        let upnpLine = dspMode == "sdm_dop"
+                            ? AMRLocalization.format(
+                                "signal.upnp.engine_native_dsd",
+                                en: "UPnP Native DSD (.%@ • 1-bit / %.2f MHz) • CPU %.1f%%",
+                                ru: "UPnP Native DSD (.%@ • 1-бит / %.2f МГц) • CPU %.1f%%",
+                                container,
+                                mhz,
+                                cpu
+                            )
+                            : AMRLocalization.format(
+                                "signal.upnp.engine_nos",
+                                en: "UPnP HQ NOS PCM (24-bit WAV / %.1f kHz) • CPU %.1f%%",
+                                ru: "UPnP HQ NOS PCM (24-бит WAV / %.1f кГц) • CPU %.1f%%",
+                                nosKhz,
+                                cpu
+                            )
+                        Text(verbatim: upnpLine)
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(OLEDTheme.violetDSP)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text(
+                            String(
+                                format: "%@ • %@ • CPU %.1f%% • %@ %d%%",
+                                hog
+                                    ? AMRLocalization.string("signal.hog_mode", en: "Hog Mode", ru: "Монопольный (Hog)")
+                                    : AMRLocalization.string("signal.shared_mode", en: "Shared Mode", ru: "Общий режим"),
+                                intMode ? "Integer" : "Float",
+                                cpu,
+                                AMRLocalization.string("signal.buffer", en: "Buffer", ru: "Буфер"),
+                                Int(buf.rounded())
+                            )
+                        )
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(OLEDTheme.cyanICE)
+                    }
+
+                    if let engineDetailLine {
+                        Text(verbatim: engineDetailLine)
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(OLEDTheme.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background((isNetworkDspOutput ? OLEDTheme.violetDSP : OLEDTheme.cyanICE).opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                Divider().background(OLEDTheme.hairlineBorder).padding(.vertical, 4)
+            }
 
             if let dsp = session.dspSettings, !dsp.presets.isEmpty {
+                let canUsePresetPicker = canSelectDSP && !dsp.isBlockedNetworkDevice && (dsp.usbDacAvailable || isNetworkDspOutput)
+                let isUnsavedOrCustomActive = dsp.activePresetId == "unsaved_custom"
+                    || !dsp.presets.contains { $0.id == dsp.activePresetId || $0.name == dsp.activePresetName }
+                let selectorDisplayText = isUnsavedOrCustomActive ? "✏️ \(dsp.activePresetName)" : dsp.activePresetName
                 VStack(alignment: .leading, spacing: 5) {
                     Text(AMRLocalization.string("signal.dsp_preset", en: "DSP Preset", ru: "Пресет DSP"))
                         .font(.caption.weight(.semibold))
@@ -292,36 +825,96 @@ public struct SignalPathSheetView: View {
                     Menu {
                         ForEach(dsp.presets) { preset in
                             let eligible = session.canSelectDSPPreset(preset)
+                            let labelTitle = preset.isBuiltIn ? preset.name : "★ \(preset.name)"
                             Button {
                                 HapticsManager.selection()
                                 Task { await session.selectDSPPreset(preset) }
                             } label: {
                                 if preset.id == dsp.activePresetId || preset.name == dsp.activePresetName {
-                                    Label(preset.name, systemImage: "checkmark")
+                                    Label(labelTitle, systemImage: "checkmark")
                                 } else {
-                                    Text(preset.name)
+                                    Text(verbatim: labelTitle)
                                 }
                             }
                             .disabled(!eligible)
                         }
                     } label: {
-                        selectorLabel(text: dsp.activePresetName)
+                        selectorLabel(text: selectorDisplayText)
                     }
-                    .disabled(!canSelectDSP || dsp.isDlnaActive)
-                    .opacity((canSelectDSP && !dsp.isDlnaActive) ? 1.0 : 0.55)
+                    .disabled(!canUsePresetPicker)
+                    .opacity(canUsePresetPicker ? 1.0 : 0.55)
 
-                    if !dsp.activePresetSubtitle.isEmpty {
+                    if dsp.isBlockedNetworkDevice {
+                        Text(
+                            AMRLocalization.string(
+                                "dsp.blocked_network_device",
+                                en: "This network streamer operates in native PCM/DLNA mode — 64-bit DSD & HQ NOS modulation is unavailable.",
+                                ru: "Этот сетевой стример работает в режиме PCM/DLNA — 64-битная модуляция DSD и HQ NOS недоступна."
+                            )
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(OLEDTheme.amberWarn)
+                        .fixedSize(horizontal: false, vertical: true)
+                    } else if !dsp.usbDacAvailable && !isNetworkDspOutput {
+                        if !dsp.unselectedUsbDacName.isEmpty {
+                            Text(
+                                AMRLocalization.format(
+                                    "dsp.unselected_usb_dac",
+                                    en: "External DAC “%@” is connected, but not selected as Default Output — select it below to unlock DSD & HQ NOS.",
+                                    ru: "Внешний ЦАП «%@» подключён, но не выбран устройством вывода — выберите его ниже для разблокировки DSD и HQ NOS.",
+                                    dsp.unselectedUsbDacName
+                                )
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(OLEDTheme.amberWarn)
+                            .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Text(
+                                AMRLocalization.string(
+                                    "dsp.no_external_dac",
+                                    en: "No external USB DAC or Native-DSD UPnP/SDM-Link endpoint selected.",
+                                    ru: "Не выбран внешний USB ЦАП или сетевой эндпоинт с поддержкой Native DSD / SDM-Link."
+                                )
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(OLEDTheme.tertiaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                    } else if !dsp.activePresetSubtitle.isEmpty {
                         Text(dsp.activePresetSubtitle)
                             .font(.caption2)
                             .foregroundStyle(OLEDTheme.tertiaryText)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
 
+            if canSelectDAC {
+                Toggle(isOn: Binding(
+                    get: { session.playerStatus.isStereoMasterEnforced ?? false },
+                    set: { enabled in
+                        HapticsManager.selection()
+                        Task { await session.setStereoMasterEnforcement(enabled) }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(AMRLocalization.string("signal.stereo_master.title", en: "Stereo Master Enforcement", ru: "Принудительный Stereo Master"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(OLEDTheme.primaryText)
+                        Text(AMRLocalization.string("signal.stereo_master.sub", en: "Avoid 48 kHz Dolby Atmos downmix on stereo DACs", ru: "Избегать даунмикса Dolby Atmos 48 кГц на стерео-ЦАП"))
+                            .font(.caption2)
+                            .foregroundStyle(OLEDTheme.tertiaryText)
+                    }
+                }
+                .tint(OLEDTheme.emerald)
+                .padding(.vertical, 2)
+            }
+
             if let mastering = session.masteringRestoration {
+                let bitPerfectBadge = AMRLocalization.string("signal.badge_bit_perfect", en: "100% Bit-Perfect", ru: "100% Bit-Perfect")
                 masteringPickerRow(
                     title: AMRLocalization.string("signal.declipper", en: "⚡️ De-Clipper Restoration", ru: "⚡️ Реставратор клиппинга (De-Clipper)"),
-                    badge: mastering.declipEnabled ? mastering.declipMode.uppercased() : "100% Bit-Perfect",
+                    badge: mastering.declipEnabled ? mastering.declipMode.uppercased() : bitPerfectBadge,
                     badgeActive: mastering.declipEnabled,
                     currentId: mastering.declipMode,
                     options: mastering.declipModes,
@@ -332,7 +925,7 @@ public struct SignalPathSheetView: View {
 
                 masteringPickerRow(
                     title: AMRLocalization.string("signal.deesser", en: "💎 Weiss De-Esser", ru: "💎 Де-эссер (Weiss De-Esser)"),
-                    badge: mastering.deesserEnabled ? mastering.deesserMode.uppercased() : "100% Bit-Perfect",
+                    badge: mastering.deesserEnabled ? mastering.deesserMode.uppercased() : bitPerfectBadge,
                     badgeActive: mastering.deesserEnabled,
                     currentId: mastering.deesserMode,
                     options: mastering.deesserModes,
@@ -343,9 +936,10 @@ public struct SignalPathSheetView: View {
             }
 
             if let drc = session.lateNightDRC {
+                let bitPerfectBadge = AMRLocalization.string("signal.badge_bit_perfect", en: "100% Bit-Perfect", ru: "100% Bit-Perfect")
                 masteringPickerRow(
                     title: AMRLocalization.string("signal.drc", en: "🌙 Late Night Mode (DRC)", ru: "🌙 Ночной режим (DRC)"),
-                    badge: drc.enabled ? drc.mode.uppercased() : "100% Bit-Perfect",
+                    badge: drc.enabled ? drc.mode.uppercased() : bitPerfectBadge,
                     badgeActive: drc.enabled,
                     currentId: drc.mode,
                     options: drc.modes,
@@ -358,30 +952,186 @@ public struct SignalPathSheetView: View {
     }
 
     private var outputDACNodeCard: some View {
-        let dacName = session.playerStatus.audioDeviceName ?? session.audioDevices?.currentDevice?.name ?? "System Output"
-        let rateHz = Int(session.playerStatus.audioDeviceSampleRate ?? session.audioDevices?.currentDevice?.currentSampleRate ?? 48000)
-        let isDLNA = session.playerStatus.isDlnaActive ?? session.dspSettings?.isDlnaActive ?? false
+        let defaultOutLabel = AMRLocalization.string("signal.system_output", en: "System Output", ru: "Системный выход")
+        let rawDacName = session.playerStatus.audioDeviceName ?? session.audioDevices?.currentDevice?.name ?? defaultOutLabel
+        let overrideName = session.signalPathTopology.dacNameOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dacTitle = overrideName.isEmpty ? rawDacName : overrideName
+        let dacConnLabel = session.signalPathTopology.dacConnectionLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isDLNA = session.playerStatus.isDlnaActive ?? session.dspSettings?.isDlnaActive ?? isSdmLink
+        let isBluOS = session.audioDevices?.currentDevice?.transportProtocol?.lowercased() == "bluos"
+            || rawDacName.localizedCaseInsensitiveContains("Bluesound")
+        let currentDevRate: Double? = {
+            guard let dev = session.audioDevices?.currentDevice else { return nil }
+            if !isDLNA && dev.isDLNA { return nil }
+            if dev.isDLNA, let cur = dev.currentSampleRate, let maxR = dev.maxSampleRate, abs(cur - maxR) < 1.0 {
+                return nil
+            }
+            return dev.currentSampleRate
+        }()
+        let rateHz = Int(session.playerStatus.audioDeviceSampleRate ?? currentDevRate ?? Double(session.playerStatus.sourceSampleRate ?? 48000))
+        let outBits = session.playerStatus.audioDeviceBitDepth ?? session.playerStatus.sourceBitDepth ?? 24
+        let dsdRate = effectiveDsdMult
+        let dspMode = (session.dspSettings?.mode ?? session.playerStatus.dspMode ?? "passthrough").lowercased()
+        let isBlockedNet = session.dspSettings?.isBlockedNetworkDevice ?? (isDLNA && !isNetworkDspOutput)
+        let isEngineActive = (dspMode == "sdm_dop" || dspMode == "hq_nos_pcm")
+            && (session.dspSettings?.isRunning ?? true)
+            && !isBlockedNet
+
+        let nodeBadge: String = {
+            if isSdmLink {
+                return "SDM-LINK \(sdmModeLabel)"
+            }
+            if isTrueNativeDsd {
+                return AMRLocalization.string("signal.node.net_dsd", en: "NETWORK DSD ENDPOINT", ru: "СЕТЕВОЙ DSD ЭНДПОИНТ")
+            }
+            if isDLNA {
+                return isBluOS
+                    ? AMRLocalization.string("signal.node.net_streamer", en: "NETWORK STREAMER", ru: "СЕТЕВОЙ СТРИМЕР")
+                    : AMRLocalization.string("signal.node.net_dac", en: "NETWORK DAC", ru: "СЕТЕВОЙ ЦАП")
+            }
+            return AMRLocalization.string("signal.node.dac", en: "OUTPUT DAC", ru: "ВЫХОДНОЙ ЦАП")
+        }()
+
+        let nodeFormatTag: String = {
+            if isNetworkDspOutput {
+                if dspMode == "sdm_dop" && isEngineActive {
+                    return isTrueNativeDsd ? "Native DSD\(dsdRate)" : "DoP DSD\(dsdRate)"
+                }
+                if dspMode == "hq_nos_pcm" && isEngineActive {
+                    let nosHz = session.dspSettings?.outputSampleRate ?? session.playerStatus.dspOutputSampleRate ?? 705_600
+                    let effHz = nosHz > 0 ? nosHz : 705_600
+                    return AMRLocalization.format("unit.khz", en: "%.1f kHz", ru: "%.1f кГц", Double(effHz) / 1000.0)
+                }
+                let srcHz = session.playerStatus.sourceSampleRate ?? rateHz
+                return AMRLocalization.format("unit.khz", en: "%.1f kHz", ru: "%.1f кГц", Double(srcHz) / 1000.0)
+            }
+            if isDLNA {
+                return "DLNA / UPnP"
+            }
+            return AMRLocalization.format("unit.khz", en: "%.1f kHz", ru: "%.1f кГц", Double(rateHz) / 1000.0)
+        }()
+
+        let dacTransportDetail: String? = {
+            if isSdmLink {
+                if isEngineActive && dspMode == "sdm_dop" {
+                    if isTrueNativeDsd {
+                        let rawHz = session.dspSettings?.outputSampleRate ?? session.playerStatus.dspOutputSampleRate ?? 0
+                        let effHz = rawHz >= 2_822_400 ? rawHz : (dsdRate * dsdGridBaseHz)
+                        return AMRLocalization.format(
+                            "signal.sdmlink.dac_native_dsd",
+                            en: "SDM-Link %@ Native DSD (%@ • 1-bit / %.2f MHz) • Direct ALSA DMA",
+                            ru: "SDM-Link %@ Native DSD (%@ • 1-бит / %.2f МГц) • Прямой ALSA DMA",
+                            sdmModeLabel,
+                            sdmWireLabel,
+                            Double(effHz) / 1_000_000.0
+                        )
+                    } else {
+                        let carrierHz = session.dspSettings?.dopCarrierRate ?? session.playerStatus.dspDoPCarrierRate ?? 705_600
+                        return AMRLocalization.format(
+                            "signal.sdmlink.dac_dop_dsd",
+                            en: "SDM-Link %@ DoP DSD (%@ / %.1f kHz) • Direct ALSA DMA",
+                            ru: "SDM-Link %@ DoP DSD (%@ / %.1f кГц) • Прямой ALSA DMA",
+                            sdmModeLabel,
+                            sdmWireLabel,
+                            Double(carrierHz > 0 ? carrierHz : 705_600) / 1000.0
+                        )
+                    }
+                }
+                if isEngineActive && dspMode == "hq_nos_pcm" {
+                    let nosHz = session.dspSettings?.outputSampleRate ?? session.playerStatus.dspOutputSampleRate ?? 705_600
+                    return AMRLocalization.format(
+                        "signal.sdmlink.dac_nos",
+                        en: "SDM-Link %@ HQ NOS PCM (%@ / %.1f kHz) • Direct ALSA DMA",
+                        ru: "SDM-Link %@ HQ NOS PCM (%@ / %.1f кГц) • Прямой ALSA DMA",
+                        sdmModeLabel,
+                        sdmWireLabel,
+                        Double(nosHz > 0 ? nosHz : 705_600) / 1000.0
+                    )
+                }
+                let srcHz = session.playerStatus.sourceSampleRate ?? rateHz
+                return AMRLocalization.format(
+                    "signal.sdmlink.dac_pcm",
+                    en: "SDM-Link %@ Bit-Perfect PCM • %d-bit / %.1f kHz • Direct ALSA DMA",
+                    ru: "SDM-Link %@ Bit-Perfect PCM • %d-бит / %.1f кГц • Прямой ALSA DMA",
+                    sdmModeLabel,
+                    outBits,
+                    Double(srcHz) / 1000.0
+                )
+            }
+            if isNetworkDspOutput && isEngineActive {
+                let container = (session.playerStatus.upnpDsdContainer ?? session.dspSettings?.upnpDsdContainer ?? "dff").lowercased()
+                if dspMode == "sdm_dop" {
+                    let rawHz = session.dspSettings?.outputSampleRate ?? session.playerStatus.dspOutputSampleRate ?? 0
+                    let effHz = rawHz >= 2_822_400 ? rawHz : (dsdRate * 44_100)
+                    return AMRLocalization.format(
+                        "signal.upnp.dac_native_dsd",
+                        en: "UPnP Native DSD (.%@ • 1-bit / %.2f MHz) • AMR NAA / MPD",
+                        ru: "UPnP Native DSD (.%@ • 1-бит / %.2f МГц) • AMR NAA / MPD",
+                        container,
+                        Double(effHz) / 1_000_000.0
+                    )
+                }
+                let nosHz = session.dspSettings?.outputSampleRate ?? session.playerStatus.dspOutputSampleRate ?? 768_000
+                return AMRLocalization.format(
+                    "signal.upnp.dac_nos",
+                    en: "UPnP HQ NOS PCM (24-bit WAV / %.1f kHz) • AMR NAA / MPD",
+                    ru: "UPnP HQ NOS PCM (24-бит WAV / %.1f кГц) • AMR NAA / MPD",
+                    Double(nosHz > 0 ? nosHz : 768_000) / 1000.0
+                )
+            }
+            return nil
+        }()
+
+        let dacMetaLine: String? = {
+            var parts: [String] = []
+            if !dacConnLabel.isEmpty {
+                parts.append(AMRLocalization.format("signal.dac_input", en: "Input: %@", ru: "Вход: %@", dacConnLabel))
+            }
+            if let dacTransportDetail {
+                parts.append(dacTransportDetail)
+            }
+            if !overrideName.isEmpty && overrideName != rawDacName {
+                parts.append("CoreAudio: \(rawDacName)")
+            }
+            return parts.isEmpty ? nil : parts.joined(separator: " • ")
+        }()
 
         return signalNodeCard(
-            badge: AMRLocalization.string("signal.node.dac", en: "OUTPUT DAC", ru: "ВЫХОДНОЙ ЦАП"),
-            formatTag: isDLNA
-                ? "DLNA / UPnP"
-                : AMRLocalization.format("unit.khz", en: "%.1f kHz", ru: "%.1f кГц", Double(rateHz) / 1000.0),
-            formatColor: OLEDTheme.cyanICE,
+            badge: nodeBadge,
+            formatTag: nodeFormatTag,
+            formatColor: (isNetworkDspOutput || isSdmLink) ? OLEDTheme.violetDSP : OLEDTheme.cyanICE,
             dotColor: OLEDTheme.emerald,
-            title: dacName
+            title: dacTitle
         ) {
+            if let dacMetaLine {
+                Text(dacMetaLine)
+                    .font(.caption2)
+                    .foregroundStyle(OLEDTheme.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             if let devices = session.audioDevices?.devices, !devices.isEmpty, canSelectDAC {
+                let activeUid = session.audioDevices?.currentDevice?.uid
                 Menu {
                     ForEach(devices) { dev in
                         Button {
                             HapticsManager.selection()
                             Task { await session.selectAudioDevice(dev) }
                         } label: {
-                            if session.audioDevices?.currentDevice?.uid == dev.uid {
-                                Label(dev.name, systemImage: "checkmark")
+                            let isSelected = (activeUid != nil) ? (activeUid == dev.uid) : dev.isDefault
+                            let subtitle = dev.localizedCapabilitySubtitle
+                            if isSelected {
+                                if !subtitle.isEmpty {
+                                    Text(verbatim: "✓ \(dev.localizedPickerDisplayTitle)")
+                                    Text(verbatim: subtitle)
+                                } else {
+                                    Label(dev.localizedPickerDisplayTitle, systemImage: "checkmark")
+                                }
+                            } else if !subtitle.isEmpty {
+                                Text(verbatim: dev.localizedPickerDisplayTitle)
+                                Text(verbatim: subtitle)
                             } else {
-                                Text(verbatim: dev.name)
+                                Text(verbatim: dev.localizedPickerDisplayTitle)
                             }
                         }
                     }
@@ -405,7 +1155,7 @@ public struct SignalPathSheetView: View {
                             .stroke(OLEDTheme.borderBright, lineWidth: 1)
                     )
                 }
-            } else {
+            } else if dacMetaLine == nil {
                 Text(AMRLocalization.string("signal.coreaudio_direct", en: "Direct macOS CoreAudio connection", ru: "Прямое подключение macOS CoreAudio"))
                     .font(.caption)
                     .foregroundStyle(OLEDTheme.secondaryText)
@@ -435,154 +1185,190 @@ public struct SignalPathSheetView: View {
                 }
                 .buttonStyle(.plain)
             }
-
-            if canSelectDAC {
-                Divider().background(OLEDTheme.hairlineBorder).padding(.vertical, 4)
-
-                VStack(spacing: 8) {
-                    compactToggleRow(
-                        title: AMRLocalization.string("signal.voice_ducking", en: "Instant Voice / Call Ducking (-80%)", ru: "Быстрое приглушение звука (-80%)"),
-                        isOn: session.isDuckingActive
-                    ) { next in
-                        Task { await session.setVoiceDucking(next) }
-                    }
-
-                    compactToggleRow(
-                        title: AMRLocalization.string("signal.lock_volume_100", en: "100% Bit-Perfect Volume Lock", ru: "Блокировка громкости 100% (Bit-Perfect)"),
-                        isOn: session.playerStatus.isVolumeLockedTo100
-                    ) { next in
-                        Task { await session.setLockVolume100(next) }
-                    }
-
-                    compactToggleRow(
-                        title: AMRLocalization.string("signal.dac_guard", en: "DAC Sample-Rate Muting Guard", ru: "Защита ЦАП от щелчков (Muting Guard)"),
-                        isOn: session.playerStatus.isDacMutingGuardEnabled ?? false
-                    ) { next in
-                        Task { await session.setDACMutingGuard(next) }
-                    }
-
-                    compactToggleRow(
-                        title: AMRLocalization.string("signal.dlna_discovery", en: "BluOS / DLNA Network Renderers", ru: "Поиск сетевых плееров BluOS / DLNA"),
-                        isOn: session.dlnaDiscoveryStatus.enabled
-                    ) { next in
-                        Task { await session.setDLNADiscovery(next) }
-                    }
-
-                    compactToggleRow(
-                        title: AMRLocalization.string("signal.local_dmr", en: "Local UPnP Media Renderer (DMR)", ru: "Локальный UPnP приёмник на Mac (DMR)"),
-                        isOn: session.localDMRStatus.enabled
-                    ) { next in
-                        Task { await session.setLocalDMR(next) }
-                    }
-                }
-            }
         }
     }
 
     private func amplifierNodeCard(name: String) -> some View {
-        signalNodeCard(
-            badge: AMRLocalization.string("signal.node.amp", en: "AMPLIFIER", ru: "УСИЛИТЕЛЬ"),
-            formatTag: "\(session.playerStatus.effectiveVolume)%",
-            formatColor: (session.playerStatus.ampMuted ?? false) ? OLEDTheme.amberWarn : OLEDTheme.emerald,
-            dotColor: (session.playerStatus.ampConnected ?? true) ? OLEDTheme.emerald : OLEDTheme.amberWarn,
+        let connected = session.playerStatus.ampConnected == true
+        let warming = session.playerStatus.isAmpWarmingUp
+        let poweredOn = session.playerStatus.ampPoweredOn != false
+        let attempt = session.playerStatus.ampReconnectAttempt ?? 0
+        let retrySec = session.playerStatus.ampNextRetrySec
+        let remSec = max(0, session.playerStatus.ampWarmupRemainingSec ?? session.playerStatus.ampPowerOnDelaySec ?? 5)
+        let endpoint = session.playerStatus.ampEndpoint ?? ""
+        let offlineReason = session.playerStatus.localizedAmpOfflineReason
+        let ampRoleBadge = session.signalPathTopology.ampRole.badgeLabel
+        let ampConnLabel = session.signalPathTopology.ampConnectionLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawBrand = (session.playerStatus.ampBrandName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let statusPillText: String = {
+            if !connected {
+                if session.isAmpManualReconnectPending {
+                    return AMRLocalization.string("amp.badge.connecting", en: "CONNECTING…", ru: "ПОДКЛЮЧЕНИЕ…")
+                }
+                if session.playerStatus.ampReconnecting == true && attempt >= 1 {
+                    return AMRLocalization.format("amp.badge.retry", en: "RETRY #%d", ru: "ПОПЫТКА #%d", attempt)
+                }
+                if session.playerStatus.ampReconnecting == true {
+                    return AMRLocalization.string("amp.badge.connecting", en: "CONNECTING…", ru: "ПОДКЛЮЧЕНИЕ…")
+                }
+                if attempt >= 1 {
+                    return AMRLocalization.format("amp.badge.retry", en: "RETRY #%d", ru: "ПОПЫТКА #%d", attempt)
+                }
+                return AMRLocalization.string("amp.badge.offline", en: "OFFLINE", ru: "НЕТ СВЯЗИ")
+            }
+            if warming {
+                return AMRLocalization.format("amp.badge.warmup", en: "WARM-UP %ds", ru: "ПРОГРЕВ %d с", remSec)
+            }
+            if !poweredOn {
+                return AMRLocalization.string("amp.badge.standby", en: "STANDBY", ru: "ОЖИДАНИЕ")
+            }
+            return AMRLocalization.string("amp.badge.online", en: "ONLINE", ru: "ОНЛАЙН")
+        }()
+
+        let statusTint: Color = {
+            if !connected { return OLEDTheme.crimsonLive }
+            if warming || !poweredOn { return OLEDTheme.amberWarn }
+            return OLEDTheme.emerald
+        }()
+
+        let showVolumeBadge = connected && poweredOn
+        let inputPrefix = ampConnLabel.isEmpty
+            ? ""
+            : AMRLocalization.format("signal.amp_input_prefix", en: "Input: %@ • ", ru: "Вход: %@ • ", ampConnLabel)
+        let protocolBrandSuffix = (!rawBrand.isEmpty && name.caseInsensitiveCompare(rawBrand) != .orderedSame)
+            ? " (\(rawBrand))"
+            : ""
+
+        return signalNodeCard(
+            badge: ampRoleBadge,
+            formatTag: showVolumeBadge ? "\(session.playerStatus.effectiveVolume)%" : statusPillText,
+            formatColor: showVolumeBadge
+                ? ((session.playerStatus.ampMuted ?? false) ? OLEDTheme.amberWarn : OLEDTheme.emerald)
+                : statusTint,
+            dotColor: statusTint,
             title: name
         ) {
             WrappingPillsLayout(spacing: 6) {
+                specPill(statusPillText, fg: statusTint, bg: statusTint.opacity(0.14), mono: true)
                 specPill(
                     AMRLocalization.format("signal.amp_limit_pill", en: "Max %d%%", ru: "Лимит %d%%", session.playerStatus.effectiveMaxVolume),
                     fg: OLEDTheme.primaryText,
                     bg: OLEDTheme.subtleFill,
                     mono: true
                 )
-                if session.playerStatus.ampSoundCheckEnabled == true,
-                   let scDb = session.playerStatus.ampSoundCheckGainDb {
+                if session.playerStatus.ampSoundCheckEnabled == true {
+                    let scText: String = {
+                        if let scDb = session.playerStatus.ampSoundCheckGainDb {
+                            var base = String(format: "SoundCheck %+.1f dB", scDb)
+                            if let offset = session.playerStatus.ampSoundCheckOffset,
+                               let baseVol = session.playerStatus.ampBaseVolume {
+                                let sign = offset >= 0 ? "+" : ""
+                                let baseWord = AMRLocalization.string("signal.amp_base_vol", en: "base", ru: "база")
+                                base += " (\(sign)\(offset)%, \(baseWord) \(baseVol)%)"
+                            }
+                            return base
+                        }
+                        return "SoundCheck iTunNORM"
+                    }()
                     specPill(
-                        String(format: "SoundCheck %+.1f dB", scDb),
+                        scText,
                         fg: OLEDTheme.cyanICE,
                         bg: OLEDTheme.cyanICE.opacity(0.14),
                         mono: true
                     )
                 }
-                if session.playerStatus.ampMuted == true {
-                    specPill("MUTED", fg: OLEDTheme.amberWarn, bg: OLEDTheme.amberWarn.opacity(0.14), mono: true)
+                if session.playerStatus.ampMuted == true && showVolumeBadge {
+                    specPill(
+                        AMRLocalization.string("volume.muted_short", en: "MUTE", ru: "БЕЗ ЗВУКА"),
+                        fg: OLEDTheme.amberWarn,
+                        bg: OLEDTheme.amberWarn.opacity(0.14),
+                        mono: true
+                    )
                 }
             }
 
-            Text(
-                AMRLocalization.format(
+            HStack(spacing: 8) {
+                if !connected {
+                    Button {
+                        HapticsManager.tap()
+                        Task { await session.reconnectAmp() }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.trianglehead.2.clockwise")
+                                .font(.caption2.weight(.bold))
+                            Text(AMRLocalization.string("amp.reconnect_btn", en: "Reconnect", ru: "Переподключить"))
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(OLEDTheme.primaryText)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(OLEDTheme.crimsonLive.opacity(0.18), in: Capsule())
+                        .overlay(Capsule().stroke(OLEDTheme.crimsonLive.opacity(0.4), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(session.isAmpManualReconnectPending)
+                }
+
+                if connected {
+                    Button {
+                        HapticsManager.transportAction()
+                        Task { await session.toggleAmpPower() }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "power")
+                                .font(.caption2.weight(.bold))
+                            Text(
+                                poweredOn
+                                    ? AMRLocalization.string("amp.standby_btn", en: "Standby", ru: "В Standby")
+                                    : AMRLocalization.string("amp.power_on_btn", en: "Power On", ru: "Включить")
+                            )
+                            .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(poweredOn ? OLEDTheme.emerald : OLEDTheme.amberWarn)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background((poweredOn ? OLEDTheme.emerald : OLEDTheme.amberWarn).opacity(0.14), in: Capsule())
+                        .overlay(Capsule().stroke((poweredOn ? OLEDTheme.emerald : OLEDTheme.amberWarn).opacity(0.38), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.top, 2)
+
+            if !endpoint.isEmpty || (!connected && offlineReason != nil) {
+                VStack(alignment: .leading, spacing: 2) {
+                    if !endpoint.isEmpty {
+                        let suffix = (!connected && (retrySec ?? 0) > 0)
+                            ? AMRLocalization.format("amp.retry_in", en: " • Retry in %ds", ru: " • Повтор через %d с", retrySec!)
+                            : ""
+                        Text(verbatim: "\(inputPrefix)TCP\(protocolBrandSuffix) \(endpoint)\(suffix)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(OLEDTheme.tertiaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if !inputPrefix.isEmpty {
+                        Text(verbatim: String(inputPrefix.dropLast(3)))
+                            .font(.caption2)
+                            .foregroundStyle(OLEDTheme.secondaryText)
+                    }
+                    if !connected, let offlineReason {
+                        Text(offlineReason)
+                            .font(.caption2)
+                            .foregroundStyle(OLEDTheme.crimsonLive)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            } else {
+                let tcpSummary = AMRLocalization.format(
                     "signal.amp_tcp_limit",
                     en: "Hardware TCP volume control • Limit up to %d%%",
                     ru: "Аппаратная громкость по TCP • Лимит до %d%%",
                     session.playerStatus.effectiveMaxVolume
                 )
-            )
-            .font(.caption)
-            .foregroundStyle(OLEDTheme.secondaryText)
-        }
-    }
-
-    @ViewBuilder
-    private var wledAmbilightCard: some View {
-        if let wled = session.wledSettings {
-            signalNodeCard(
-                badge: "WLED DDP AMBILIGHT",
-                formatTag: wled.enabled ? (wled.idleSleeping ? "SLEEP" : wled.mode.uppercased()) : "OFF",
-                formatColor: wled.enabled ? OLEDTheme.brandPink : OLEDTheme.secondaryText,
-                dotColor: wled.enabled ? OLEDTheme.brandPink : OLEDTheme.tertiaryText,
-                title: wled.ip.isEmpty ? "WLED Reactive Lighting" : "WLED • \(wled.ip)"
-            ) {
-                compactToggleRow(
-                    title: AMRLocalization.string("wled.enable", en: "Enable WLED DDP Stream", ru: "Включить подсветку WLED DDP"),
-                    isOn: wled.enabled
-                ) { next in
-                    Task { await session.updateWLEDSettings(enabled: next) }
-                }
-                .disabled(!canModifySettings)
-
-                if wled.enabled {
-                    HStack(spacing: 8) {
-                        Menu {
-                            ForEach(["vu", "spectrum", "ambilight", "pulse", "solid", "off"], id: \.self) { m in
-                                Button {
-                                    HapticsManager.selection()
-                                    Task { await session.updateWLEDSettings(mode: m) }
-                                } label: {
-                                    if wled.mode == m {
-                                        Label(m.uppercased(), systemImage: "checkmark")
-                                    } else {
-                                        Text(m.uppercased())
-                                    }
-                                }
-                            }
-                        } label: {
-                            selectorLabel(text: "\(AMRLocalization.string("wled.mode", en: "Mode", ru: "Режим")): \(wled.mode.uppercased())")
-                        }
-
-                        Menu {
-                            ForEach([0, 60, 300, 900], id: \.self) { secs in
-                                let label = secs == 0
-                                    ? AMRLocalization.string("wled.sleep.never", en: "Never Sleep", ru: "Не выключать")
-                                    : "\(secs / 60) min"
-                                Button {
-                                    HapticsManager.selection()
-                                    Task { await session.updateWLEDSettings(idleAutoOffSeconds: secs) }
-                                } label: {
-                                    if wled.idleAutoOffSeconds == secs {
-                                        Label(label, systemImage: "checkmark")
-                                    } else {
-                                        Text(label)
-                                    }
-                                }
-                            }
-                        } label: {
-                            let sleepText = wled.idleAutoOffSeconds == 0
-                                ? AMRLocalization.string("wled.sleep.off", en: "Auto-Off: Off", ru: "Сон: Выкл")
-                                : "Auto-Off: \(max(1, wled.idleAutoOffSeconds / 60))m"
-                            selectorLabel(text: sleepText)
-                        }
-                    }
-                    .disabled(!canModifySettings)
-                }
+                Text(verbatim: "\(inputPrefix)\(tcpSummary)\(protocolBrandSuffix)")
+                    .font(.caption)
+                    .foregroundStyle(OLEDTheme.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -592,8 +1378,8 @@ public struct SignalPathSheetView: View {
     private var rightTelemetryColumn: some View {
         VStack(spacing: 14) {
             roomAutoPEQCard
-            spectralVerifierCard
-            masteringDynamicsCard
+            SignalPathSpectralVerifierSection(session: session)
+            SignalPathMasteringDynamicsSection(session: session)
         }
     }
 
@@ -608,7 +1394,12 @@ public struct SignalPathSheetView: View {
                     .singleLineNoWrap()
                 Spacer()
                 if calibrator.isExternalUSBMic && calibrator.isRunning {
-                    specPill("USB MIC", fg: OLEDTheme.cyanICE, bg: OLEDTheme.cyanICE.opacity(0.16), mono: true)
+                    specPill(
+                        AMRLocalization.string("room.usb_mic", en: "USB MIC", ru: "USB-МИКРОФОН"),
+                        fg: OLEDTheme.cyanICE,
+                        bg: OLEDTheme.cyanICE.opacity(0.16),
+                        mono: true
+                    )
                 }
                 Text(
                     room.enabled
@@ -658,7 +1449,10 @@ public struct SignalPathSheetView: View {
                             }
                         }
                     } label: {
-                        selectorLabel(text: room.activeProfile?.name ?? "Room Profile")
+                        selectorLabel(
+                            text: room.activeProfile?.name
+                                ?? AMRLocalization.string("room.default_profile_name", en: "Room Profile", ru: "Профиль комнаты")
+                        )
                     }
                     .disabled(!(canSelectDSP || canMeasureRoom))
 
@@ -673,7 +1467,7 @@ public struct SignalPathSheetView: View {
                             Button(role: .destructive) {
                                 showDeleteProfileConfirm = true
                             } label: {
-                                Label(AMRLocalization.string("common.delete", en: "Delete Profile", ru: "Удалить"), systemImage: "trash")
+                                Label(AMRLocalization.string("room.delete_profile", en: "Delete Profile", ru: "Удалить профиль"), systemImage: "trash")
                             }
                         } label: {
                             Image(systemName: "ellipsis.circle")
@@ -776,7 +1570,7 @@ public struct SignalPathSheetView: View {
             if let liveCurve = calibrator.liveMeasuredCurveDB {
                 let previewProfile = RoomAcousticProfile(
                     id: "live-preview",
-                    name: "Live Mic",
+                    name: AMRLocalization.string("room.live_mic", en: "Live Mic", ru: "Замер"),
                     measuredResponseDB: liveCurve,
                     targetCurveDB: RoomAcousticDSPAnalyzer.defaultHarmanTargetCurveDB(),
                     correctedResponseDB: []
@@ -789,7 +1583,7 @@ public struct SignalPathSheetView: View {
                     WrappingPillsLayout(spacing: 5) {
                         if prof.preampGainDB < -0.05 {
                             specPill(
-                                String(format: "Preamp %.1f dB", prof.preampGainDB),
+                                AMRLocalization.format("room.preamp_pill", en: "Preamp %.1f dB", ru: "Преамп %.1f дБ", prof.preampGainDB),
                                 fg: OLEDTheme.cyanICE,
                                 bg: OLEDTheme.cyanICE.opacity(0.12),
                                 mono: true
@@ -797,10 +1591,10 @@ public struct SignalPathSheetView: View {
                         }
                         ForEach(prof.eqBands) { band in
                             let freqLabel = band.frequencyHz >= 1000
-                                ? String(format: "%.1fk", band.frequencyHz / 1000.0)
-                                : "\(Int(band.frequencyHz.rounded()))Hz"
+                                ? AMRLocalization.format("unit.khz_compact", en: "%.1fk", ru: "%.1f кГц", band.frequencyHz / 1000.0)
+                                : AMRLocalization.format("unit.hz_compact", en: "%dHz", ru: "%d Гц", Int(band.frequencyHz.rounded()))
                             specPill(
-                                String(format: "%@ %+.1fdB Q%.1f", freqLabel, band.gainDB, band.q),
+                                AMRLocalization.format("room.eq_band_pill", en: "%@ %+.1fdB Q%.1f", ru: "%@ %+.1f дБ Q%.1f", freqLabel, band.gainDB, band.q),
                                 fg: band.gainDB < 0 ? OLEDTheme.emerald : OLEDTheme.amberWarn,
                                 bg: OLEDTheme.surfaceElevated,
                                 mono: true
@@ -822,190 +1616,7 @@ public struct SignalPathSheetView: View {
         )
     }
 
-    private var spectralVerifierCard: some View {
-        let sa = session.playerStatus.spectralAnalysis
-        let isAuthentic = sa?.isAuthentic ?? true
-        let sampleRate = sa?.sampleRate ?? session.playerStatus.sourceSampleRate ?? 192000
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(AMRLocalization.string("signal.spectral.header", en: "SPECTRAL VERIFIER • vDSP FFT", ru: "СПЕКТРАЛЬНЫЙ ВЕРИФИКАТОР • vDSP FFT"))
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(OLEDTheme.secondaryText)
-                    .singleLineNoWrap()
-                Spacer()
-                Text(
-                    isAuthentic
-                        ? AMRLocalization.string("signal.spectral.badge_true", en: "TRUE HI-RES", ru: "TRUE HI-RES")
-                        : AMRLocalization.string("signal.spectral.badge_check", en: "CHECK", ru: "ПРОВЕРКА")
-                )
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(isAuthentic ? OLEDTheme.emerald : OLEDTheme.amberWarn)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background((isAuthentic ? OLEDTheme.emerald : OLEDTheme.amberWarn).opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
-            }
-
-            Text(verbatim: sa?.verdictTitle ?? AMRLocalization.string("signal.spectral.default_verdict", en: "Verified True Hi-Res", ru: "Подлинный Hi-Res"))
-                .font(.subheadline.weight(.bold))
-                .foregroundStyle(OLEDTheme.primaryText)
-
-            SpectralRTAView(
-                levels: session.rtaLevels,
-                sampleRateHz: sampleRate,
-                isAuthenticHiRes: isAuthentic,
-                style: .instrument
-            )
-
-            HStack(spacing: 6) {
-                metricBox(
-                    label: AMRLocalization.string("signal.spectral.hf_band", en: "HF Band", ru: "Полоса ВЧ"),
-                    value: sa.map {
-                        AMRLocalization.format("unit.khz", en: "%.1f kHz", ru: "%.1f кГц", $0.cutoffFrequencyHz / 1000.0)
-                    } ?? "—"
-                )
-                metricBox(
-                    label: AMRLocalization.string("signal.spectral.ultrasonic", en: "Ultrasonic >22k", ru: "Ультразвук >22k"),
-                    value: sa.map { String(format: "%.1f dBFS", $0.ultrasonicEnergyDb) } ?? "—"
-                )
-                metricBox(
-                    label: AMRLocalization.string("signal.spectral.lsb", en: "LSB Depth", ru: "Разрядность LSB"),
-                    value: sa.map {
-                        let base = AMRLocalization.format("unit.bit_depth", en: "%d-bit", ru: "%d-бит", $0.effectiveBitDepth)
-                        return $0.isZeroPadded ? "\(base) (Padded)" : base
-                    } ?? AMRLocalization.format("unit.bit_depth", en: "%d-bit", ru: "%d-бит", 24)
-                )
-            }
-
-            if let desc = sa?.verdictDescription, !desc.isEmpty {
-                Text(verbatim: desc)
-                    .font(.caption2)
-                    .foregroundStyle(OLEDTheme.secondaryText)
-            }
-        }
-        .padding(14)
-        .background(OLEDTheme.surfaceCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke((isAuthentic ? OLEDTheme.emerald : OLEDTheme.amberWarn).opacity(0.3), lineWidth: 1)
-        )
-    }
-
-    private var masteringDynamicsCard: some View {
-        let sa = session.playerStatus.spectralAnalysis
-        let dr = sa?.ttDrScore
-        let phase = max(-1.0, min(1.0, sa?.phaseCorrelation ?? 0.72))
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(AMRLocalization.string("signal.mastering.header", en: "MASTERING & DYNAMICS • EBU R128 / TT DR", ru: "МАСТЕРИНГ И ДИНАМИКА • EBU R128 / TT DR"))
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(OLEDTheme.secondaryText)
-                    .singleLineNoWrap()
-                Spacer()
-                Text(verbatim: dr.map { "DR\($0)" } ?? "DR--")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(OLEDTheme.emerald)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(OLEDTheme.emerald.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
-            }
-
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-                metricBox(
-                    label: AMRLocalization.string("signal.lufs.integrated", en: "Integrated", ru: "Интегральная"),
-                    value: sa?.integratedLufs.map { String(format: "%.1f LUFS", $0) } ?? "—"
-                )
-                metricBox(
-                    label: AMRLocalization.string("signal.lufs.short_term", en: "Short-Term (3s)", ru: "Краткосрочн. (3с)"),
-                    value: sa?.shortTermLufs.map { String(format: "%.1f LUFS", $0) } ?? "—"
-                )
-                metricBox(
-                    label: AMRLocalization.string("signal.lufs.true_peak", en: "True Peak (4x)", ru: "Истинный пик (4x)"),
-                    value: sa?.truePeakDbtp.map { String(format: "%.1f dBTP", $0) } ?? "—"
-                )
-                metricBox(
-                    label: AMRLocalization.string("signal.mastering.lra", en: "LRA Range", ru: "Диапазон LRA"),
-                    value: sa?.loudnessRangeLu.map { String(format: "%.1f LU", $0) } ?? "—"
-                )
-                metricBox(
-                    label: AMRLocalization.string("signal.mastering.width", en: "Stereo Width", ru: "Ширина стерео"),
-                    value: sa.map { String(format: "%.0f%%", $0.stereoWidthPercent) } ?? "—"
-                )
-                metricBox(
-                    label: AMRLocalization.string("signal.mastering.balance", en: "L/R Balance • ISP", ru: "Баланс L/R • ISP"),
-                    value: sa.map { String(format: "%+.1f dB • %d", $0.channelBalanceDb, $0.ispClipCount) } ?? "—"
-                )
-            }
-
-            VStack(alignment: .leading, spacing: 5) {
-                HStack {
-                    Text(AMRLocalization.string("signal.phase.title", en: "Stereo Phase Correlation", ru: "Фазовый коррелометр стереопанорамы"))
-                        .font(.caption2)
-                        .foregroundStyle(OLEDTheme.secondaryText)
-                    Spacer()
-                    Text(verbatim: String(format: "%+.2f", phase))
-                        .font(.caption.monospacedDigit().weight(.bold))
-                        .foregroundStyle(phase >= 0 ? OLEDTheme.emerald : OLEDTheme.amberWarn)
-                }
-
-                GeometryReader { geo in
-                    let norm = (phase + 1.0) / 2.0
-                    let posX = max(4, min(geo.size.width - 4, geo.size.width * CGFloat(norm)))
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(OLEDTheme.subtleFill)
-                        Rectangle()
-                            .fill(OLEDTheme.borderBright)
-                            .frame(width: 1)
-                            .position(x: geo.size.width * 0.5, y: 4)
-                        Circle()
-                            .fill(phase >= 0 ? OLEDTheme.emerald : OLEDTheme.amberWarn)
-                            .frame(width: 8, height: 8)
-                            .position(x: posX, y: 4)
-                    }
-                }
-                .frame(height: 8)
-
-                HStack {
-                    Text(AMRLocalization.string("signal.phase.anti", en: "-1.0 Out of Phase", ru: "-1.0 Противофаза"))
-                    Spacer()
-                    Text(AMRLocalization.string("signal.phase.stereo", en: "0.0 Stereo", ru: "0.0 Стерео"))
-                    Spacer()
-                    Text(AMRLocalization.string("signal.phase.mono", en: "+1.0 Mono", ru: "+1.0 Моно"))
-                }
-                .font(.system(size: 9, design: .monospaced))
-                .foregroundStyle(OLEDTheme.tertiaryText)
-            }
-            .padding(.top, 4)
-        }
-        .padding(14)
-        .background(OLEDTheme.surfaceCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(OLEDTheme.hairlineBorder, lineWidth: 1)
-        )
-    }
-
     // MARK: - Building Blocks
-
-    private func compactToggleRow(title: String, isOn: Bool, onChange: @escaping (Bool) -> Void) -> some View {
-        Toggle(
-            isOn: Binding(
-                get: { isOn },
-                set: { next in
-                    HapticsManager.selection()
-                    onChange(next)
-                }
-            )
-        ) {
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(OLEDTheme.primaryText.opacity(0.9))
-        }
-        .toggleStyle(.switch)
-        .controlSize(.mini)
-        .tint(OLEDTheme.emerald)
-    }
 
     private func signalNodeCard<Content: View>(
         badge: String,
@@ -1134,26 +1745,6 @@ public struct SignalPathSheetView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .background(bg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-    }
-
-    private func metricBox(label: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label)
-                .font(.system(size: 9.5))
-                .foregroundStyle(OLEDTheme.secondaryText)
-                .lineLimit(1)
-            Text(value)
-                .font(.system(size: 12, weight: .bold, design: .monospaced))
-                .foregroundStyle(OLEDTheme.primaryText)
-                .lineLimit(1)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(8)
-        .background(OLEDTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(OLEDTheme.hairlineBorder, lineWidth: 1)
-        )
     }
 }
 
@@ -1304,4 +1895,325 @@ public extension View {
     func pwaSignalPathSheetPresentation() -> some View {
         modifier(PWASignalPathSheetModifier())
     }
+}
+
+// MARK: - Isolated High-Frequency Telemetry Cards (Zero ScrollView Tree Re-Diffing)
+
+private struct LiveRTACanvasHost: View {
+    let session: AMRSessionStore
+    let sampleRateHz: Int
+    let isAuthenticHiRes: Bool
+
+    var body: some View {
+        SpectralRTAView(
+            levels: session.rtaLevels,
+            sampleRateHz: sampleRateHz,
+            isAuthenticHiRes: isAuthenticHiRes,
+            isPlaying: session.playerStatus.isPlaying,
+            style: .instrument
+        )
+    }
+}
+
+private struct SignalPathSpectralVerifierSection: View {
+    let session: AMRSessionStore
+
+    var body: some View {
+        let sa = session.liveSpectralAnalysis ?? session.playerStatus.spectralAnalysis
+        let verdictKey = (sa?.verdict ?? "").lowercased()
+        let isPendingOrDisabled = sa == nil || verdictKey == "analyzing" || verdictKey == "disabled"
+        let isAuthentic = sa?.isAuthentic ?? false
+        let sampleRate = sa?.sampleRate ?? session.playerStatus.sourceSampleRate ?? 44100
+        let isHiResRate = sampleRate > 48000
+
+        let badgeText: String = {
+            if verdictKey == "disabled" {
+                return AMRLocalization.string("signal.spectral.badge_standby", en: "STANDBY", ru: "ОЖИДАНИЕ")
+            }
+            if isPendingOrDisabled {
+                return AMRLocalization.string("signal.spectral.badge_analyzing", en: "ANALYZING", ru: "АНАЛИЗ")
+            }
+            if isAuthentic {
+                return isHiResRate
+                    ? AMRLocalization.string("signal.spectral.badge_true", en: "TRUE HI-RES", ru: "TRUE HI-RES")
+                    : "LOSSLESS"
+            }
+            return AMRLocalization.string("signal.spectral.badge_check", en: "CHECK", ru: "ПРОВЕРКА")
+        }()
+        let badgeTint: Color = {
+            if isPendingOrDisabled { return OLEDTheme.cyanICE }
+            return isAuthentic ? OLEDTheme.emerald : OLEDTheme.amberWarn
+        }()
+        let fallbackVerdictTitle: String = {
+            if verdictKey == "disabled" {
+                return AMRLocalization.string("signal.spectral.standby_title", en: "Spectral Verifier Standby", ru: "Ожидание аудиопотока")
+            }
+            return AMRLocalization.string("signal.spectral.analyzing_title", en: "Analyzing Audio Spectrum…", ru: "Анализ спектра потока…")
+        }()
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(AMRLocalization.string("signal.spectral.header", en: "SPECTRAL VERIFIER • vDSP FFT", ru: "СПЕКТРАЛЬНЫЙ ВЕРИФИКАТОР • vDSP FFT"))
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(OLEDTheme.secondaryText)
+                    .singleLineNoWrap()
+                Spacer()
+                Text(badgeText)
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(badgeTint)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(badgeTint.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
+            }
+
+            Text(verbatim: (isPendingOrDisabled ? nil : sa?.verdictTitle) ?? fallbackVerdictTitle)
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(OLEDTheme.primaryText)
+
+            LiveRTACanvasHost(
+                session: session,
+                sampleRateHz: sampleRate,
+                isAuthenticHiRes: isAuthentic || isPendingOrDisabled
+            )
+
+            HStack(spacing: 6) {
+                telemetryMetricCell(
+                    label: AMRLocalization.string("signal.spectral.hf_band", en: "HF Band", ru: "Полоса ВЧ"),
+                    value: (!isPendingOrDisabled ? sa : nil).map {
+                        AMRLocalization.format("unit.khz", en: "%.1f kHz", ru: "%.1f кГц", $0.cutoffFrequencyHz / 1000.0)
+                    } ?? "—"
+                )
+                telemetryMetricCell(
+                    label: AMRLocalization.string("signal.spectral.ultrasonic", en: "Ultrasonic >22k", ru: "Ультразвук >22k"),
+                    value: (!isPendingOrDisabled ? sa : nil).map { String(format: "%.1f dBFS", $0.ultrasonicEnergyDb) } ?? "—"
+                )
+                telemetryMetricCell(
+                    label: AMRLocalization.string("signal.spectral.lsb", en: "LSB Depth", ru: "Разрядность LSB"),
+                    value: (!isPendingOrDisabled ? sa : nil).map {
+                        let base = AMRLocalization.format("unit.bit_depth", en: "%d-bit", ru: "%d-бит", $0.effectiveBitDepth)
+                        let paddedSuffix = AMRLocalization.string("signal.lsb_padded", en: "Padded", ru: "Доп. нули")
+                        return $0.isZeroPadded ? "\(base) (\(paddedSuffix))" : base
+                    } ?? "—"
+                )
+            }
+
+            if let desc = sa?.verdictDescription, !desc.isEmpty {
+                Text(verbatim: desc)
+                    .font(.caption2)
+                    .foregroundStyle(OLEDTheme.secondaryText)
+            }
+        }
+        .padding(14)
+        .background(OLEDTheme.surfaceCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(badgeTint.opacity(0.3), lineWidth: 1)
+        )
+    }
+}
+
+private struct SignalPathMasteringDynamicsSection: View {
+    let session: AMRSessionStore
+
+    var body: some View {
+        let sa = session.liveSpectralAnalysis ?? session.playerStatus.spectralAnalysis
+        let dr = sa?.ttDrScore
+        let phase = max(-1.0, min(1.0, sa?.phaseCorrelation ?? 0.72))
+        let phaseReadoutColor: Color = {
+            if phase < 0 { return OLEDTheme.crimsonLive }
+            if phase < 0.45 { return OLEDTheme.cyanICE }
+            return OLEDTheme.emerald
+        }()
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(AMRLocalization.string("signal.mastering.header", en: "MASTERING & DYNAMICS • EBU R128 / TT DR", ru: "МАСТЕРИНГ И ДИНАМИКА • EBU R128 / TT DR"))
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(OLEDTheme.secondaryText)
+                    .singleLineNoWrap()
+                Spacer()
+                Text(verbatim: dr.map { "DR\($0)" } ?? "DR--")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(OLEDTheme.emerald)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(OLEDTheme.emerald.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
+            }
+
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    telemetryMetricCell(
+                        label: AMRLocalization.string("signal.lufs.integrated", en: "Integrated", ru: "Интегральная"),
+                        value: sa?.integratedLufs.map { String(format: "%.1f LUFS", $0) } ?? "—"
+                    )
+                    telemetryMetricCell(
+                        label: AMRLocalization.string("signal.lufs.short_term", en: "Short-Term (3s)", ru: "Краткоср. (3 с)"),
+                        value: sa?.shortTermLufs.map { String(format: "%.1f LUFS", $0) } ?? "—"
+                    )
+                }
+                HStack(spacing: 6) {
+                    telemetryMetricCell(
+                        label: AMRLocalization.string("signal.lufs.true_peak", en: "True Peak (4x)", ru: "Истинный пик (4x)"),
+                        value: sa?.truePeakDbtp.map { String(format: "%.1f dBTP", $0) } ?? "—"
+                    )
+                    telemetryMetricCell(
+                        label: AMRLocalization.string("signal.mastering.lra", en: "LRA Range", ru: "Диапазон LRA"),
+                        value: sa?.loudnessRangeLu.map { String(format: "%.1f LU", $0) } ?? "—"
+                    )
+                }
+                HStack(spacing: 6) {
+                    telemetryMetricCell(
+                        label: AMRLocalization.string("signal.mastering.width", en: "Stereo Width", ru: "Ширина стерео"),
+                        value: sa.map { String(format: "%.0f%%", $0.stereoWidthPercent) } ?? "—"
+                    )
+                    telemetryMetricCell(
+                        label: AMRLocalization.string("signal.mastering.balance", en: "L/R Balance • ISP", ru: "Баланс L/R • ISP"),
+                        value: sa.map { String(format: "%+.1f dB • %d", $0.channelBalanceDb, $0.ispClipCount) } ?? "—"
+                    )
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text(AMRLocalization.string("signal.phase.title", en: "Stereo Phase Correlation", ru: "Фазовый коррелометр стереопанорамы"))
+                        .font(.caption2)
+                        .foregroundStyle(OLEDTheme.secondaryText)
+                    Spacer()
+                    Text(verbatim: String(format: "%+.2f", phase))
+                        .font(.caption.monospacedDigit().weight(.bold))
+                        .foregroundStyle(phaseReadoutColor)
+                }
+
+                PhaseCorrelationMeterBar(phase: phase)
+                    .frame(height: 10)
+
+                HStack {
+                    Text(AMRLocalization.string("signal.phase.anti", en: "-1.0 Out of Phase", ru: "-1.0 Противофаза"))
+                    Spacer()
+                    Text(AMRLocalization.string("signal.phase.stereo", en: "0.0 Stereo", ru: "0.0 Стерео"))
+                    Spacer()
+                    Text(AMRLocalization.string("signal.phase.mono", en: "+1.0 Mono", ru: "+1.0 Моно"))
+                }
+                .font(.system(size: 9, design: .monospaced))
+                .foregroundStyle(OLEDTheme.tertiaryText)
+            }
+            .padding(.top, 4)
+        }
+        .padding(14)
+        .background(OLEDTheme.surfaceCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(OLEDTheme.hairlineBorder, lineWidth: 1)
+        )
+    }
+}
+
+/// 1:1 Bipolar Stereo Phase Correlation Meter (`-1.0 ... 0.0 ... +1.0`) matching AMRMac's `#phase-meter-fill`.
+private struct PhaseCorrelationMeterBar: View {
+    let phase: Double
+
+    var body: some View {
+        let clamped = max(-1.0, min(1.0, phase))
+        Canvas(opaque: false, colorMode: .linear, rendersAsynchronously: true) { context, size in
+            let trackHeight: CGFloat = 8
+            let trackY = (size.height - trackHeight) * 0.5
+            let trackRect = CGRect(x: 0, y: trackY, width: size.width, height: trackHeight)
+            let trackPath = Path(roundedRect: trackRect, cornerRadius: trackHeight * 0.5)
+
+            // 1. Base track + subtle left-half out-of-phase zone
+            context.fill(trackPath, with: .color(Color(red: 25 / 255, green: 25 / 255, blue: 32 / 255)))
+
+            context.drawLayer { layer in
+                layer.clip(to: trackPath)
+                let negZoneRect = CGRect(x: 0, y: trackY, width: size.width * 0.5, height: trackHeight)
+                layer.fill(
+                    Path(negZoneRect),
+                    with: .linearGradient(
+                        Gradient(colors: [
+                            Color(red: 1.0, green: 69 / 255, blue: 58 / 255).opacity(0.18),
+                            Color(red: 1.0, green: 159 / 255, blue: 10 / 255).opacity(0.05)
+                        ]),
+                        startPoint: CGPoint(x: 0, y: trackY),
+                        endPoint: CGPoint(x: size.width * 0.5, y: trackY)
+                    )
+                )
+
+                // 2. Bipolar fill bar extending from 0.0 center (`50%`) to current phase
+                let centerX = size.width * 0.5
+                if clamped >= 0 {
+                    let fillWidth = max(2, centerX * CGFloat(clamped))
+                    let fillRect = CGRect(x: centerX, y: trackY, width: fillWidth, height: trackHeight)
+                    layer.fill(
+                        Path(roundedRect: fillRect, cornerRadius: trackHeight * 0.5),
+                        with: .linearGradient(
+                            Gradient(colors: [
+                                Color(red: 100 / 255, green: 210 / 255, blue: 1.0),
+                                Color(red: 48 / 255, green: 209 / 255, blue: 88 / 255)
+                            ]),
+                            startPoint: CGPoint(x: centerX, y: trackY),
+                            endPoint: CGPoint(x: centerX + fillWidth, y: trackY)
+                        )
+                    )
+                } else {
+                    let fillWidth = max(2, centerX * CGFloat(abs(clamped)))
+                    let fillRect = CGRect(x: centerX - fillWidth, y: trackY, width: fillWidth, height: trackHeight)
+                    layer.fill(
+                        Path(roundedRect: fillRect, cornerRadius: trackHeight * 0.5),
+                        with: .linearGradient(
+                            Gradient(colors: [
+                                Color(red: 1.0, green: 69 / 255, blue: 58 / 255),
+                                Color(red: 1.0, green: 159 / 255, blue: 10 / 255)
+                            ]),
+                            startPoint: CGPoint(x: centerX - fillWidth, y: trackY),
+                            endPoint: CGPoint(x: centerX, y: trackY)
+                        )
+                    )
+                }
+            }
+
+            context.stroke(trackPath, with: .color(Color(red: 39 / 255, green: 39 / 255, blue: 50 / 255)), lineWidth: 1)
+
+            // 3. Center `0.0` tick
+            let centerTick = CGRect(x: size.width * 0.5 - 0.75, y: trackY - 1, width: 1.5, height: trackHeight + 2)
+            context.fill(Path(centerTick), with: .color(Color.white.opacity(0.5)))
+
+            // 4. Luminous white indicator dot
+            let norm = CGFloat((clamped + 1.0) * 0.5)
+            let dotRadius: CGFloat = 4.2
+            let dotCenterX = max(dotRadius, min(size.width - dotRadius, size.width * norm))
+            let dotCenterY = size.height * 0.5
+            let glowRect = CGRect(x: dotCenterX - 6.5, y: dotCenterY - 6.5, width: 13, height: 13)
+            context.fill(
+                Path(ellipseIn: glowRect),
+                with: .radialGradient(
+                    Gradient(colors: [Color.white.opacity(0.55), .clear]),
+                    center: CGPoint(x: dotCenterX, y: dotCenterY),
+                    startRadius: 1,
+                    endRadius: 6.5
+                )
+            )
+            let dotRect = CGRect(x: dotCenterX - dotRadius, y: dotCenterY - dotRadius, width: dotRadius * 2, height: dotRadius * 2)
+            context.fill(Path(ellipseIn: dotRect), with: .color(.white))
+        }
+    }
+}
+
+private func telemetryMetricCell(label: String, value: String) -> some View {
+    VStack(alignment: .leading, spacing: 2) {
+        Text(label)
+            .font(.system(size: 9.5))
+            .foregroundStyle(OLEDTheme.secondaryText)
+            .lineLimit(1)
+        Text(value)
+            .font(.system(size: 12, weight: .bold, design: .monospaced))
+            .foregroundStyle(OLEDTheme.primaryText)
+            .lineLimit(1)
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(8)
+    .background(OLEDTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    .overlay(
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .stroke(OLEDTheme.hairlineBorder, lineWidth: 1)
+    )
 }

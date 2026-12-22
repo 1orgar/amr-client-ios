@@ -171,14 +171,23 @@ public actor HostProfileStore {
         var profiles = loadProfiles()
         var merged = incoming
 
+        let normalizeMDNS: (String?) -> String? = { raw in
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+                  !trimmed.isEmpty else {
+                return nil
+            }
+            return trimmed
+        }
+        let incomingMDNS = normalizeMDNS(incoming.mDNSHostname)
+        merged.mDNSHostname = incomingMDNS
+
         if let index = profiles.firstIndex(where: { existing in
             if existing.id == incoming.id { return true }
             if existing.port == incoming.port && existing.host.caseInsensitiveCompare(incoming.host) == .orderedSame {
                 return true
             }
-            if let mdns = existing.mDNSHostname,
-               let newMdns = incoming.mDNSHostname,
-               !mdns.isEmpty,
+            if let mdns = normalizeMDNS(existing.mDNSHostname),
+               let newMdns = incomingMDNS,
                mdns.caseInsensitiveCompare(newMdns) == .orderedSame {
                 return true
             }
@@ -186,11 +195,11 @@ public actor HostProfileStore {
         }) {
             let existing = profiles[index]
             merged.id = existing.id
-            if merged.resolvedIP == nil {
+            if merged.resolvedIP == nil, existing.host.caseInsensitiveCompare(incoming.host) == .orderedSame {
                 merged.resolvedIP = existing.resolvedIP
             }
             if merged.mDNSHostname == nil {
-                merged.mDNSHostname = existing.mDNSHostname
+                merged.mDNSHostname = normalizeMDNS(existing.mDNSHostname)
             }
             if merged.lastConnectedAt == nil {
                 merged.lastConnectedAt = existing.lastConnectedAt

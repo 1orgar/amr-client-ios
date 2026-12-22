@@ -1,8 +1,10 @@
 import CoreGraphics
-import CoreVideo
 import Foundation
 import ImageIO
+#if canImport(Vision) && canImport(CoreVideo) && !os(watchOS)
+import CoreVideo
 @preconcurrency import Vision
+#endif
 
 /// On-device Apple Vision AI (`VNGenerateAttentionBasedSaliencyImageRequest`) cover art analyzer.
 /// Extracts 4 distinct, OLED-tuned RGB colors weighted by neural attention saliency so dynamic
@@ -243,6 +245,7 @@ public actor AIArtworkPaletteExtractor {
         gridSize: Int,
         into grid: inout [Float]
     ) -> Bool {
+        #if canImport(Vision) && canImport(CoreVideo) && !os(watchOS)
         let request = VNGenerateAttentionBasedSaliencyImageRequest()
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
         do {
@@ -304,6 +307,9 @@ public actor AIArtworkPaletteExtractor {
         } catch {
             return false
         }
+        #else
+        return false
+        #endif
     }
 
     private nonisolated static func enhanceAmbientColor(r: Double, g: Double, b: Double) -> (Int, Int, Int) {

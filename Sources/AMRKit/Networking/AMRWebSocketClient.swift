@@ -9,7 +9,8 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
     private let eventContinuation: AsyncStream<AMRIncomingEvent>.Continuation
     private let httpClient: AMRHTTPClient
     private let delegateProxy = WebSocketSessionDelegateProxy()
-    private let session: URLSession
+    private var session: URLSession
+    private var isSessionInvalidated = false
 
     private var currentProfile: HostProfile?
     private var registrationInfo: AMRClientRegistrationInfo?
@@ -22,15 +23,28 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
     }
 
     private var socketTask: URLSessionWebSocketTask?
+    private var handshakeTimeoutTask: Task<Void, Never>?
     private var receiveTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var pathMonitor: NWPathMonitor?
 
     private var isManualDisconnect = false
+    private var isAwaitingRegistrationResponse = false
+    private var isSocketAuthorizedAndReady = false
+    private var lastInboundActivityAt: ContinuousClock.Instant? = nil
+    private var lastOpenSocketAt: ContinuousClock.Instant = .now - .seconds(10)
     private var reconnectAttempt = 0
     private var nextSequenceNumber: Int = 1
     private var lastAuthTimestamp: Date = .distantPast
+
+    private struct QueuedOutboundCommand {
+        let action: String
+        let params: [String: AnyCodable]
+        let enqueuedAt: ContinuousClock.Instant
+    }
+
+    private var pendingOutboundQueue: [QueuedOutboundCommand] = []
 
     private struct PendingWaiter {
         let id: String
@@ -42,7 +56,7 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
 
     private var pendingWaiters: [String: PendingWaiter] = [:]
 
-    public init(httpClient: AMRHTTPClient = AMRHTTPClient()) {
+    public init(httpClient: AMRHTTPClient = .shared) {
         self.httpClient = httpClient
         var continuation: AsyncStream<AMRIncomingEvent>.Continuation!
         self.events = AsyncStream<AMRIncomingEvent> { cont in
@@ -50,10 +64,7 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
         }
         self.eventContinuation = continuation
 
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 15
-        config.waitsForConnectivity = false
-        self.session = URLSession(configuration: config, delegate: delegateProxy, delegateQueue: nil)
+        self.session = Self.makeSession(delegate: delegateProxy)
         delegateProxy.bind(to: self)
 
         Task { [weak self] in
@@ -61,7 +72,30 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
         }
     }
 
+    private static func makeSession(delegate: URLSessionDelegate) -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        // Keep per-read timeout generous (300s) so `URLSessionWebSocketTask.receive()` never fails
+        // with `Operation timed out` during quiet idle intervals; handshake timeout is enforced separately.
+        config.timeoutIntervalForRequest = 300
+        config.networkServiceType = .responsiveData
+        config.waitsForConnectivity = false
+        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    }
+
     deinit {
+        handshakeTimeoutTask?.cancel()
+        heartbeatTask?.cancel()
+        receiveTask?.cancel()
+        reconnectTask?.cancel()
+        socketTask?.cancel(with: .normalClosure, reason: nil)
+        for (_, waiter) in pendingWaiters {
+            waiter.timeoutTask.cancel()
+            waiter.continuation.resume(throwing: CancellationError())
+        }
+        delegateProxy.bind(to: nil)
+        if !isSessionInvalidated {
+            session.invalidateAndCancel()
+        }
         pathMonitor?.cancel()
         eventContinuation.finish()
     }
@@ -70,7 +104,25 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
         currentProfile
     }
 
+    public var isImmediatelyReadyForCommands: Bool {
+        guard socketTask != nil,
+              isSocketAuthorizedAndReady,
+              let lastInboundActivityAt,
+              case .connected = connectionState else {
+            return false
+        }
+        // Keep above the 8s heartbeat ping interval so paused playback stays on the authenticated WebSocket
+        // (preserving External Amp TCP auto-wake & warm-up lifecycle) rather than falling back to stateless HTTP.
+        return (ContinuousClock.now - lastInboundActivityAt) < .seconds(14)
+    }
+
     public func connect(to profile: HostProfile, registration: AMRClientRegistrationInfo) async {
+        if isSessionInvalidated {
+            session = Self.makeSession(delegate: delegateProxy)
+            isSessionInvalidated = false
+            delegateProxy.bind(to: self)
+            startPathMonitor()
+        }
         isManualDisconnect = false
         currentProfile = profile
         registrationInfo = registration
@@ -82,14 +134,23 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
 
     public func disconnect() async {
         isManualDisconnect = true
+        isSocketAuthorizedAndReady = false
+        pendingOutboundQueue.removeAll()
         reconnectAttempt = 0
         reconnectTask?.cancel()
         reconnectTask = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
         teardownSocket(
             error: AMRTransportError.transportClosed(
                 AMRLocalization.string("transport.closed.by_user", en: "Disconnected by user", ru: "Отключено пользователем")
             )
         )
+        delegateProxy.bind(to: nil)
+        if !isSessionInvalidated {
+            session.invalidateAndCancel()
+            isSessionInvalidated = true
+        }
         currentProfile = nil
         connectionState = .disconnected
     }
@@ -103,14 +164,78 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
         await openSocket(for: profile)
     }
 
+    public func ensureHealthyConnectionOnWake() async {
+        guard !isManualDisconnect, let profile = currentProfile else { return }
+        switch connectionState {
+        case .reconnecting, .failed:
+            reconnectAttempt = 0
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            await openSocket(for: profile)
+        case .connected:
+            if let lastInboundActivityAt, (ContinuousClock.now - lastInboundActivityAt) < .milliseconds(800) {
+                return
+            }
+            do {
+                _ = try await requestDirect(action: "ping", params: [:], timeout: .milliseconds(450))
+                lastInboundActivityAt = .now
+            } catch {
+                guard !isManualDisconnect else { return }
+                reconnectAttempt = 0
+                reconnectTask?.cancel()
+                reconnectTask = nil
+                await openSocket(for: profile)
+            }
+        default:
+            break
+        }
+    }
+
     public func updateRegistration(_ registration: AMRClientRegistrationInfo) async {
         registrationInfo = registration
     }
 
     public func send(action: String, params: [String: AnyCodable]) async throws {
-        guard let socketTask else {
+        guard !isManualDisconnect, let profile = currentProfile else {
             throw AMRTransportError.notConnected
         }
+
+        if let socketTask, isSocketAuthorizedAndReady {
+            do {
+                try await sendOverActiveSocket(socketTask, action: action, params: params)
+                return
+            } catch {
+                guard !isManualDisconnect, currentProfile?.id == profile.id else {
+                    throw AMRTransportError.notConnected
+                }
+                // Half-open sleep zombie socket: buffer the command and reconnect in 0 ms!
+                enqueueOutboundCommand(action: action, params: params)
+                reconnectAttempt = 0
+                reconnectTask?.cancel()
+                reconnectTask = nil
+                await openSocket(for: profile)
+                return
+            }
+        }
+
+        // Socket is mid-connect/reconnect: buffer command like PWA `pendingPreOpenQueue` instead of dropping/erroring.
+        enqueueOutboundCommand(action: action, params: params)
+        switch connectionState {
+        case .reconnecting, .failed, .disconnected:
+            reconnectAttempt = 0
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            await openSocket(for: profile)
+        default:
+            break
+        }
+    }
+
+    private func sendOverActiveSocket(
+        _ socketTask: URLSessionWebSocketTask,
+        action: String,
+        params: [String: AnyCodable]
+    ) async throws {
         let seq = nextSequenceNumber
         nextSequenceNumber += 1
         var payload: [String: Any] = [
@@ -122,12 +247,72 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
         }
         let data = try JSONSerialization.data(withJSONObject: payload, options: [])
         guard let text = String(data: data, encoding: .utf8) else {
-            throw AMRTransportError.invalidResponse("Failed to encode JSON payload")
+            throw AMRTransportError.invalidResponse(
+                AMRLocalization.string("transport.err.json_encode", en: "Failed to encode command payload.", ru: "Не удалось закодировать команду.")
+            )
         }
         try await socketTask.send(.string(text))
     }
 
+    private func enqueueOutboundCommand(action: String, params: [String: AnyCodable]) {
+        let now = ContinuousClock.now
+        pendingOutboundQueue.removeAll { (now - $0.enqueuedAt) > .seconds(8) }
+        let lower = action.lowercased()
+        if lower == "set_volume" || lower == "seek" {
+            pendingOutboundQueue.removeAll { $0.action.lowercased() == lower }
+        } else if ["play", "pause", "play_pause", "next", "previous"].contains(lower) {
+            pendingOutboundQueue.removeAll {
+                ["play", "pause", "play_pause", "next", "previous"].contains($0.action.lowercased())
+            }
+        }
+        if pendingOutboundQueue.count >= 20 {
+            pendingOutboundQueue.removeFirst()
+        }
+        pendingOutboundQueue.append(QueuedOutboundCommand(action: action, params: params, enqueuedAt: now))
+    }
+
+    private func flushOutboundQueueIfReady() async {
+        guard let socketTask, isSocketAuthorizedAndReady, !pendingOutboundQueue.isEmpty else { return }
+        let now = ContinuousClock.now
+        let batch = pendingOutboundQueue.filter { (now - $0.enqueuedAt) <= .seconds(8) }
+        pendingOutboundQueue.removeAll()
+        for item in batch {
+            try? await sendOverActiveSocket(socketTask, action: item.action, params: item.params)
+        }
+    }
+
     public func request(
+        action: String,
+        params: [String: AnyCodable],
+        timeout: Duration
+    ) async throws -> AMRRPCEnvelope {
+        if action != "register_device" && action != "ping" && (!isSocketAuthorizedAndReady || socketTask == nil) {
+            if !isManualDisconnect, let profile = currentProfile {
+                switch connectionState {
+                case .reconnecting, .failed, .disconnected:
+                    reconnectAttempt = 0
+                    reconnectTask?.cancel()
+                    reconnectTask = nil
+                    await openSocket(for: profile)
+                default:
+                    break
+                }
+                let waitDeadline = ContinuousClock.now + .milliseconds(1600)
+                while !isSocketAuthorizedAndReady && ContinuousClock.now < waitDeadline && !isManualDisconnect {
+                    try await Task.sleep(for: .milliseconds(35))
+                }
+            }
+            if !isSocketAuthorizedAndReady {
+                if case .awaitingApproval = connectionState {
+                    throw AMRTransportError.unauthorized(nil)
+                }
+                throw AMRTransportError.notConnected
+            }
+        }
+        return try await requestDirect(action: action, params: params, timeout: timeout)
+    }
+
+    private func requestDirect(
         action: String,
         params: [String: AnyCodable],
         timeout: Duration
@@ -149,30 +334,42 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
         }
         let data = try JSONSerialization.data(withJSONObject: payload, options: [])
         guard let text = String(data: data, encoding: .utf8) else {
-            throw AMRTransportError.invalidResponse("Failed to encode JSON payload")
+            throw AMRTransportError.invalidResponse(
+                AMRLocalization.string("transport.err.json_encode", en: "Failed to encode command payload.", ru: "Не удалось закодировать команду.")
+            )
         }
 
-        return try await withCheckedThrowingContinuation { continuation in
-            let timeoutTask = Task { [weak self] in
-                try? await Task.sleep(for: timeout)
-                guard !Task.isCancelled else { return }
-                await self?.failPendingWaiter(id: requestId, error: AMRTransportError.timeout(action: action))
-            }
-
-            pendingWaiters[requestId] = PendingWaiter(
-                id: requestId,
-                sequence: seq,
-                action: action,
-                continuation: continuation,
-                timeoutTask: timeoutTask
-            )
-
-            Task { [weak self] in
-                do {
-                    try await socketTask.send(.string(text))
-                } catch {
-                    await self?.failPendingWaiter(id: requestId, error: error)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
                 }
+                let timeoutTask = Task { [weak self] in
+                    try? await Task.sleep(for: timeout)
+                    guard !Task.isCancelled else { return }
+                    await self?.failPendingWaiter(id: requestId, error: AMRTransportError.timeout(action: action))
+                }
+
+                pendingWaiters[requestId] = PendingWaiter(
+                    id: requestId,
+                    sequence: seq,
+                    action: action,
+                    continuation: continuation,
+                    timeoutTask: timeoutTask
+                )
+
+                Task { [weak self] in
+                    do {
+                        try await socketTask.send(.string(text))
+                    } catch {
+                        await self?.failPendingWaiter(id: requestId, error: error)
+                    }
+                }
+            }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.failPendingWaiter(id: requestId, error: CancellationError())
             }
         }
     }
@@ -214,12 +411,16 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
         guard !trimmed.isEmpty else { return nil }
         if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
             guard let url = URL(string: trimmed) else { return nil }
-            let isSameHost: Bool = {
+            let isSameOrigin: Bool = {
                 guard let profile = currentProfile else { return false }
-                return url.host?.caseInsensitiveCompare(profile.effectiveHost) == .orderedSame
+                let hostMatches = url.host?.caseInsensitiveCompare(profile.effectiveHost) == .orderedSame
                     || url.host?.caseInsensitiveCompare(profile.host) == .orderedSame
+                let expectedScheme = profile.isTLS ? "https" : "http"
+                let schemeMatches = url.scheme?.lowercased() == expectedScheme
+                let urlPort = url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80)
+                return hostMatches && schemeMatches && (urlPort == profile.port)
             }()
-            let headers = isSameHost
+            let headers = isSameOrigin
                 ? AMRHTTPClient.authHeaders(deviceId: registrationInfo?.deviceId, deviceSecret: registrationInfo?.deviceSecret)
                 : [:]
             return (url, headers)
@@ -239,8 +440,26 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
     // MARK: - Socket Lifecycle
 
     private func openSocket(for profile: HostProfile) async {
+        guard !isManualDisconnect, !isSessionInvalidated, currentProfile?.id == profile.id else { return }
+        // Coalesce simultaneous wake triggers (`NWPathMonitor` + `ensureHealthyConnectionOnWake` + `scenePhase`)
+        // so an already in-progress handshake to the same host isn't torn down mid-flight.
+        if socketTask != nil,
+           currentProfile?.id == profile.id,
+           (ContinuousClock.now - lastOpenSocketAt) < .milliseconds(350) {
+            switch connectionState {
+            case .connecting, .authenticating:
+                return
+            default:
+                break
+            }
+        }
+        lastOpenSocketAt = .now
         delegateProxy.bind(to: self)
-        teardownSocket(error: AMRTransportError.transportClosed("Reconnecting"))
+        teardownSocket(
+            error: AMRTransportError.transportClosed(
+                AMRLocalization.string("transport.closed.reconnecting", en: "Reconnecting…", ru: "Переподключение…")
+            )
+        )
 
         guard let wsURL = profile.webSocketURL else {
             connectionState = .failed(profile, message: AMRTransportError.invalidURL.localizedDescription)
@@ -249,7 +468,7 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
 
         connectionState = .connecting(profile)
         var request = URLRequest(url: wsURL)
-        request.timeoutInterval = 15
+        request.timeoutInterval = 300
         // Deliberately omit Origin header so native LAN clients connect cleanly to AMRMac.
 
         let task = session.webSocketTask(with: request)
@@ -257,10 +476,31 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
         task.maximumMessageSize = 32 * 1024 * 1024
         task.resume()
 
+        handshakeTimeoutTask?.cancel()
+        handshakeTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled, let self else { return }
+            await self.handleHandshakeTimeout(for: task)
+        }
+
         startReceiveLoop(for: task)
     }
 
+    private func handleHandshakeTimeout(for task: URLSessionWebSocketTask) {
+        guard socketTask === task, !isSocketAuthorizedAndReady else { return }
+        handleDisconnect(
+            reason: AMRLocalization.string(
+                "transport.closed.handshake_timeout",
+                en: "Connection timed out",
+                ru: "Превышено время ожидания подключения"
+            )
+        )
+    }
+
     private func teardownSocket(error: Error) {
+        isSocketAuthorizedAndReady = false
+        handshakeTimeoutTask?.cancel()
+        handshakeTimeoutTask = nil
         heartbeatTask?.cancel()
         heartbeatTask = nil
         receiveTask?.cancel()
@@ -275,10 +515,13 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
 
     fileprivate func handleWebSocketOpened(task: URLSessionWebSocketTask) async {
         guard socketTask === task, let profile = currentProfile, let registration = registrationInfo else { return }
+        handshakeTimeoutTask?.cancel()
+        handshakeTimeoutTask = nil
         reconnectAttempt = 0
+        lastInboundActivityAt = .now
         connectionState = .authenticating(profile)
         startHeartbeatLoop()
-        await performDeviceRegistration(profile: profile, registration: registration)
+        await performDeviceRegistration(task: task, profile: profile, registration: registration)
     }
 
     fileprivate func handleWebSocketClosed(
@@ -287,11 +530,21 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
         reason: Data?
     ) async {
         guard socketTask === task else { return }
-        let message = reason.flatMap { String(data: $0, encoding: .utf8) } ?? "Socket closed (\(closeCode.rawValue))"
+        let message = reason.flatMap { String(data: $0, encoding: .utf8) }
+            ?? AMRLocalization.format(
+                "transport.closed.code",
+                en: "Socket closed (%d)",
+                ru: "Сокет закрыт (%d)",
+                closeCode.rawValue
+            )
         handleDisconnect(reason: message)
     }
 
-    private func performDeviceRegistration(profile: HostProfile, registration: AMRClientRegistrationInfo) async {
+    private func performDeviceRegistration(
+        task: URLSessionWebSocketTask,
+        profile: HostProfile,
+        registration: AMRClientRegistrationInfo
+    ) async {
         var params: [String: AnyCodable] = [
             "device_id": .string(registration.deviceId),
             "device_name": .string(registration.deviceName),
@@ -305,8 +558,12 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
             params["device_secret"] = .string(secret)
         }
 
+        isAwaitingRegistrationResponse = true
+        defer { isAwaitingRegistrationResponse = false }
+
         do {
             let envelope = try await request(action: "register_device", params: params, timeout: .seconds(12))
+            guard socketTask === task, !isManualDisconnect else { return }
             if envelope.status == "error" {
                 let errText = envelope.error ?? AMRLocalization.string(
                     "auth.registration_rejected",
@@ -318,31 +575,39 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
                 return
             }
             let auth = try envelope.decode(ClientDeviceAuth.self)
+            let isSpoofRejected = !auth.authorized
+                && !auth.removed
+                && (auth.deviceSecret ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if isSpoofRejected {
+                eventContinuation.yield(.deviceRegistrationSpoofRejected(auth))
+                connectionState = .awaitingApproval(profile, auth: auth)
+                return
+            }
             await applyAuthRecord(auth, for: profile)
         } catch let decodingError as DecodingError {
-            if !isManualDisconnect {
-                teardownSocket(error: decodingError)
-                connectionState = .failed(profile, message: decodingError.localizedDescription)
-            }
+            guard socketTask === task, !isManualDisconnect else { return }
+            teardownSocket(error: decodingError)
+            connectionState = .failed(profile, message: decodingError.localizedDescription)
         } catch {
-            if !isManualDisconnect {
-                connectionState = .failed(profile, message: error.localizedDescription)
-                scheduleReconnect()
-            }
+            guard socketTask === task, !isManualDisconnect else { return }
+            connectionState = .failed(profile, message: error.localizedDescription)
+            scheduleReconnect()
         }
     }
 
     private func applyAuthRecord(_ auth: ClientDeviceAuth, for profile: HostProfile) async {
         eventContinuation.yield(.deviceAuthUpdated(auth))
         if auth.removed {
-            connectionState = .failed(
-                profile,
-                message: AMRLocalization.string(
-                    "auth.device_removed",
-                    en: "This device was removed from the Mac server.",
-                    ru: "Это устройство удалено из списка разрешённых на Mac."
-                )
+            isManualDisconnect = true
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            let removedMsg = AMRLocalization.string(
+                "auth.device_removed",
+                en: "This device was removed from the Mac server.",
+                ru: "Это устройство удалено из списка разрешённых на Mac."
             )
+            teardownSocket(error: AMRTransportError.unauthorized(removedMsg))
+            connectionState = .failed(profile, message: removedMsg)
             return
         }
         if let newSecret = auth.deviceSecret, !newSecret.isEmpty, let existing = registrationInfo {
@@ -356,8 +621,12 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
             )
         }
         if auth.authorized {
+            isSocketAuthorizedAndReady = true
+            lastInboundActivityAt = .now
             connectionState = .connected(profile)
+            await flushOutboundQueueIfReady()
         } else {
+            isSocketAuthorizedAndReady = false
             connectionState = .awaitingApproval(profile, auth: auth)
         }
     }
@@ -383,7 +652,7 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
         heartbeatTask?.cancel()
         heartbeatTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(15))
+                try? await Task.sleep(for: .seconds(8))
                 guard !Task.isCancelled, let self else { return }
                 await self.sendPingTick()
             }
@@ -391,14 +660,27 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
     }
 
     private func sendPingTick() async {
-        guard let socketTask else { return }
-        socketTask.sendPing { [weak self] error in
-            if let error {
-                Task { [weak self] in
-                    await self?.handleDisconnect(reason: error.localizedDescription)
-                }
+        guard let task = socketTask else { return }
+        task.sendPing { [weak self] error in
+            Task { [weak self] in
+                guard let self else { return }
+                await self.handlePingResult(error: error, from: task)
             }
         }
+    }
+
+    private func handlePingResult(error: Error?, from task: URLSessionWebSocketTask) {
+        // Ignore stale callbacks from cancelled sockets so a previous socket's cancellation never kills a new socket!
+        guard socketTask === task else { return }
+        if let error {
+            handleDisconnect(reason: error.localizedDescription)
+        } else {
+            recordInboundPong()
+        }
+    }
+
+    private func recordInboundPong() {
+        lastInboundActivityAt = .now
     }
 
     private func handleReceiveFailure(_ error: Error, from task: URLSessionWebSocketTask) async {
@@ -419,7 +701,9 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
         guard !isManualDisconnect, let profile = currentProfile else { return }
         reconnectTask?.cancel()
         reconnectAttempt += 1
-        let backoffSeconds = min(15.0, pow(2.0, Double(min(reconnectAttempt - 1, 4))))
+        let fastSchedule: [Double] = [0.08, 0.22, 0.50, 1.10, 2.20, 4.0, 8.0, 15.0]
+        let idx = min(max(0, reconnectAttempt - 1), fastSchedule.count - 1)
+        let backoffSeconds = fastSchedule[idx]
         let nextRetry = Date().addingTimeInterval(backoffSeconds)
         connectionState = .reconnecting(profile, attempt: reconnectAttempt, nextRetryAt: nextRetry)
 
@@ -437,20 +721,31 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
         self.pathMonitor = monitor
         monitor.pathUpdateHandler = { [weak self] path in
             guard path.status == .satisfied else { return }
+            let hasLANPath = path.usesInterfaceType(.wifi)
+                || path.usesInterfaceType(.wiredEthernet)
+                || path.usesInterfaceType(.loopback)
+                || path.usesInterfaceType(.other)
             Task { [weak self] in
-                await self?.handleNetworkReachableAgain()
+                await self?.handleNetworkReachableAgain(hasLANPath: hasLANPath)
             }
         }
         monitor.start(queue: DispatchQueue.global(qos: .utility))
     }
 
-    private func handleNetworkReachableAgain() async {
+    private func handleNetworkReachableAgain(hasLANPath: Bool) async {
         guard !isManualDisconnect, let profile = currentProfile else { return }
-        if case .reconnecting = connectionState {
+        // Avoid cellular-only false-positive reconnect storms when targeting a local mDNS / LAN host.
+        if !hasLANPath && !profile.isTLS {
+            return
+        }
+        switch connectionState {
+        case .reconnecting, .failed:
             reconnectAttempt = 0
             reconnectTask?.cancel()
             reconnectTask = nil
             await openSocket(for: profile)
+        default:
+            break
         }
     }
 
@@ -458,6 +753,7 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
 
     private func handleIncomingMessage(_ message: URLSessionWebSocketTask.Message, from task: URLSessionWebSocketTask) async {
         guard socketTask === task else { return }
+        lastInboundActivityAt = .now
 
         let data: Data
         switch message {
@@ -482,12 +778,19 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
 
         let payloadData: Data
         if let rawDataObj = jsonObject["data"] {
-            payloadData = (try? JSONSerialization.data(withJSONObject: rawDataObj, options: [])) ?? Data("{}".utf8)
+            if JSONSerialization.isValidJSONObject(rawDataObj) {
+                payloadData = (try? JSONSerialization.data(withJSONObject: rawDataObj, options: [])) ?? Data("{}".utf8)
+            } else if rawDataObj is NSNull {
+                payloadData = Data("{}".utf8)
+            } else {
+                payloadData = (try? JSONSerialization.data(withJSONObject: rawDataObj, options: [.fragmentsAllowed])) ?? Data("{}".utf8)
+            }
         } else {
             payloadData = data
         }
 
         // Complete pending RPC request if matched by explicit id or action fallback
+        var wasResolvedByWaiter = false
         if let action {
             let envelope = AMRRPCEnvelope(
                 action: action,
@@ -497,9 +800,22 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
                 dataJSON: payloadData,
                 error: errorMessage
             )
-            if resolvePendingWaiter(id: idString, action: action, envelope: envelope) {
-                // Continue dispatching important auth/status push events when needed
+            wasResolvedByWaiter = resolvePendingWaiter(id: idString, action: action, envelope: envelope)
+        }
+
+        // Never decode an error envelope into live state models (`register_device` is handled via `device_auth_status`).
+        if status == "error" && action != "register_device" {
+            if !wasResolvedByWaiter {
+                let errText = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !errText.isEmpty {
+                    eventContinuation.yield(.serverError(action: action ?? eventName ?? "rpc", message: errText))
+                }
             }
+            return
+        }
+        if status == "cancelled" {
+            eventContinuation.yield(.operationCancelled(action: action ?? eventName ?? ""))
+            return
         }
 
         // Broadcast / state-sync dispatch
@@ -513,6 +829,13 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
         case "device_auth_status", "get_device_status":
             if let auth = try? decoder.decode(ClientDeviceAuth.self, from: data),
                let profile = currentProfile {
+                if name == "device_auth_status",
+                   isAwaitingRegistrationResponse,
+                   !auth.authorized,
+                   !auth.removed,
+                   (auth.deviceSecret ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    break
+                }
                 await applyAuthRecord(auth, for: profile)
             }
         case "status_update", "status", "player_status", "player_state_changed":
@@ -563,6 +886,10 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
             if let devices = try? decoder.decode(AudioDevicesResponse.self, from: data) {
                 eventContinuation.yield(.audioDevicesUpdated(devices))
             }
+        case "signal_path_topology", "get_signal_path_topology", "set_signal_path_topology":
+            if let topology = try? decoder.decode(SignalPathTopologyConfig.self, from: data) {
+                eventContinuation.yield(.signalPathTopologyUpdated(topology))
+            }
         case "ai_curator_settings":
             if let ai = try? decoder.decode(AICuratorSettings.self, from: data) {
                 eventContinuation.yield(.aiCuratorUpdated(ai))
@@ -600,8 +927,23 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
                 eventContinuation.yield(.sonicBridgeResult(bridge))
             }
         case "toast", "notification":
-            if let message = fullObject["message"] as? String {
-                let title = fullObject["title"] as? String
+            let dataDict = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any]
+            let isRu = AMRLocalization.currentLanguage == .ru
+            let localizedMsg: String? = {
+                if isRu {
+                    return (dataDict?["message_ru"] as? String)
+                        ?? (dataDict?["message"] as? String)
+                        ?? (fullObject["message_ru"] as? String)
+                        ?? (fullObject["message"] as? String)
+                } else {
+                    return (dataDict?["message_en"] as? String)
+                        ?? (dataDict?["message"] as? String)
+                        ?? (fullObject["message_en"] as? String)
+                        ?? (fullObject["message"] as? String)
+                }
+            }()
+            if let message = localizedMsg?.trimmingCharacters(in: .whitespacesAndNewlines), !message.isEmpty {
+                let title = (dataDict?["title"] as? String) ?? (fullObject["title"] as? String)
                 eventContinuation.yield(.serverToast(title: title, message: message))
             }
         case "playlist_tracks":
@@ -620,6 +962,40 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
             if let qr = try? decoder.decode(ShareAccessQRPayload.self, from: data) {
                 eventContinuation.yield(.shareAccessQRUpdated(qr))
             }
+        case "software_update_status",
+             "get_software_update_status",
+             "check_for_updates",
+             "check_software_update",
+             "install_software_update",
+             "start_software_update":
+            if let swStatus = try? decoder.decode(ServerSoftwareUpdateStatus.self, from: data) {
+                eventContinuation.yield(.softwareUpdateStatusUpdated(swStatus))
+            }
+        case "set_stop_after_current", "toggle_stop_after_current", "stop_after_current":
+            if let dict = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any] {
+                if let enabled = (dict["stop_after_current"] as? Bool) ?? (dict["enabled"] as? Bool) {
+                    eventContinuation.yield(.stopAfterCurrentUpdated(enabled))
+                }
+            }
+        case "step_volume", "amp_step_volume":
+            if let dict = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any] {
+                let vol = (dict["volume"] as? NSNumber)?.intValue ?? (dict["amp_volume"] as? NSNumber)?.intValue
+                let muted = (dict["muted"] as? Bool) ?? (dict["amp_muted"] as? Bool)
+                if vol != nil || muted != nil {
+                    eventContinuation.yield(.ampVolumeUpdated(volume: vol, muted: muted))
+                }
+            }
+        case "set_amp_power", "toggle_amp_power":
+            if let dict = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any],
+               let powered = (dict["powered_on"] as? Bool) ?? (dict["amp_powered_on"] as? Bool) ?? (dict["on"] as? Bool) {
+                eventContinuation.yield(.ampPowerUpdated(poweredOn: powered))
+            }
+        case "normalization_policy":
+            if let dict = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any] {
+                let sc = dict["sound_check_enabled"] as? Bool
+                let lowVol = dict["low_volume_smart_norm_enabled"] as? Bool
+                eventContinuation.yield(.normalizationPolicyUpdated(soundCheckEnabled: sc, lowVolSmartNormEnabled: lowVol))
+            }
         case "", "pong", "ping", "register_device", "get_status", "music_app_lifecycle":
             break
         default:
@@ -632,7 +1008,7 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
             return direct
         }
         if let obj = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] {
-            for key in ["bands", "levels", "magnitudes", "rta"] {
+            for key in ["rta_bands", "bands", "levels", "magnitudes", "rta"] {
                 if let numbers = obj[key] as? [NSNumber] {
                     return numbers.map(\.doubleValue)
                 }

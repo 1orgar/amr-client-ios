@@ -9,9 +9,12 @@ public enum DSPEngineMode: String, CaseIterable, Codable, Sendable {
 
     public var displayName: String {
         switch self {
-        case .bitPerfectPassthrough: return "Bit-Perfect PCM"
-        case .sdmDoP: return "HQ SDM DoP (1-Bit DSD)"
-        case .hqNOSPCM: return "HQ NOS PCM (R2R)"
+        case .bitPerfectPassthrough:
+            return AMRLocalization.string("dsp.mode.passthrough", en: "Bit-Perfect PCM", ru: "Bit-Perfect PCM")
+        case .sdmDoP:
+            return AMRLocalization.string("dsp.mode.sdm_dop", en: "HQ SDM DoP (1-Bit DSD)", ru: "HQ SDM DoP (1-бит DSD)")
+        case .hqNOSPCM:
+            return AMRLocalization.string("dsp.mode.hq_nos", en: "HQ NOS PCM (R2R)", ru: "HQ NOS PCM (R2R)")
         }
     }
 }
@@ -19,7 +22,21 @@ public enum DSPEngineMode: String, CaseIterable, Codable, Sendable {
 public enum ClockGridPolicy: String, CaseIterable, Codable, Sendable {
     case adaptiveDualGrid = "adaptiveDualGrid"
     case strictSACD44k1 = "strictSACD44k1"
-    case hybrid48kPCM = "hybrid48kPCM"
+    case forceDualGridDoP = "forceDualGridDoP"
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? ""
+        switch raw {
+        case Self.strictSACD44k1.rawValue, "strict_sacd_44k1":
+            self = .strictSACD44k1
+        case Self.forceDualGridDoP.rawValue, "force_dual_grid_dop":
+            self = .forceDualGridDoP
+        default:
+            // Maps legacy `"hybrid48kPCM"` and unknown values safely to `.adaptiveDualGrid`
+            self = .adaptiveDualGrid
+        }
+    }
 }
 
 public enum OversamplerBackendKind: String, CaseIterable, Codable, Sendable {
@@ -35,6 +52,8 @@ public enum OversamplerPhaseMode: String, CaseIterable, Codable, Sendable {
 public enum NOSPCMDitherMode: String, CaseIterable, Codable, Sendable {
     case tpdf = "tpdf"
     case lns15 = "lns15"
+    case lns15R2R20 = "lns15_r2r20"
+    case ns9R2R20 = "ns9_r2r20"
 }
 
 public struct DSPPresetSummary: Codable, Sendable, Equatable, Identifiable {
@@ -352,9 +371,100 @@ public struct DSPSettingsState: Codable, Sendable, Equatable {
     public var maxDsdRate: Int
     public var activeOutputTransport: String
     public var usbDacName: String
+    public var configuredDsdRate: Int
+    public var oversamplerTaps: Int
+    public var activeTrellisOrder: Int
+    public var trellisBranches: Int
+    public var configuredTrellisBranches: Int
+    public var trellisGovernorActive: Bool
+    public var trellisTracebackDepth: Int
+    public var nosTargetBits: Int
+    public var zohCompensation: Bool
+    public var isUpnpNativeDsd: Bool
+    public var upnpDsdContainer: String
+    public var upnpDsdMime: String
+    public var isSdmLink: Bool
+    public var sdmLinkTransport: String
+    public var sdmLinkWireFormat: String
+    public var sdmLinkPort: Int
+    public var sdmLinkBufferPermille: Int
+    public var sdmLinkXrunCount: Int
+    public var sdmLinkRetransmitCount: Int
+    public var unselectedUsbDacName: String
+    public var hiresBridgeInstalled: Bool
+    public var hiresBridgeReady: Bool
     public var roomAcoustic: RoomAcousticState?
     public var lateNightDrc: LateNightDRCState?
     public var masteringRestoration: MasteringRestorationState?
+
+    /// True whenever the active network output supports 64-bit network DSP streaming
+    /// (`SDM-Link v1` Direct ALSA DMA or `UPnP / DLNA` Native DSD / HQ NOS).
+    public var isNetworkDspCapableTransport: Bool {
+        isUpnpNativeDsd || isSdmLink || activeOutputTransport.lowercased() == "upnp_native_dsd"
+    }
+
+    /// True only when the active network output streams true 1-bit Native DSD
+    /// (`DSD_U32_BE` / `DSD_U32_LE` on `SDM-Link` or `.dff` / `.dsf` on `UPnP`),
+    /// distinguishing Native DSD from `SDM-Link` DoP (`dop_s32_le`) and PCM (`s32_le`).
+    public var isTrueNativeDsdTransport: Bool {
+        let rawWire = (isSdmLink && !sdmLinkWireFormat.isEmpty ? sdmLinkWireFormat : upnpDsdContainer)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard isNetworkDspCapableTransport,
+              rawWire != "dop_s32_le",
+              rawWire != "s32_le",
+              rawWire != "s24_3le",
+              rawWire != "s16_le" else {
+            return false
+        }
+        if isSdmLink {
+            if !rawWire.isEmpty {
+                return rawWire.hasPrefix("dsd_") || isUpnpNativeDsd
+            }
+            return isUpnpNativeDsd
+        }
+        return isUpnpNativeDsd || activeOutputTransport.lowercased() == "upnp_native_dsd"
+    }
+
+    public var isUpnpNativeDsdTransport: Bool {
+        isNetworkDspCapableTransport
+    }
+
+    public var sdmLinkTransportLabel: String {
+        sdmLinkTransport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "tcp" ? "TCP" : "UDP-ISO"
+    }
+
+    public var effectiveSdmLinkWireLabel: String {
+        let raw = (!sdmLinkWireFormat.isEmpty ? sdmLinkWireFormat : upnpDsdContainer)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw.isEmpty ? "dsd_u32_be" : raw).uppercased()
+    }
+
+    /// True when the active output is a PCM-only network renderer (DLNA/BluOS) that cannot accept
+    /// local USB DoP or network DSD512/HQ NOS PCM streams.
+    public var isBlockedNetworkDevice: Bool {
+        let t = activeOutputTransport.lowercased()
+        let isNet = isDlnaActive || t == "dlna" || t == "bluos" || t == "dlna_pending"
+        return isNet && !isNetworkDspCapableTransport
+    }
+
+    /// True when a local USB DAC DSP mode (DSD DoP / HQ NOS PCM) is configured or active while
+    /// the AMR Hi-Res Bridge CoreAudio HAL virtual driver is not installed on the Mac.
+    public var needsHiResBridgeDriver: Bool {
+        let effective = (configuredMode.isEmpty ? mode : configuredMode).lowercased()
+        let wantsLocalDSP = (effective == "sdm_dop" || effective == "hq_nos_pcm")
+        return wantsLocalDSP && !isNetworkDspCapableTransport && !hiresBridgeInstalled
+    }
+
+    public var effectiveMaxDSDRate: Int {
+        if isNetworkDspCapableTransport {
+            if maxDsdRate > 0 {
+                return maxDsdRate
+            }
+            return isTrueNativeDsdTransport ? 512 : 0
+        }
+        return maxDsdRate
+    }
 
     enum CodingKeys: String, CodingKey {
         case activePresetId = "active_preset_id"
@@ -398,6 +508,28 @@ public struct DSPSettingsState: Codable, Sendable, Equatable {
         case maxDsdRate = "max_dsd_rate"
         case activeOutputTransport = "active_output_transport"
         case usbDacName = "usb_dac_name"
+        case configuredDsdRate = "configured_dsd_rate"
+        case oversamplerTaps = "oversampler_taps"
+        case activeTrellisOrder = "active_trellis_order"
+        case trellisBranches = "trellis_branches"
+        case configuredTrellisBranches = "configured_trellis_branches"
+        case trellisGovernorActive = "trellis_governor_active"
+        case trellisTracebackDepth = "trellis_traceback_depth"
+        case nosTargetBits = "nos_target_bits"
+        case zohCompensation = "zoh_compensation"
+        case isUpnpNativeDsd = "is_upnp_native_dsd"
+        case upnpDsdContainer = "upnp_dsd_container"
+        case upnpDsdMime = "upnp_dsd_mime"
+        case isSdmLink = "is_sdm_link"
+        case sdmLinkTransport = "sdm_link_transport"
+        case sdmLinkWireFormat = "sdm_link_wire_format"
+        case sdmLinkPort = "sdm_link_port"
+        case sdmLinkBufferPermille = "sdm_link_buffer_permille"
+        case sdmLinkXrunCount = "sdm_link_xrun_count"
+        case sdmLinkRetransmitCount = "sdm_link_retransmit_count"
+        case unselectedUsbDacName = "unselected_usb_dac_name"
+        case hiresBridgeInstalled = "hires_bridge_installed"
+        case hiresBridgeReady = "hires_bridge_ready"
         case roomAcoustic = "room_acoustic"
         case lateNightDrc = "late_night_drc"
         case masteringRestoration = "mastering_restoration"
@@ -405,20 +537,20 @@ public struct DSPSettingsState: Codable, Sendable, Equatable {
 
     public init(
         activePresetId: String = "builtin_passthrough",
-        activePresetName: String = "Bit-Perfect Passthrough",
-        activePresetSubtitle: String = "Direct bit-exact PCM transfer",
+        activePresetName: String = AMRLocalization.string("dsp.preset.passthrough_name", en: "Bit-Perfect Passthrough", ru: "Bit-Perfect Passthrough (Прямой тракт)"),
+        activePresetSubtitle: String = AMRLocalization.string("dsp.preset.passthrough_sub", en: "Direct bit-exact PCM transfer", ru: "Прямая побитовая передача PCM на ЦАП"),
         configuredPresetId: String = "builtin_passthrough",
         presets: [DSPPresetSummary] = [],
         mode: String = "passthrough",
         configuredMode: String = "passthrough",
         dsdRate: Int = 256,
         profile: String = "balanced",
-        clockPolicy: String = "strictSACD44k1",
+        clockPolicy: String = "adaptiveDualGrid",
         oversamplerBackend: String = "accelerateAMX",
         phaseMode: String = "linearPhase",
         trellisOrder: Int = 8,
         isiRegularizer: Bool = true,
-        headroomDb: Double = -3.5,
+        headroomDb: Double = -0.5,
         ispProtection: Bool = true,
         nosDitherMode: String = "lns15",
         hogMode: Bool = true,
@@ -445,6 +577,28 @@ public struct DSPSettingsState: Codable, Sendable, Equatable {
         maxDsdRate: Int = 0,
         activeOutputTransport: String = "unknown",
         usbDacName: String = "",
+        configuredDsdRate: Int = 256,
+        oversamplerTaps: Int = 65536,
+        activeTrellisOrder: Int = 8,
+        trellisBranches: Int = 16,
+        configuredTrellisBranches: Int = 16,
+        trellisGovernorActive: Bool = false,
+        trellisTracebackDepth: Int = 20,
+        nosTargetBits: Int = 24,
+        zohCompensation: Bool = true,
+        isUpnpNativeDsd: Bool = false,
+        upnpDsdContainer: String = "dff",
+        upnpDsdMime: String = "audio/x-dff",
+        isSdmLink: Bool = false,
+        sdmLinkTransport: String = "",
+        sdmLinkWireFormat: String = "",
+        sdmLinkPort: Int = 0,
+        sdmLinkBufferPermille: Int = 0,
+        sdmLinkXrunCount: Int = 0,
+        sdmLinkRetransmitCount: Int = 0,
+        unselectedUsbDacName: String = "",
+        hiresBridgeInstalled: Bool = true,
+        hiresBridgeReady: Bool = true,
         roomAcoustic: RoomAcousticState? = nil,
         lateNightDrc: LateNightDRCState? = nil,
         masteringRestoration: MasteringRestorationState? = nil
@@ -490,6 +644,28 @@ public struct DSPSettingsState: Codable, Sendable, Equatable {
         self.maxDsdRate = maxDsdRate
         self.activeOutputTransport = activeOutputTransport
         self.usbDacName = usbDacName
+        self.configuredDsdRate = configuredDsdRate
+        self.oversamplerTaps = oversamplerTaps
+        self.activeTrellisOrder = activeTrellisOrder
+        self.trellisBranches = trellisBranches
+        self.configuredTrellisBranches = configuredTrellisBranches
+        self.trellisGovernorActive = trellisGovernorActive
+        self.trellisTracebackDepth = trellisTracebackDepth
+        self.nosTargetBits = nosTargetBits
+        self.zohCompensation = zohCompensation
+        self.isUpnpNativeDsd = isUpnpNativeDsd
+        self.upnpDsdContainer = upnpDsdContainer
+        self.upnpDsdMime = upnpDsdMime
+        self.isSdmLink = isSdmLink
+        self.sdmLinkTransport = sdmLinkTransport
+        self.sdmLinkWireFormat = sdmLinkWireFormat
+        self.sdmLinkPort = sdmLinkPort
+        self.sdmLinkBufferPermille = sdmLinkBufferPermille
+        self.sdmLinkXrunCount = sdmLinkXrunCount
+        self.sdmLinkRetransmitCount = sdmLinkRetransmitCount
+        self.unselectedUsbDacName = unselectedUsbDacName
+        self.hiresBridgeInstalled = hiresBridgeInstalled
+        self.hiresBridgeReady = hiresBridgeReady
         self.roomAcoustic = roomAcoustic
         self.lateNightDrc = lateNightDrc
         self.masteringRestoration = masteringRestoration
@@ -498,22 +674,27 @@ public struct DSPSettingsState: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.activePresetId = try container.decodeIfPresent(String.self, forKey: .activePresetId) ?? "builtin_passthrough"
-        self.activePresetName = try container.decodeIfPresent(String.self, forKey: .activePresetName) ?? "Bit-Perfect Passthrough"
+        self.activePresetName = try container.decodeIfPresent(String.self, forKey: .activePresetName)
+            ?? AMRLocalization.string("dsp.preset.passthrough_name", en: "Bit-Perfect Passthrough", ru: "Bit-Perfect Passthrough (Прямой тракт)")
         self.activePresetSubtitle = try container.decodeIfPresent(String.self, forKey: .activePresetSubtitle) ?? ""
         self.configuredPresetId = try container.decodeIfPresent(String.self, forKey: .configuredPresetId) ?? self.activePresetId
-        self.presets = try container.decodeIfPresent([DSPPresetSummary].self, forKey: .presets) ?? []
+        self.presets = (try? container.decodeIfPresent([DSPPresetSummary].self, forKey: .presets)) ?? []
         self.mode = try container.decodeIfPresent(String.self, forKey: .mode) ?? "passthrough"
         self.configuredMode = try container.decodeIfPresent(String.self, forKey: .configuredMode) ?? self.mode
-        self.dsdRate = try container.decodeIfPresent(Int.self, forKey: .dsdRate) ?? 256
+        let decodedDsdRate = try container.decodeIfPresent(Int.self, forKey: .dsdRate) ?? 256
+        self.dsdRate = decodedDsdRate
         self.profile = try container.decodeIfPresent(String.self, forKey: .profile) ?? "balanced"
-        self.clockPolicy = try container.decodeIfPresent(String.self, forKey: .clockPolicy) ?? "strictSACD44k1"
-        self.oversamplerBackend = try container.decodeIfPresent(String.self, forKey: .oversamplerBackend) ?? "accelerateAMX"
+        self.clockPolicy = try container.decodeIfPresent(String.self, forKey: .clockPolicy) ?? "adaptiveDualGrid"
+        let decodedBackend = try container.decodeIfPresent(String.self, forKey: .oversamplerBackend) ?? "accelerateAMX"
+        self.oversamplerBackend = decodedBackend
         self.phaseMode = try container.decodeIfPresent(String.self, forKey: .phaseMode) ?? "linearPhase"
-        self.trellisOrder = try container.decodeIfPresent(Int.self, forKey: .trellisOrder) ?? 8
+        let decodedTrellisOrder = try container.decodeIfPresent(Int.self, forKey: .trellisOrder) ?? 8
+        self.trellisOrder = decodedTrellisOrder
         self.isiRegularizer = try container.decodeIfPresent(Bool.self, forKey: .isiRegularizer) ?? true
-        self.headroomDb = try container.decodeIfPresent(Double.self, forKey: .headroomDb) ?? -3.5
+        self.headroomDb = container.decodeFlexibleDoubleIfPresent(forKey: .headroomDb) ?? -0.5
         self.ispProtection = try container.decodeIfPresent(Bool.self, forKey: .ispProtection) ?? true
-        self.nosDitherMode = try container.decodeIfPresent(String.self, forKey: .nosDitherMode) ?? "lns15"
+        let decodedNosDither = try container.decodeIfPresent(String.self, forKey: .nosDitherMode) ?? "lns15"
+        self.nosDitherMode = decodedNosDither
         self.hogMode = try container.decodeIfPresent(Bool.self, forKey: .hogMode) ?? true
         self.chunkDurationMs = try container.decodeIfPresent(Int.self, forKey: .chunkDurationMs) ?? 40
         self.maxNosPcmRate = try container.decodeIfPresent(Int.self, forKey: .maxNosPcmRate) ?? 768_000
@@ -536,11 +717,52 @@ public struct DSPSettingsState: Codable, Sendable, Equatable {
         self.supportsNosPcm = try container.decodeIfPresent(Bool.self, forKey: .supportsNosPcm) ?? false
         self.supportsDsdDop = try container.decodeIfPresent(Bool.self, forKey: .supportsDsdDop) ?? false
         self.maxDsdRate = try container.decodeIfPresent(Int.self, forKey: .maxDsdRate) ?? 0
-        self.activeOutputTransport = try container.decodeIfPresent(String.self, forKey: .activeOutputTransport) ?? "unknown"
+        let decodedTransport = try container.decodeIfPresent(String.self, forKey: .activeOutputTransport) ?? "unknown"
+        self.activeOutputTransport = decodedTransport
         self.usbDacName = try container.decodeIfPresent(String.self, forKey: .usbDacName) ?? ""
-        self.roomAcoustic = try container.decodeIfPresent(RoomAcousticState.self, forKey: .roomAcoustic)
-        self.lateNightDrc = try container.decodeIfPresent(LateNightDRCState.self, forKey: .lateNightDrc)
-        self.masteringRestoration = try container.decodeIfPresent(MasteringRestorationState.self, forKey: .masteringRestoration)
+        self.configuredDsdRate = try container.decodeIfPresent(Int.self, forKey: .configuredDsdRate) ?? decodedDsdRate
+        self.oversamplerTaps = try container.decodeIfPresent(Int.self, forKey: .oversamplerTaps)
+            ?? (decodedBackend == "metalOverlapSave" ? 262_144 : 65_536)
+        let decodedActiveOrder = try container.decodeIfPresent(Int.self, forKey: .activeTrellisOrder) ?? decodedTrellisOrder
+        self.activeTrellisOrder = decodedActiveOrder
+        let defaultBranches: (Int) -> Int = { order in
+            switch order {
+            case 1: return 4
+            case 4: return 8
+            case 8: return 16
+            case 16: return 32
+            default: return max(4, order * 2)
+            }
+        }
+        self.trellisBranches = try container.decodeIfPresent(Int.self, forKey: .trellisBranches) ?? defaultBranches(decodedActiveOrder)
+        self.configuredTrellisBranches = try container.decodeIfPresent(Int.self, forKey: .configuredTrellisBranches) ?? defaultBranches(decodedTrellisOrder)
+        self.trellisGovernorActive = try container.decodeIfPresent(Bool.self, forKey: .trellisGovernorActive) ?? false
+        self.trellisTracebackDepth = try container.decodeIfPresent(Int.self, forKey: .trellisTracebackDepth) ?? (decodedActiveOrder == 1 ? 0 : 20)
+        self.nosTargetBits = try container.decodeIfPresent(Int.self, forKey: .nosTargetBits)
+            ?? (decodedNosDither.contains("r2r20") ? 20 : 24)
+        self.zohCompensation = try container.decodeIfPresent(Bool.self, forKey: .zohCompensation) ?? true
+        let decodedIsSdmLink = container.decodeFlexibleBoolIfPresent(forKey: .isSdmLink) ?? false
+        self.isSdmLink = decodedIsSdmLink
+        self.sdmLinkTransport = try container.decodeIfPresent(String.self, forKey: .sdmLinkTransport) ?? ""
+        self.sdmLinkWireFormat = try container.decodeIfPresent(String.self, forKey: .sdmLinkWireFormat) ?? ""
+        self.sdmLinkPort = container.decodeFlexibleIntIfPresent(forKey: .sdmLinkPort) ?? 0
+        self.sdmLinkBufferPermille = container.decodeFlexibleIntIfPresent(forKey: .sdmLinkBufferPermille) ?? 0
+        self.sdmLinkXrunCount = container.decodeFlexibleIntIfPresent(forKey: .sdmLinkXrunCount) ?? 0
+        self.sdmLinkRetransmitCount = container.decodeFlexibleIntIfPresent(forKey: .sdmLinkRetransmitCount) ?? 0
+        self.upnpDsdContainer = try container.decodeIfPresent(String.self, forKey: .upnpDsdContainer)
+            ?? (decodedIsSdmLink && !self.sdmLinkWireFormat.isEmpty ? self.sdmLinkWireFormat : "dff")
+        self.upnpDsdMime = try container.decodeIfPresent(String.self, forKey: .upnpDsdMime)
+            ?? (decodedIsSdmLink ? "audio/x-sdmlink" : "audio/x-dff")
+        let wireLower = (!self.sdmLinkWireFormat.isEmpty ? self.sdmLinkWireFormat : self.upnpDsdContainer).lowercased()
+        let isNonNativeWire = wireLower == "dop_s32_le" || wireLower == "s32_le" || wireLower == "s24_3le" || wireLower == "s16_le"
+        self.isUpnpNativeDsd = container.decodeFlexibleBoolIfPresent(forKey: .isUpnpNativeDsd)
+            ?? (decodedTransport.lowercased() == "upnp_native_dsd" && !decodedIsSdmLink && !isNonNativeWire)
+        self.unselectedUsbDacName = try container.decodeIfPresent(String.self, forKey: .unselectedUsbDacName) ?? ""
+        self.hiresBridgeInstalled = try container.decodeIfPresent(Bool.self, forKey: .hiresBridgeInstalled) ?? true
+        self.hiresBridgeReady = try container.decodeIfPresent(Bool.self, forKey: .hiresBridgeReady) ?? self.hiresBridgeInstalled
+        self.roomAcoustic = try? container.decodeIfPresent(RoomAcousticState.self, forKey: .roomAcoustic)
+        self.lateNightDrc = try? container.decodeIfPresent(LateNightDRCState.self, forKey: .lateNightDrc)
+        self.masteringRestoration = try? container.decodeIfPresent(MasteringRestorationState.self, forKey: .masteringRestoration)
     }
 }
 

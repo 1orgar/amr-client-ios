@@ -66,8 +66,9 @@ public struct AMRAnimatedPlaqueSpec: Equatable, Sendable {
             || lowerArt.contains("coverdiscovery")
             || lowerArt.contains("stations/discovery")
         ) {
-            let cleanTitle = title.isEmpty ? AMRLocalization.string("plaque.discovery", en: "DISCOVERY STATION", ru: "СТАНЦИЯ ОТКРЫТИЙ") : title.uppercased()
-            return AMRAnimatedPlaqueSpec(variant: .discoveryStation, primaryTitle: cleanTitle, categorySubtitle: "DISCOVERY STATION")
+            let cleanTitle = AMRLocalization.string("plaque.discovery", en: "DISCOVERY STATION", ru: "СТАНЦИЯ ОТКРЫТИЙ")
+            let catSub = AMRLocalization.string("plaque.sub.discovery", en: "DISCOVERY STATION", ru: "СТАНЦИЯ ОТКРЫТИЙ")
+            return AMRAnimatedPlaqueSpec(variant: .discoveryStation, primaryTitle: cleanTitle, categorySubtitle: catSub)
         }
 
         // 2. Personal Station
@@ -81,8 +82,9 @@ public struct AMRAnimatedPlaqueSpec: Equatable, Sendable {
             || lowerArt.contains("coverpersonal")
             || lowerArt.contains("stations/personal")
         ) {
-            let cleanTitle = title.isEmpty ? AMRLocalization.string("plaque.personal", en: "MY STATION", ru: "МОЯ СТАНЦИЯ") : title.uppercased()
-            return AMRAnimatedPlaqueSpec(variant: .personalStation, primaryTitle: cleanTitle, categorySubtitle: "PERSONAL STATION")
+            let cleanTitle = AMRLocalization.string("plaque.personal", en: "MY STATION", ru: "МОЯ СТАНЦИЯ")
+            let catSub = AMRLocalization.string("plaque.sub.personal", en: "PERSONAL STATION", ru: "ПЕРСОНАЛЬНАЯ СТАНЦИЯ")
+            return AMRAnimatedPlaqueSpec(variant: .personalStation, primaryTitle: cleanTitle, categorySubtitle: catSub)
         }
 
         // 3. Favorites Mix
@@ -92,7 +94,9 @@ public struct AMRAnimatedPlaqueSpec: Equatable, Sendable {
             || lowerTitle.contains("your essentials")
             || lowerTitle.contains("избранн")
             || lowerId == "favorites_mix" {
-            return AMRAnimatedPlaqueSpec(variant: .favoritesMix, primaryTitle: title.uppercased(), categorySubtitle: "FAVORITES MIX")
+            let cleanTitle = AMRLocalization.string("plaque.favorites", en: "FAVORITES MIX", ru: "В МОЁМ ВКУСЕ")
+            let catSub = AMRLocalization.string("plaque.sub.favorites", en: "FAVORITES MIX", ru: "ПЕРСОНАЛЬНЫЙ МИКС")
+            return AMRAnimatedPlaqueSpec(variant: .favoritesMix, primaryTitle: cleanTitle, categorySubtitle: catSub)
         }
 
         // 4. Heavy Rotation Mix
@@ -100,7 +104,9 @@ public struct AMRAnimatedPlaqueSpec: Equatable, Sendable {
             || lowerTitle.contains("heavy rotation")
             || lowerId == "heavy_rotation_mix"
             || lowerArt.contains("coverheavyrotation") {
-            return AMRAnimatedPlaqueSpec(variant: .heavyRotationMix, primaryTitle: title.uppercased(), categorySubtitle: "HEAVY ROTATION MIX")
+            let cleanTitle = AMRLocalization.string("plaque.heavy_rotation", en: "HEAVY ROTATION", ru: "НА ПОВТОРЕ")
+            let catSub = AMRLocalization.string("plaque.sub.heavy_rotation", en: "HEAVY ROTATION MIX", ru: "ЧАСТО СЛУШАЕМОЕ")
+            return AMRAnimatedPlaqueSpec(variant: .heavyRotationMix, primaryTitle: cleanTitle, categorySubtitle: catSub)
         }
 
         // 5. New Music Mix
@@ -108,7 +114,9 @@ public struct AMRAnimatedPlaqueSpec: Equatable, Sendable {
             || lowerTitle.contains("new music mix")
             || lowerTitle.contains("микс новинок")
             || lowerId == "new_music_mix" {
-            return AMRAnimatedPlaqueSpec(variant: .newMusicMix, primaryTitle: title.uppercased(), categorySubtitle: "NEW MUSIC MIX")
+            let cleanTitle = AMRLocalization.string("plaque.new_music", en: "NEW MUSIC MIX", ru: "НОВИНКИ ДЛЯ ВАС")
+            let catSub = AMRLocalization.string("plaque.sub.new_music", en: "NEW MUSIC MIX", ru: "МИКС НОВИНОК")
+            return AMRAnimatedPlaqueSpec(variant: .newMusicMix, primaryTitle: cleanTitle, categorySubtitle: catSub)
         }
 
         // 6. Chill Mix
@@ -118,7 +126,9 @@ public struct AMRAnimatedPlaqueSpec: Equatable, Sendable {
             || lowerTitle.contains("pure chill")
             || lowerId == "chill_mix"
             || lowerArt.contains("coverchill") {
-            return AMRAnimatedPlaqueSpec(variant: .chillMix, primaryTitle: title.uppercased(), categorySubtitle: "CHILL MIX")
+            let cleanTitle = AMRLocalization.string("plaque.chill", en: "CHILL MIX", ru: "ЧИЛЛ-МИКС")
+            let catSub = AMRLocalization.string("plaque.sub.chill", en: "CHILL MIX", ru: "ДЛЯ ОТДЫХА")
+            return AMRAnimatedPlaqueSpec(variant: .chillMix, primaryTitle: cleanTitle, categorySubtitle: catSub)
         }
 
         // 7. Get Up! Mix
@@ -127,14 +137,18 @@ public struct AMRAnimatedPlaqueSpec: Equatable, Sendable {
             || lowerTitle.contains("get up")
             || lowerTitle.contains("pure workout")
             || lowerId == "get_up_mix" {
-            return AMRAnimatedPlaqueSpec(variant: .getUpMix, primaryTitle: title.uppercased(), categorySubtitle: "GET UP! MIX")
+            let cleanTitle = AMRLocalization.string("plaque.get_up", en: "GET UP! MIX", ru: "ДРАЙВ-МИКС")
+            let catSub = AMRLocalization.string("plaque.sub.get_up", en: "GET UP! MIX", ru: "ЗАРЯД ЭНЕРГИИ")
+            return AMRAnimatedPlaqueSpec(variant: .getUpMix, primaryTitle: cleanTitle, categorySubtitle: catSub)
         }
 
         // 8. Friends Mix
         if lowerTitle.contains("друзей")
             || lowerTitle.contains("friends mix")
             || lowerId == "friends_mix" {
-            return AMRAnimatedPlaqueSpec(variant: .friendsMix, primaryTitle: title.uppercased(), categorySubtitle: "FRIENDS MIX")
+            let cleanTitle = AMRLocalization.string("plaque.friends", en: "FRIENDS MIX", ru: "МИКС ДРУЗЕЙ")
+            let catSub = AMRLocalization.string("plaque.sub.friends", en: "FRIENDS MIX", ru: "СЛУШАЮТ ДРУЗЬЯ")
+            return AMRAnimatedPlaqueSpec(variant: .friendsMix, primaryTitle: cleanTitle, categorySubtitle: catSub)
         }
 
         // 9. Artist Station (only when server didn't attach an HTTP artist photo)
@@ -149,7 +163,9 @@ public struct AMRAnimatedPlaqueSpec: Equatable, Sendable {
                 .replacingOccurrences(of: " и другие подобные артисты", with: "", options: .caseInsensitive)
                 .replacingOccurrences(of: " & similar artists", with: "", options: .caseInsensitive)
                 .uppercased()
-            return AMRAnimatedPlaqueSpec(variant: .artistStation, primaryTitle: cleaned, categorySubtitle: "ARTIST STATION")
+            let fallbackTitle = cleaned.isEmpty ? AMRLocalization.string("plaque.artist_radio", en: "RADIO", ru: "РАДИО") : cleaned
+            let catSub = AMRLocalization.string("plaque.sub.artist_station", en: "ARTIST STATION", ru: "РАДИО АРТИСТА")
+            return AMRAnimatedPlaqueSpec(variant: .artistStation, primaryTitle: fallbackTitle, categorySubtitle: catSub)
         }
 
         // 10. Genre / Live Station Fallback (when station has no remote HTTP cover)
@@ -162,28 +178,28 @@ public struct AMRAnimatedPlaqueSpec: Equatable, Sendable {
             let catSub: String
             if lowerTitle.contains("electronic") || lowerTitle.contains("dance") || lowerTitle.contains("электрон") {
                 theme = .electronic
-                catSub = "CLUB & FESTIVAL BANGERS"
+                catSub = AMRLocalization.string("plaque.sub.electronic", en: "CLUB & FESTIVAL BANGERS", ru: "ЭЛЕКТРОНИКА И КЛУБНЫЙ РИТМ")
             } else if lowerTitle.contains("apple music 1") {
                 theme = .appleMusic1
-                catSub = "LIVE GLOBAL RADIO"
+                catSub = AMRLocalization.string("plaque.sub.am1", en: "LIVE GLOBAL RADIO", ru: "ПРЯМОЙ ЭФИР")
             } else if lowerTitle.contains("hits") || lowerTitle.contains("хит") {
                 theme = .hits
-                catSub = "ESSENTIAL HITS"
+                catSub = AMRLocalization.string("plaque.sub.hits", en: "ESSENTIAL HITS", ru: "ГЛАВНЫЕ ХИТЫ")
             } else if lowerTitle.contains("country") || lowerTitle.contains("кантри") {
                 theme = .country
-                catSub = "MODERN COUNTRY"
+                catSub = AMRLocalization.string("plaque.sub.country", en: "MODERN COUNTRY", ru: "СОВРЕМЕННОЕ КАНТРИ")
             } else if lowerTitle.contains("pop") || lowerTitle.contains("поп") {
                 theme = .pop
-                catSub = "POP ANTHEMS"
+                catSub = AMRLocalization.string("plaque.sub.pop", en: "POP ANTHEMS", ru: "ПОП-ХИТЫ")
             } else if lowerTitle.contains("house") || lowerTitle.contains("хаус") {
                 theme = .deepHouse
-                catSub = "DEEP ATMOSPHERIC GROOVE"
+                catSub = AMRLocalization.string("plaque.sub.house", en: "DEEP ATMOSPHERIC GROOVE", ru: "ГЛУБОКИЙ АТМОСФЕРНЫЙ ГРУВ")
             } else if lowerTitle.contains("rock") || lowerTitle.contains("рок") {
                 theme = .rock
-                catSub = "ROCK LEGENDS"
+                catSub = AMRLocalization.string("plaque.sub.rock", en: "ROCK LEGENDS", ru: "ЛЕГЕНДЫ РОКА")
             } else {
                 theme = .defaultRadio
-                catSub = "APPLE MUSIC RADIO"
+                catSub = AMRLocalization.string("plaque.sub.radio", en: "APPLE MUSIC RADIO", ru: "РАДИО APPLE MUSIC")
             }
             return AMRAnimatedPlaqueSpec(variant: .genreStation(theme), primaryTitle: title.uppercased(), categorySubtitle: catSub)
         }
@@ -196,6 +212,7 @@ public struct AMRAnimatedPlaqueSpec: Equatable, Sendable {
 public struct PlaqueOrArtworkView: View {
     public let spec: AMRAnimatedPlaqueSpec?
     public let artworkPath: String?
+    public var trackSignature: String? = nil
     public let transport: (any AMRTransportProtocol)?
     public var cornerRadius: CGFloat = 12
     public var fallbackSymbol: String = "music.note"
@@ -204,6 +221,7 @@ public struct PlaqueOrArtworkView: View {
     public init(
         spec: AMRAnimatedPlaqueSpec?,
         artworkPath: String?,
+        trackSignature: String? = nil,
         transport: (any AMRTransportProtocol)?,
         cornerRadius: CGFloat = 12,
         fallbackSymbol: String = "music.note",
@@ -211,6 +229,7 @@ public struct PlaqueOrArtworkView: View {
     ) {
         self.spec = spec
         self.artworkPath = artworkPath
+        self.trackSignature = trackSignature
         self.transport = transport
         self.cornerRadius = cornerRadius
         self.fallbackSymbol = fallbackSymbol
@@ -229,7 +248,8 @@ public struct PlaqueOrArtworkView: View {
                 artworkPath: artworkPath,
                 transport: transport,
                 cornerRadius: cornerRadius,
-                fallbackSymbol: fallbackSymbol
+                fallbackSymbol: fallbackSymbol,
+                trackSignature: trackSignature
             )
         }
     }
@@ -237,6 +257,7 @@ public struct PlaqueOrArtworkView: View {
 
 public struct AnimatedPlaqueView: View {
     @Environment(\.amrIsTabVisible) private var isTabVisible
+    @State private var isOnScreen = false
     public let spec: AMRAnimatedPlaqueSpec
     public var cornerRadius: CGFloat = 12
     public var showTypography: Bool = true
@@ -252,51 +273,53 @@ public struct AnimatedPlaqueView: View {
             let side = max(60, min(geo.size.width, geo.size.height))
             let scale = side / 500.0
 
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isTabVisible)) { context in
-                let t = context.date.timeIntervalSinceReferenceDate
-                ZStack {
-                    backgroundGradient(at: t)
+            ZStack {
+                TimelineView(.animation(minimumInterval: 1.0 / 15.0, paused: !isTabVisible || !isOnScreen)) { context in
+                    let t = context.date.timeIntervalSinceReferenceDate
+                    ZStack {
+                        backgroundGradient(at: t)
+                        ambientOrb(side: side, at: t)
+                        vectorMotif(scale: scale, at: t)
+                            .offset(y: showTypography ? -15 * scale : 0)
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .drawingGroup()
+                }
 
-                    ambientOrb(side: side, at: t)
+                if showTypography {
+                    VStack(spacing: 0) {
+                        Text(verbatim: "APPLE MUSIC")
+                            .font(.system(size: max(6.5, 10.5 * scale), weight: .bold))
+                            .tracking(1.5 * scale)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14 * scale)
+                            .padding(.vertical, 5 * scale)
+                            .background(Color.black.opacity(0.34), in: Capsule())
+                            .padding(.top, 42 * scale)
 
-                    vectorMotif(scale: scale, at: t)
-                        .offset(y: showTypography ? -15 * scale : 0)
+                        Spacer(minLength: 4)
 
-                    if showTypography {
-                        VStack(spacing: 0) {
-                            Text("APPLE MUSIC")
-                                .font(.system(size: max(6.5, 10.5 * scale), weight: .bold))
-                                .tracking(1.5 * scale)
+                        VStack(spacing: 4 * scale) {
+                            Text(spec.primaryTitle)
+                                .font(.system(size: max(9.5, 25 * scale), weight: .semibold))
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 14 * scale)
-                                .padding(.vertical, 5 * scale)
-                                .background(Color.black.opacity(0.34), in: Capsule())
-                                .padding(.top, 42 * scale)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.68)
+                                .padding(.horizontal, 26 * scale)
 
-                            Spacer(minLength: 4)
-
-                            VStack(spacing: 4 * scale) {
-                                Text(spec.primaryTitle)
-                                    .font(.system(size: max(9.5, 25 * scale), weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.68)
-                                    .padding(.horizontal, 26 * scale)
-
-                                Text(spec.categorySubtitle)
-                                    .font(.system(size: max(6.5, 11.5 * scale), weight: .semibold))
-                                    .tracking(2.0 * scale)
-                                    .foregroundStyle(subtitleAccentColor)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.7)
-                                    .padding(.horizontal, 22 * scale)
-                            }
-                            .padding(.bottom, 34 * scale)
+                            Text(spec.categorySubtitle)
+                                .font(.system(size: max(6.5, 11.5 * scale), weight: .semibold))
+                                .tracking(2.0 * scale)
+                                .foregroundStyle(subtitleAccentColor)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.7)
+                                .padding(.horizontal, 22 * scale)
                         }
+                        .padding(.bottom, 34 * scale)
                     }
                 }
-                .frame(width: geo.size.width, height: geo.size.height)
             }
+            .frame(width: geo.size.width, height: geo.size.height)
         }
         .aspectRatio(1, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
@@ -304,6 +327,8 @@ public struct AnimatedPlaqueView: View {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .stroke(Color.white.opacity(0.10), lineWidth: 1)
         )
+        .onAppear { isOnScreen = true }
+        .onDisappear { isOnScreen = false }
     }
 
     // MARK: - Palette & Gradients

@@ -19,9 +19,11 @@ public struct TVModeView: View {
     @State private var localVolumeDraft: Double = 0
     @State private var isDraggingScrubber = false
     @State private var localScrubDraft: Double = 0
+    @GestureState private var isScrubTouchActive = false
+    @GestureState private var isVolumeTouchActive = false
     @State private var isCuratingVibe = false
     @State private var isLoadingBooklet = false
-    @State private var showHistoryTracks = false
+    @State private var isReorderingTVQueue = false
     @State private var aiPoolRotation = 0
     @State private var tvToast: String?
     @State private var showTVLibraryConfigSheet = false
@@ -80,15 +82,61 @@ public struct TVModeView: View {
         return nil
     }
 
-    private var resolvedUpcomingTracks: [TrackInfo] {
+    private var upcomingOffsetInStore: Int {
+        let base: [TrackInfo]
         if !session.queue.upcomingTracks.isEmpty {
-            return session.queue.upcomingTracks
+            base = session.queue.upcomingTracks
+        } else {
+            let idx = session.queue.currentIndex
+            guard idx + 1 < session.queue.tracks.count else { return 0 }
+            base = Array(session.queue.tracks[(idx + 1)...])
         }
-        let idx = session.queue.currentIndex
-        if idx + 1 < session.queue.tracks.count {
-            return Array(session.queue.tracks[(idx + 1)...])
+        if let cur = resolvedCurrentTrack,
+           let first = base.first,
+           first.name == cur.name && first.artist == cur.artist {
+            return 1
         }
-        return []
+        return 0
+    }
+
+    private var resolvedUpcomingTracks: [TrackInfo] {
+        var upcoming: [TrackInfo]
+        if !session.queue.upcomingTracks.isEmpty {
+            upcoming = session.queue.upcomingTracks
+        } else {
+            let idx = session.queue.currentIndex
+            if idx + 1 < session.queue.tracks.count {
+                upcoming = Array(session.queue.tracks[(idx + 1)...])
+            } else {
+                return []
+            }
+        }
+        if upcomingOffsetInStore == 1 && !upcoming.isEmpty {
+            upcoming.removeFirst()
+        }
+        return upcoming
+    }
+
+    private var isStageCoveredOrInactive: Bool {
+        activeDrawer != nil
+            || showSignalPath
+            || presentedBooklet != nil
+            || showTrackActions
+            || showTVLibraryConfigSheet
+            || !session.isSceneForeground
+    }
+
+    fileprivate static func isVisibleStandbyPlaylistName(_ rawName: String) -> Bool {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
+        let hiddenInternalNames: Set<String> = [
+            "amr queue", "очередь amr",
+            "amr buffer", "буфер amr",
+            "amr temp", "amr staging",
+            "music", "музыка", "library", "медиатека"
+        ]
+        return !hiddenInternalNames.contains(lower)
     }
 
     private var upcomingQueueCount: Int {
@@ -109,20 +157,12 @@ public struct TVModeView: View {
             OLEDTheme.pureBlack.ignoresSafeArea()
             AmbientBackdropView(ambientRGB: session.ambientRGB, style: .tvAtmospheric)
 
-            // Bottom subtle translucent 32-band RTA spectrometer backdrop
-            VStack {
-                Spacer()
-                SpectralRTAView(
-                    levels: session.rtaLevels,
-                    sampleRateHz: session.playerStatus.sourceSampleRate ?? Int(session.playerStatus.audioDeviceSampleRate ?? 192000),
-                    isAuthenticHiRes: session.playerStatus.spectralAnalysis?.isAuthentic ?? true,
-                    style: .standbyBackdrop
-                )
-                .frame(height: isCompactMobileLandscape ? 110 : 195)
-                .opacity(0.68)
-                .allowsHitTesting(false)
-            }
-            .ignoresSafeArea()
+            // Bottom subtle translucent 32-band RTA spectrometer backdrop (isolated so rtaLevels never re-renders TVModeView)
+            LiveStandbyRTABackdropView(
+                session: session,
+                isCompactMobileLandscape: isCompactMobileLandscape,
+                isPaused: isStageCoveredOrInactive
+            )
 
             if isCompactMobileLandscape {
                 compactMobileLandscapeStage
@@ -160,16 +200,19 @@ public struct TVModeView: View {
         .statusBarHidden(true)
         .amrKeepScreenAwake(when: shouldKeepScreenAwake)
         .amrObserveSpectralRTA(session: session)
+        .amrModalToastOverlay(session: session)
         .sheet(isPresented: $showSignalPath) {
             SignalPathSheetView(session: session)
                 .pwaSignalPathSheetPresentation()
         }
         .sheet(item: $presentedBooklet) { booklet in
             BookletSheetView(booklet: booklet, transport: session.currentTransport, session: session)
+                .environment(\.openInlineBooklet, nil)
         }
         .sheet(isPresented: $showTrackActions) {
             if let track = session.playerStatus.track {
                 TrackActionsSheetView(session: session, track: track)
+                    .environment(\.openInlineBooklet, nil)
             }
         }
         .sheet(isPresented: $showTVLibraryConfigSheet) {
@@ -224,20 +267,21 @@ public struct TVModeView: View {
                 Color.clear
                     .frame(width: artSide, height: 1)
 
-                standbyBadgesRow
+                standbyBadgesRow(compact: false)
                     .frame(maxWidth: 780, alignment: .leading)
             }
 
             HStack(alignment: .center, spacing: colGap) {
                 ZStack {
                     ArtworkImageView(
-                        artworkPath: session.playerStatus.track?.artworkUrl,
+                        artworkPath: session.playerStatus.track?.resolvedArtworkPath,
                         transport: session.currentTransport,
                         cornerRadius: 26,
-                        fallbackSymbol: "hifispeaker.fill"
+                        fallbackSymbol: "hifispeaker.fill",
+                        trackSignature: session.playerStatus.track?.canonicalTrackSignature
                     )
 
-                    if let motionURL = session.currentMotionArtworkURL {
+                    if !isStageCoveredOrInactive, let motionURL = session.currentMotionArtworkURL {
                         MotionArtworkOverlayView(
                             videoURL: motionURL,
                             headers: session.currentMotionArtworkHeaders,
@@ -256,7 +300,7 @@ public struct TVModeView: View {
 
                 VStack(alignment: .leading, spacing: 0) {
                     VStack(alignment: .leading, spacing: 5) {
-                        Text(session.playerStatus.track?.name ?? AMRLocalization.string("player.idle", en: "Not Playing", ru: "Не играет"))
+                        Text(session.playerStatus.track?.name ?? AMRLocalization.string("player.not_playing", en: "Not Playing", ru: "Не исполняется"))
                             .font(.system(size: titleSize, weight: .bold))
                             .tracking(-0.7)
                             .foregroundStyle(.white)
@@ -300,17 +344,18 @@ public struct TVModeView: View {
         let artSide = min(max(220, containerSize.height * 0.36), max(220, containerSize.width * 0.72))
 
         return VStack(spacing: 20) {
-            standbyBadgesRow
+            standbyBadgesRow(compact: false)
 
             ZStack {
                 ArtworkImageView(
-                    artworkPath: session.playerStatus.track?.artworkUrl,
+                    artworkPath: session.playerStatus.track?.resolvedArtworkPath,
                     transport: session.currentTransport,
                     cornerRadius: 20,
-                    fallbackSymbol: "hifispeaker.fill"
+                    fallbackSymbol: "hifispeaker.fill",
+                    trackSignature: session.playerStatus.track?.canonicalTrackSignature
                 )
 
-                if let motionURL = session.currentMotionArtworkURL {
+                if !isStageCoveredOrInactive, let motionURL = session.currentMotionArtworkURL {
                     MotionArtworkOverlayView(
                         videoURL: motionURL,
                         headers: session.currentMotionArtworkHeaders,
@@ -327,7 +372,7 @@ public struct TVModeView: View {
             .shadow(color: .black.opacity(0.75), radius: 28, y: 14)
 
             VStack(spacing: 5) {
-                Text(session.playerStatus.track?.name ?? AMRLocalization.string("player.idle", en: "Not Playing", ru: "Не играет"))
+                Text(session.playerStatus.track?.name ?? AMRLocalization.string("player.not_playing", en: "Not Playing", ru: "Не исполняется"))
                     .font(.system(size: 28, weight: .bold))
                     .foregroundStyle(.white)
                     .lineLimit(2)
@@ -381,34 +426,9 @@ public struct TVModeView: View {
             Spacer()
 
             HStack(spacing: 10) {
-                if let wled = session.wledSettings, wled.enabled {
-                    Menu {
-                        ForEach(["vu", "spectrum", "ambilight", "pulse", "solid", "off"], id: \.self) { m in
-                            Button {
-                                HapticsManager.selection()
-                                Task { await session.updateWLEDSettings(mode: m) }
-                            } label: {
-                                if wled.mode == m {
-                                    Label("WLED: \(m.uppercased())", systemImage: "checkmark")
-                                } else {
-                                    Text("WLED: \(m.uppercased())")
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(wled.idleSleeping ? OLEDTheme.amberWarn : OLEDTheme.brandPink)
-                                .frame(width: 7, height: 7)
-                            Text("WLED")
-                                .font(.system(size: 12, weight: .bold))
-                        }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .frame(height: 38)
-                        .background(Color(red: 26 / 255, green: 26 / 255, blue: 36 / 255).opacity(0.86), in: Capsule())
-                        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
-                    }
+                if let wled = session.wledSettings, wled.enabled,
+                   (session.isDemoMode || (session.deviceAuth?.allowLibraryModification ?? true)) {
+                    standbyWLEDMenuPill(wled: wled, compact: false)
                 }
 
                 if session.isAICuratorEnabled {
@@ -452,16 +472,35 @@ public struct TVModeView: View {
                 }
 
                 if let onClose {
-                    standbyCircleButton(icon: "xmark", size: 40) {
+                    standbyCircleButton(
+                        icon: "xmark",
+                        size: 40,
+                        accessibilityLabel: AMRLocalization.string("common.close", en: "Close", ru: "Закрыть")
+                    ) {
                         onClose()
                     }
                 } else if let onExpandToFullTV {
-                    standbyCircleButton(icon: "arrow.up.left.and.arrow.down.right", size: 40) {
+                    standbyCircleButton(
+                        icon: "arrow.up.left.and.arrow.down.right",
+                        size: 40,
+                        accessibilityLabel: AMRLocalization.string("tv.standby", en: "StandBy TV", ru: "ТВ-режим StandBy")
+                    ) {
                         onExpandToFullTV()
                     }
                 }
             }
         }
+    }
+
+    private func standbyWLEDMenuPill(wled: WLEDSettings, compact: Bool) -> some View {
+        WLEDModeMenuButton(
+            normalizedMode: wled.normalizedMode,
+            idleSleeping: wled.idleSleeping,
+            style: .standbyPill(compact: compact)
+        ) { chosenMode in
+            Task { await session.updateWLEDSettings(mode: chosenMode) }
+        }
+        .equatable()
     }
 
     private func standbyAIPillButton(action: @escaping () -> Void) -> some View {
@@ -470,7 +509,7 @@ public struct TVModeView: View {
                 Image(systemName: "sparkles")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(OLEDTheme.violetDSP)
-                Text(AMRLocalization.string("tv.ai", en: "AI Mood", ru: "ИИ Подбор"))
+                Text(AMRLocalization.string("tv.ai", en: "AI Mood", ru: "ИИ-подбор"))
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(.white)
             }
@@ -496,74 +535,111 @@ public struct TVModeView: View {
 
     // MARK: - Signal Path, Spectral & DR Badges Row
 
-    private var standbyBadgesRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+    @ViewBuilder
+    private func standbyBadgesRow(compact: Bool = false) -> some View {
+        if compact {
+            ViewThatFits(in: .horizontal) {
+                standbyBadgesHStack(compact: true, conciseVerdict: false, allowScaleDown: false)
+                standbyBadgesHStack(compact: true, conciseVerdict: true, allowScaleDown: true)
+            }
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                standbyBadgesHStack(compact: false, conciseVerdict: false, allowScaleDown: false)
+            }
+        }
+    }
+
+    private func standbyBadgesHStack(
+        compact: Bool,
+        conciseVerdict: Bool,
+        allowScaleDown: Bool
+    ) -> some View {
+        let pillHeight: CGFloat = compact ? 28 : 30
+        let hPad: CGFloat = compact ? 10 : 12
+        let fontSize: CGFloat = compact ? 10.5 : 11.5
+        let minScale: CGFloat = allowScaleDown ? 0.80 : 1.0
+
+        return HStack(spacing: compact ? 6 : 8) {
+            Button {
+                HapticsManager.tap()
+                showSignalPath = true
+            } label: {
+                let accent = isBitPerfect ? OLEDTheme.emerald : OLEDTheme.amberWarn
+                HStack(spacing: compact ? 5 : 7) {
+                    Image(systemName: "cpu")
+                        .font(.system(size: compact ? 11 : 12, weight: .bold))
+                        .foregroundStyle(accent)
+                    Text(
+                        (isBitPerfect ? "BIT-PERFECT · " : "DSP · ")
+                        + session.playerStatus.shortQualityPill.uppercased()
+                    )
+                    .font(.system(size: fontSize, weight: .bold))
+                    .tracking(compact ? 0.45 : 0.75)
+                    .lineLimit(1)
+                    .minimumScaleFactor(minScale)
+                }
+                .foregroundStyle(Color(red: 255 / 255, green: 214 / 255, blue: 10 / 255))
+                .padding(.horizontal, hPad)
+                .frame(height: pillHeight)
+                .background(Color(red: 255 / 255, green: 214 / 255, blue: 10 / 255).opacity(0.14), in: Capsule())
+                .overlay(
+                    Capsule().stroke(Color(red: 255 / 255, green: 214 / 255, blue: 10 / 255).opacity(0.40), lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .fixedSize(horizontal: !allowScaleDown, vertical: false)
+
+            if let sa = session.liveSpectralAnalysis ?? session.playerStatus.spectralAnalysis, sa.isEnabled {
+                let isPendingVerdict = sa.verdict == "analyzing" || sa.verdict == "disabled"
+                let pillColor: Color = isPendingVerdict ? OLEDTheme.secondaryText : (sa.isAuthentic ? OLEDTheme.emerald : OLEDTheme.amberWarn)
+                let resolvedVerdictText: String = {
+                    guard conciseVerdict else {
+                        return sa.verdictTitle.uppercased()
+                    }
+                    if sa.isAuthentic {
+                        return sa.sampleRate > 48000 ? "TRUE HI-RES" : "TRUE LOSSLESS"
+                    }
+                    return sa.verdictTitle.uppercased()
+                }()
                 Button {
                     HapticsManager.tap()
                     showSignalPath = true
                 } label: {
-                    let accent = isBitPerfect ? OLEDTheme.emerald : OLEDTheme.amberWarn
-                    HStack(spacing: 7) {
-                        Image(systemName: "cpu")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(accent)
-                        Text(
-                            (isBitPerfect ? "BIT-PERFECT · " : "DSP · ")
-                            + session.playerStatus.shortQualityPill.uppercased()
-                        )
-                        .font(.system(size: 11.5, weight: .bold))
-                        .tracking(0.75)
-                        .lineLimit(1)
+                    HStack(spacing: compact ? 5 : 6) {
+                        Image(systemName: "waveform")
+                            .font(.system(size: compact ? 10.5 : 11, weight: .bold))
+                        Text(resolvedVerdictText)
+                            .font(.system(size: compact ? 10.5 : 11, weight: .bold))
+                            .tracking(compact ? 0.35 : 0.6)
+                            .lineLimit(1)
+                            .minimumScaleFactor(minScale)
                     }
-                    .foregroundStyle(Color(red: 255 / 255, green: 214 / 255, blue: 10 / 255))
-                    .padding(.horizontal, 12)
-                    .frame(height: 30)
-                    .background(Color(red: 255 / 255, green: 214 / 255, blue: 10 / 255).opacity(0.14), in: Capsule())
-                    .overlay(
-                        Capsule().stroke(Color(red: 255 / 255, green: 214 / 255, blue: 10 / 255).opacity(0.40), lineWidth: 1)
-                    )
+                    .foregroundStyle(pillColor)
+                    .padding(.horizontal, compact ? 9 : 11)
+                    .frame(height: pillHeight)
+                    .background(pillColor.opacity(0.14), in: Capsule())
+                    .overlay(Capsule().stroke(pillColor.opacity(0.38), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
+                .fixedSize(horizontal: !allowScaleDown, vertical: false)
 
-                if let sa = session.playerStatus.spectralAnalysis, sa.isEnabled {
-                    let pillColor: Color = sa.isAuthentic ? OLEDTheme.emerald : OLEDTheme.amberWarn
+                if let dr = sa.ttDrScore {
+                    let drColor: Color = dr >= 12 ? OLEDTheme.emerald : (dr >= 8 ? Color(red: 255 / 255, green: 214 / 255, blue: 10 / 255) : OLEDTheme.crimsonLive)
                     Button {
                         HapticsManager.tap()
                         showSignalPath = true
                     } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "waveform")
-                                .font(.system(size: 11, weight: .bold))
-                            Text(sa.verdictTitle.uppercased())
-                                .font(.system(size: 11, weight: .bold))
-                                .tracking(0.6)
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(pillColor)
-                        .padding(.horizontal, 11)
-                        .frame(height: 30)
-                        .background(pillColor.opacity(0.14), in: Capsule())
-                        .overlay(Capsule().stroke(pillColor.opacity(0.38), lineWidth: 1))
+                        Text(verbatim: "DR\(dr)")
+                            .font(.system(size: fontSize, weight: .bold, design: .monospaced))
+                            .foregroundStyle(drColor)
+                            .lineLimit(1)
+                            .padding(.horizontal, compact ? 8 : 10)
+                            .frame(height: pillHeight)
+                            .background(drColor.opacity(0.14), in: Capsule())
+                            .overlay(Capsule().stroke(drColor.opacity(0.36), lineWidth: 1))
                     }
                     .buttonStyle(.plain)
-
-                    if let dr = sa.ttDrScore {
-                        let drColor: Color = dr >= 12 ? OLEDTheme.emerald : (dr >= 8 ? Color(red: 255 / 255, green: 214 / 255, blue: 10 / 255) : OLEDTheme.crimsonLive)
-                        Button {
-                            HapticsManager.tap()
-                            showSignalPath = true
-                        } label: {
-                            Text(verbatim: "DR\(dr)")
-                                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                                .foregroundStyle(drColor)
-                                .padding(.horizontal, 10)
-                                .frame(height: 30)
-                                .background(drColor.opacity(0.14), in: Capsule())
-                                .overlay(Capsule().stroke(drColor.opacity(0.36), lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
-                    }
+                    .fixedSize(horizontal: true, vertical: false)
                 }
             }
         }
@@ -573,15 +649,16 @@ public struct TVModeView: View {
 
     private var compactMobileLandscapeStage: some View {
         GeometryReader { geo in
-            let artSize = min(max(185, geo.size.height * 0.66), max(185, min(255, geo.size.width * 0.34)))
+            let artSize = min(max(185, geo.size.height * 0.66), max(185, min(250, geo.size.width * 0.33)))
             let showsVol = session.playerStatus.isVolumeControlAvailable
 
-            HStack(spacing: 24) {
+            HStack(spacing: 22) {
                 ArtworkImageView(
-                    artworkPath: session.playerStatus.track?.artworkUrl,
+                    artworkPath: session.playerStatus.track?.resolvedArtworkPath,
                     transport: session.currentTransport,
                     cornerRadius: 18,
-                    fallbackSymbol: "hifispeaker.fill"
+                    fallbackSymbol: "hifispeaker.fill",
+                    trackSignature: session.playerStatus.track?.canonicalTrackSignature
                 )
                 .frame(width: artSize, height: artSize)
                 .overlay(
@@ -591,13 +668,16 @@ public struct TVModeView: View {
                 .shadow(color: .black.opacity(0.75), radius: 22, y: 12)
 
                 VStack(alignment: .leading, spacing: showsVol ? 6 : 10) {
-                    standbyBadgesRow
+                    standbyBadgesRow(compact: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(session.playerStatus.track?.name ?? AMRLocalization.string("player.idle", en: "Not Playing", ru: "Не играет"))
-                            .font(.system(size: 22, weight: .bold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
+                        AMRPingPongMarqueeTitle(
+                            text: session.playerStatus.track?.name ?? AMRLocalization.string("player.not_playing", en: "Not Playing", ru: "Не исполняется"),
+                            fontSize: 22,
+                            height: 28,
+                            isActive: !isStageCoveredOrInactive
+                        )
                         Text(
                             [session.playerStatus.track?.artist, session.playerStatus.track?.album]
                                 .compactMap { $0 }
@@ -623,9 +703,10 @@ public struct TVModeView: View {
                         standbyVolumeBar(compact: true)
                     }
                 }
-                .frame(maxWidth: 520, minHeight: artSize, maxHeight: max(artSize, 275), alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: artSize, maxHeight: max(artSize, 275), alignment: .leading)
             }
-            .padding(.horizontal, 24)
+            .frame(maxWidth: 820)
+            .padding(.horizontal, 16)
             .padding(.vertical, 14)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -634,7 +715,7 @@ public struct TVModeView: View {
     // MARK: - Scrubber, Transport & Volume Controls
 
     private func standbyScrubber(height: CGFloat) -> some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !session.playerStatus.isPlaying || isDraggingScrubber)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !session.playerStatus.isPlaying || isDraggingScrubber || isStageCoveredOrInactive)) { context in
             let duration = max(1.0, session.scrubberClock.duration)
             let livePos = isDraggingScrubber ? localScrubDraft : session.scrubberClock.position(at: context.date)
             let clamped = min(max(0, livePos), duration)
@@ -670,6 +751,9 @@ public struct TVModeView: View {
                     .contentShape(Rectangle())
                     .gesture(
                         DragGesture(minimumDistance: 0)
+                            .updating($isScrubTouchActive) { _, state, _ in
+                                state = true
+                            }
                             .onChanged { value in
                                 if !isDraggingScrubber {
                                     isDraggingScrubber = true
@@ -686,11 +770,20 @@ public struct TVModeView: View {
                                 Task { await session.commitScrub(to: target) }
                             }
                     )
+                    .onChange(of: isScrubTouchActive) { wasActive, nowActive in
+                        if wasActive && !nowActive && isDraggingScrubber {
+                            isDraggingScrubber = false
+                            session.cancelScrub()
+                        }
+                    }
                 }
                 .frame(height: 28)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(AMRLocalization.string("player.scrubber", en: "Playback Position", ru: "Позиция воспроизведения"))
+                .accessibilityValue(formatTime(clamped))
 
                 HStack {
-                    Text(formatTime(clamped))
+                    Text(verbatim: formatTime(clamped))
                         .font(.system(size: isRegularLandscape ? 14 : 12, weight: .semibold).monospacedDigit())
                         .foregroundStyle(.white.opacity(0.66))
 
@@ -742,6 +835,7 @@ public struct TVModeView: View {
                         .overlay(Circle().stroke(Color.white.opacity(0.16), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(AMRLocalization.string("player.prev", en: "Previous Track", ru: "Предыдущий трек"))
 
                 Button {
                     HapticsManager.transportAction()
@@ -767,6 +861,11 @@ public struct TVModeView: View {
                     }
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(
+                    session.playerStatus.isPlaying
+                        ? AMRLocalization.string("player.pause", en: "Pause", ru: "Пауза")
+                        : AMRLocalization.string("player.play", en: "Play", ru: "Воспроизвести")
+                )
 
                 Button {
                     HapticsManager.transportAction()
@@ -780,115 +879,127 @@ public struct TVModeView: View {
                         .overlay(Circle().stroke(Color.white.opacity(0.16), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(AMRLocalization.string("player.next", en: "Next Track", ru: "Следующий трек"))
             }
 
             Spacer(minLength: 8)
 
-            // Right Action Group: Shuffle, Repeat, Favorite, ✨ AI Track Vibe, 📖 Booklet (only when available)
+            // Right Action Group: Favorite on Compact Mobile Landscape; full actions on iPad / StandBy TV Mode
             HStack(spacing: compact ? 8 : 12) {
-                roundActionButton(
-                    icon: "shuffle",
-                    size: actionCircleSize,
-                    isActive: session.playerStatus.shuffle,
-                    activeColor: OLEDTheme.crimsonLive
-                ) {
-                    HapticsManager.selection()
-                    Task { await session.toggleShuffle() }
-                }
+                if !compact {
+                    roundActionButton(
+                        icon: "shuffle",
+                        size: actionCircleSize,
+                        isActive: session.playerStatus.shuffle,
+                        activeColor: OLEDTheme.crimsonLive,
+                        accessibilityLabel: AMRLocalization.string("player.shuffle", en: "Shuffle", ru: "Перемешать")
+                    ) {
+                        HapticsManager.selection()
+                        Task { await session.toggleShuffle() }
+                    }
+                    .disabled(session.playerStatus.isRadio)
+                    .opacity(session.playerStatus.isRadio ? 0.35 : 1.0)
 
-                Button {
-                    HapticsManager.selection()
-                    Task { await session.cycleRepeat() }
-                } label: {
-                    let isRepeatOn = session.playerStatus.repeatMode != "off"
-                    let isRepeatOne = session.playerStatus.repeatMode == "one"
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: "repeat")
-                            .font(.system(size: compact ? 15 : 17, weight: .semibold))
-                            .foregroundStyle(isRepeatOn ? .white : .white.opacity(0.76))
-                            .frame(width: actionCircleSize, height: actionCircleSize)
-                            .background(
-                                isRepeatOn ? OLEDTheme.crimsonLive.opacity(0.28) : Color.white.opacity(0.08),
-                                in: Circle()
-                            )
-                            .overlay(
-                                Circle().stroke(
-                                    isRepeatOn ? OLEDTheme.crimsonLive.opacity(0.58) : Color.white.opacity(0.14),
-                                    lineWidth: 1
+                    Button {
+                        HapticsManager.selection()
+                        Task { await session.cycleRepeat() }
+                    } label: {
+                        let isRepeatOn = session.playerStatus.repeatMode != "off"
+                        let isRepeatOne = session.playerStatus.repeatMode == "one"
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "repeat")
+                                .font(.system(size: compact ? 15 : 17, weight: .semibold))
+                                .foregroundStyle(isRepeatOn ? .white : .white.opacity(0.76))
+                                .frame(width: actionCircleSize, height: actionCircleSize)
+                                .background(
+                                    isRepeatOn ? OLEDTheme.crimsonLive.opacity(0.28) : Color.white.opacity(0.08),
+                                    in: Circle()
                                 )
-                            )
+                                .overlay(
+                                    Circle().stroke(
+                                        isRepeatOn ? OLEDTheme.crimsonLive.opacity(0.58) : Color.white.opacity(0.14),
+                                        lineWidth: 1
+                                    )
+                                )
 
-                        if isRepeatOne {
-                            Text("1")
-                                .font(.system(size: 9, weight: .heavy))
-                                .foregroundStyle(Color(red: 11 / 255, green: 11 / 255, blue: 14 / 255))
-                                .frame(width: 15, height: 15)
-                                .background(Color.white, in: Circle())
-                                .offset(x: 2, y: -2)
+                            if isRepeatOne {
+                                Text(verbatim: "1")
+                                    .font(.system(size: 9, weight: .heavy))
+                                    .foregroundStyle(Color(red: 11 / 255, green: 11 / 255, blue: 14 / 255))
+                                    .frame(width: 15, height: 15)
+                                    .background(Color.white, in: Circle())
+                                    .offset(x: 2, y: -2)
+                            }
                         }
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(AMRLocalization.string("player.repeat", en: "Repeat", ru: "Повтор"))
                 }
-                .buttonStyle(.plain)
 
                 roundActionButton(
                     icon: (session.playerStatus.track?.favorited ?? false) ? "star.fill" : "star",
                     size: actionCircleSize,
                     isActive: session.playerStatus.track?.favorited ?? false,
                     activeColor: .white,
-                    useCrimsonFillWhenActive: false
+                    useCrimsonFillWhenActive: false,
+                    accessibilityLabel: AMRLocalization.string("player.favorite", en: "Favorite", ru: "В избранное")
                 ) {
                     HapticsManager.tap()
                     Task { await session.toggleFavorite() }
                 }
+                .disabled(session.playerStatus.track == nil)
+                .opacity(session.playerStatus.track == nil ? 0.35 : 1.0)
 
-                if session.isAICuratorEnabled, let track = session.playerStatus.track {
-                    Button {
-                        HapticsManager.transportAction()
-                        triggerAITrackVibe(from: track)
-                    } label: {
-                        ZStack {
-                            if isCuratingVibe {
-                                ProgressView()
-                                    .scaleEffect(0.72)
-                                    .tint(.white)
-                            } else {
-                                Image(systemName: "sparkles")
-                                    .font(.system(size: compact ? 15 : 17, weight: .semibold))
-                                    .foregroundStyle(OLEDTheme.violetDSP)
+                if !compact {
+                    if session.isAICuratorEnabled, let track = session.playerStatus.track {
+                        Button {
+                            HapticsManager.transportAction()
+                            triggerAITrackVibe(from: track)
+                        } label: {
+                            ZStack {
+                                if isCuratingVibe {
+                                    ProgressView()
+                                        .scaleEffect(0.72)
+                                        .tint(.white)
+                                } else {
+                                    Image(systemName: "sparkles")
+                                        .font(.system(size: compact ? 15 : 17, weight: .semibold))
+                                        .foregroundStyle(OLEDTheme.violetDSP)
+                                }
                             }
+                            .frame(width: actionCircleSize, height: actionCircleSize)
+                            .background(OLEDTheme.violetDSP.opacity(0.16), in: Circle())
+                            .overlay(Circle().stroke(OLEDTheme.violetDSP.opacity(0.40), lineWidth: 1))
                         }
-                        .frame(width: actionCircleSize, height: actionCircleSize)
-                        .background(OLEDTheme.violetDSP.opacity(0.16), in: Circle())
-                        .overlay(Circle().stroke(OLEDTheme.violetDSP.opacity(0.40), lineWidth: 1))
+                        .buttonStyle(.plain)
+                        .disabled(isCuratingVibe)
+                        .accessibilityLabel(AMRLocalization.string("tv.ai_track_vibe", en: "AI Track Vibe Mix", ru: "ИИ-подбор по треку"))
                     }
-                    .buttonStyle(.plain)
-                    .disabled(isCuratingVibe)
-                    .accessibilityLabel(AMRLocalization.string("tv.ai_track_vibe", en: "AI Track Vibe Mix", ru: "ИИ-подбор по треку"))
-                }
 
-                if session.hasCurrentTrackBooklet {
-                    Button {
-                        HapticsManager.tap()
-                        openTrackBooklet()
-                    } label: {
-                        ZStack {
-                            if isLoadingBooklet {
-                                ProgressView()
-                                    .scaleEffect(0.72)
-                                    .tint(OLEDTheme.crimsonLive)
-                            } else {
-                                Image(systemName: "book.pages")
-                                    .font(.system(size: compact ? 15 : 17, weight: .semibold))
-                                    .foregroundStyle(OLEDTheme.crimsonLive)
+                    if session.hasCurrentTrackBooklet {
+                        Button {
+                            HapticsManager.tap()
+                            openTrackBooklet()
+                        } label: {
+                            ZStack {
+                                if isLoadingBooklet {
+                                    ProgressView()
+                                        .scaleEffect(0.72)
+                                        .tint(OLEDTheme.crimsonLive)
+                                } else {
+                                    Image(systemName: "book.pages")
+                                        .font(.system(size: compact ? 15 : 17, weight: .semibold))
+                                        .foregroundStyle(OLEDTheme.crimsonLive)
+                                }
                             }
+                            .frame(width: actionCircleSize, height: actionCircleSize)
+                            .background(OLEDTheme.crimsonLive.opacity(0.18), in: Circle())
+                            .overlay(Circle().stroke(OLEDTheme.crimsonLive.opacity(0.45), lineWidth: 1))
                         }
-                        .frame(width: actionCircleSize, height: actionCircleSize)
-                        .background(OLEDTheme.crimsonLive.opacity(0.18), in: Circle())
-                        .overlay(Circle().stroke(OLEDTheme.crimsonLive.opacity(0.45), lineWidth: 1))
+                        .buttonStyle(.plain)
+                        .disabled(isLoadingBooklet)
+                        .accessibilityLabel(AMRLocalization.string("booklet.digital", en: "Digital Booklet", ru: "Цифровой буклет"))
                     }
-                    .buttonStyle(.plain)
-                    .disabled(isLoadingBooklet)
-                    .accessibilityLabel(AMRLocalization.string("booklet.digital", en: "Digital Booklet", ru: "Цифровой буклет"))
                 }
             }
         }
@@ -900,6 +1011,7 @@ public struct TVModeView: View {
         isActive: Bool,
         activeColor: Color,
         useCrimsonFillWhenActive: Bool = true,
+        accessibilityLabel: String,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
@@ -921,125 +1033,212 @@ public struct TVModeView: View {
                         lineWidth: 1
                     )
                 )
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityLabel)
     }
 
     private func standbyVolumeBar(compact: Bool) -> some View {
         let maxVol = Double(max(1, session.playerStatus.effectiveMaxVolume))
         let displayVol = isDraggingVolume ? localVolumeDraft : Double(session.playerStatus.effectiveVolume)
-        let isMuted = session.playerStatus.ampMuted == true || displayVol <= 0.5
+        let isExtAmp = session.playerStatus.isExternalAmpActive
+        let isInteractive = session.isExternalAmpVolumeInteractive
+        let isMuted = session.playerStatus.ampMuted == true || (!isExtAmp && displayVol <= 0.5)
+        let ampOn = session.playerStatus.ampPoweredOn != false
+        let ampWarming = session.playerStatus.isAmpWarmingUp
         let progress = CGFloat(min(1, max(0, displayVol / maxVol)))
         let restTrackHeight: CGFloat = compact ? 6 : 7
         let activeTrackHeight: CGFloat = compact ? 9 : 11
         let trackHeight: CGFloat = isDraggingVolume ? activeTrackHeight : restTrackHeight
         let crimsonAccent = Color(red: 1.0, green: 69 / 255, blue: 58 / 255)
+        let levelText = "\(Int(displayVol.rounded()))%"
 
-        return HStack(spacing: compact ? 10 : 14) {
-            Button {
-                HapticsManager.tap()
-                Task { await session.toggleMute() }
-            } label: {
-                Image(systemName: isMuted ? "speaker.slash.fill" : (displayVol > maxVol * 0.5 ? "speaker.wave.2.fill" : "speaker.wave.1.fill"))
-                    .font(.system(size: compact ? 15 : 17, weight: .semibold))
-                    .foregroundStyle(isMuted ? crimsonAccent : .white.opacity(0.76))
-                    .frame(width: compact ? 30 : 34, height: compact ? 30 : 34)
-                    .contentShape(Circle())
+        return HStack(spacing: compact ? 4 : 8) {
+            if isExtAmp {
+                Button {
+                    HapticsManager.transportAction()
+                    Task { await session.toggleAmpPower() }
+                } label: {
+                    let powerTint: Color = ampWarming ? OLEDTheme.amberWarn : (ampOn && session.playerStatus.ampConnected == true ? OLEDTheme.emerald : OLEDTheme.secondaryText)
+                    Image(systemName: "power")
+                        .font(.system(size: compact ? 13 : 15, weight: .bold))
+                        .foregroundStyle(powerTint)
+                        .frame(width: compact ? 28 : 34, height: compact ? 28 : 34)
+                        .background(powerTint.opacity(0.16), in: Circle())
+                        .overlay(Circle().stroke(powerTint.opacity(0.38), lineWidth: 1))
+                        .frame(minWidth: 40, minHeight: 42)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(session.playerStatus.ampConnected != true)
+                .opacity(session.playerStatus.ampConnected == true ? 1.0 : 0.45)
+                .accessibilityLabel(AMRLocalization.string("amp.power_btn", en: "Amplifier Power", ru: "Питание усилителя"))
             }
-            .buttonStyle(.plain)
 
-            GeometryReader { barGeo in
-                let width = max(1, barGeo.size.width)
-                let filledWidth = max(0, min(width, width * progress))
+            HStack(spacing: compact ? 4 : 8) {
+                Button {
+                    HapticsManager.tap()
+                    Task { await session.toggleMute() }
+                } label: {
+                    Image(systemName: isMuted ? "speaker.slash.fill" : (displayVol > maxVol * 0.5 ? "speaker.wave.2.fill" : "speaker.wave.1.fill"))
+                        .font(.system(size: compact ? 15 : 17, weight: .semibold))
+                        .foregroundStyle(isMuted ? crimsonAccent : .white.opacity(0.76))
+                        .frame(minWidth: 38, minHeight: 42)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!isInteractive)
+                .accessibilityLabel(
+                    isMuted
+                        ? AMRLocalization.string("volume.unmute_a11y", en: "Unmute", ru: "Включить звук")
+                        : AMRLocalization.string("volume.mute_a11y", en: "Mute", ru: "Выключить звук")
+                )
 
-                ZStack(alignment: .leading) {
-                    Capsule(style: .continuous)
-                        .fill(Color.white.opacity(0.14))
-                        .frame(height: trackHeight)
+                Button {
+                    HapticsManager.selection()
+                    Task { await session.stepVolume(by: -1) }
+                } label: {
+                    Image(systemName: "minus")
+                        .font(.system(size: compact ? 11 : 13, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.86))
+                        .frame(width: compact ? 26 : 30, height: compact ? 26 : 30)
+                        .background(Color.white.opacity(0.10), in: Circle())
+                        .frame(minWidth: 38, minHeight: 42)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!isInteractive)
+                .accessibilityLabel(AMRLocalization.string("volume.step_down", en: "Volume -1%", ru: "Громкость -1%"))
 
-                    Capsule(style: .continuous)
-                        .fill(
-                            isDraggingVolume
-                                ? AnyShapeStyle(LinearGradient(
-                                    colors: [.white.opacity(0.92), crimsonAccent],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                ))
-                                : AnyShapeStyle(Color.white.opacity(0.85))
-                        )
-                        .frame(width: filledWidth, height: trackHeight)
+                GeometryReader { barGeo in
+                    let width = max(1, barGeo.size.width)
+                    let filledWidth = max(0, min(width, width * progress))
 
-                    Circle()
-                        .fill(Color.white)
-                        .frame(width: 12, height: 12)
-                        .shadow(color: .black.opacity(0.45), radius: 4, y: 1.5)
-                        .offset(x: max(0, min(width - 12, filledWidth - 6)))
-                        .scaleEffect(isDraggingVolume ? 1.0 : 0.001)
-                        .opacity(isDraggingVolume ? 1 : 0)
+                    ZStack(alignment: .leading) {
+                        Capsule(style: .continuous)
+                            .fill(Color.white.opacity(0.14))
+                            .frame(height: trackHeight)
 
-                    if isDraggingVolume {
-                        Text(verbatim: "\(Int(displayVol.rounded()))%")
-                            .font(.system(size: 13, weight: .bold).monospacedDigit())
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Color.black.opacity(0.78), in: Capsule())
-                            .overlay(
-                                Capsule()
-                                    .stroke(Color.white.opacity(0.22), lineWidth: 1)
+                        Capsule(style: .continuous)
+                            .fill(
+                                isDraggingVolume
+                                    ? AnyShapeStyle(LinearGradient(
+                                        colors: [.white.opacity(0.92), crimsonAccent],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    ))
+                                    : AnyShapeStyle(Color.white.opacity(0.85))
                             )
-                            .shadow(color: .black.opacity(0.5), radius: 10, y: 4)
-                            .fixedSize()
-                            .position(x: max(24, min(width - 24, filledWidth)), y: -14)
-                            .allowsHitTesting(false)
+                            .frame(width: filledWidth, height: trackHeight)
+
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: 12, height: 12)
+                            .shadow(color: .black.opacity(0.45), radius: 4, y: 1.5)
+                            .offset(x: max(0, min(width - 12, filledWidth - 6)))
+                            .scaleEffect(isDraggingVolume ? 1.0 : 0.001)
+                            .opacity(isDraggingVolume ? 1 : 0)
+
+                        if isDraggingVolume {
+                            Text(verbatim: "\(Int(displayVol.rounded()))%")
+                                .font(.system(size: 13, weight: .bold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Color.black.opacity(0.78), in: Capsule())
+                                .overlay(
+                                    Capsule()
+                                        .stroke(Color.white.opacity(0.22), lineWidth: 1)
+                                )
+                                .shadow(color: .black.opacity(0.5), radius: 10, y: 4)
+                                .fixedSize()
+                                .position(x: max(24, min(width - 24, filledWidth)), y: compact ? -10 : -14)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .frame(height: compact ? 30 : 34)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .updating($isVolumeTouchActive) { _, state, _ in
+                                state = true
+                            }
+                            .onChanged { value in
+                                guard isInteractive else { return }
+                                if !isDraggingVolume {
+                                    HapticsManager.tap()
+                                }
+                                isDraggingVolume = true
+                                let ratio = min(1, max(0, Double(value.location.x / width)))
+                                let targetVol = (ratio * maxVol).rounded()
+                                localVolumeDraft = targetVol
+                                session.setVolumeLive(targetVol)
+                            }
+                            .onEnded { value in
+                                guard isInteractive else {
+                                    isDraggingVolume = false
+                                    return
+                                }
+                                let ratio = min(1, max(0, Double(value.location.x / width)))
+                                let finalVol = (ratio * maxVol).rounded()
+                                localVolumeDraft = finalVol
+                                isDraggingVolume = false
+                                Task { await session.setVolume(finalVol) }
+                            }
+                    )
+                    .onChange(of: isVolumeTouchActive) { wasActive, nowActive in
+                        if wasActive && !nowActive && isDraggingVolume {
+                            isDraggingVolume = false
+                        }
                     }
                 }
                 .frame(height: compact ? 30 : 34)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { value in
-                            if !isDraggingVolume {
-                                HapticsManager.tap()
-                            }
-                            isDraggingVolume = true
-                            let ratio = min(1, max(0, Double(value.location.x / width)))
-                            let targetVol = (ratio * maxVol).rounded()
-                            localVolumeDraft = targetVol
-                            session.setVolumeLive(targetVol)
-                        }
-                        .onEnded { value in
-                            let ratio = min(1, max(0, Double(value.location.x / width)))
-                            let finalVol = (ratio * maxVol).rounded()
-                            localVolumeDraft = finalVol
-                            isDraggingVolume = false
-                            Task { await session.setVolume(finalVol) }
-                        }
-                )
-            }
-            .frame(height: compact ? 30 : 34)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(AMRLocalization.string("player.volume", en: "Volume", ru: "Громкость"))
-            .accessibilityValue("\(Int(displayVol.rounded()))%")
-            .accessibilityAdjustableAction { direction in
-                let step: Double = 5
-                let nextVol: Double
-                switch direction {
-                case .increment:
-                    nextVol = min(maxVol, displayVol + step)
-                case .decrement:
-                    nextVol = max(0, displayVol - step)
-                @unknown default:
-                    return
+                .allowsHitTesting(isInteractive)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(AMRLocalization.string("player.volume", en: "Volume", ru: "Громкость"))
+                .accessibilityValue(levelText)
+                .accessibilityAdjustableAction { direction in
+                    guard isInteractive else { return }
+                    let step: Double = 5
+                    let nextVol: Double
+                    switch direction {
+                    case .increment:
+                        nextVol = min(maxVol, displayVol + step)
+                    case .decrement:
+                        nextVol = max(0, displayVol - step)
+                    @unknown default:
+                        return
+                    }
+                    localVolumeDraft = nextVol
+                    Task { await session.setVolume(nextVol) }
                 }
-                localVolumeDraft = nextVol
-                Task { await session.setVolume(nextVol) }
-            }
 
-            Text(verbatim: "\(Int(displayVol.rounded()))%")
-                .font(.system(size: compact ? 12 : 14, weight: .semibold).monospacedDigit())
-                .foregroundStyle(.white.opacity(0.72))
-                .frame(width: compact ? 36 : 44, alignment: .trailing)
+                Button {
+                    HapticsManager.selection()
+                    Task { await session.stepVolume(by: 1) }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: compact ? 11 : 13, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.86))
+                        .frame(width: compact ? 26 : 30, height: compact ? 26 : 30)
+                        .background(Color.white.opacity(0.10), in: Circle())
+                        .frame(minWidth: 38, minHeight: 42)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!isInteractive)
+                .accessibilityLabel(AMRLocalization.string("volume.step_up", en: "Volume +1%", ru: "Громкость +1%"))
+
+                Text(verbatim: levelText)
+                    .font(.system(size: compact ? 12 : 14, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.72))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(minWidth: compact ? 38 : 44, alignment: .trailing)
+            }
+            .opacity(isInteractive ? 1.0 : 0.45)
         }
         .animation(.easeOut(duration: 0.16), value: isDraggingVolume)
     }
@@ -1065,7 +1264,7 @@ public struct TVModeView: View {
         Task {
             defer { isLoadingBooklet = false }
             if let booklet = await session.cachedOrFetchBooklet(
-                albumId: track.catalogId,
+                albumId: track.extractedCatalogAlbumId,
                 album: track.album,
                 artist: track.artist,
                 trackName: track.name
@@ -1103,15 +1302,18 @@ public struct TVModeView: View {
                     .padding(.horizontal, isRegularLandscape ? 42 : 24)
                     .padding(.top, isRegularLandscape ? 26 : 18)
 
-                ScrollView(showsIndicators: false) {
-                    switch drawer {
-                    case .queue:
-                        standbyQueueModalBody
-                    case .library:
-                        standbyLibraryModalBody
-                    case .aiMood:
-                        standbyAIMoodModalBody
+                ScrollViewReader { scrollProxy in
+                    ScrollView(showsIndicators: false) {
+                        switch drawer {
+                        case .queue:
+                            standbyQueueModalBody(scrollProxy: scrollProxy)
+                        case .library:
+                            standbyLibraryModalBody
+                        case .aiMood:
+                            standbyAIMoodModalBody
+                        }
                     }
+                    .scrollDisabled(drawer == .queue && isReorderingTVQueue)
                 }
                 .padding(.bottom, 28)
             }
@@ -1143,15 +1345,35 @@ public struct TVModeView: View {
             Spacer()
 
             HStack(spacing: 10) {
+                if drawer == .queue {
+                    Button {
+                        HapticsManager.transportAction()
+                        Task { await session.toggleStopAfterCurrent() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: session.stopAfterCurrent ? "stop.circle.fill" : "stop.circle")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(AMRLocalization.string("queue.stop_after_short", en: "Stop After", ru: "После трека"))
+                                .font(.system(size: 13.5, weight: .semibold))
+                        }
+                        .foregroundStyle(session.stopAfterCurrent ? OLEDTheme.amberWarn : .white)
+                        .padding(.horizontal, 14)
+                        .frame(height: 38)
+                        .background(session.stopAfterCurrent ? OLEDTheme.amberWarn.opacity(0.18) : Color.white.opacity(0.08), in: Capsule())
+                        .overlay(Capsule().stroke(session.stopAfterCurrent ? OLEDTheme.amberWarn.opacity(0.45) : Color.white.opacity(0.16), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 if drawer == .queue && upcomingQueueCount > 0 {
                     Button {
                         HapticsManager.tap()
                         Task {
                             await session.clearQueue()
-                            showTVToast(AMRLocalization.string("queue.cleared", en: "Upcoming queue cleared", ru: "Очередь далее очищена"))
+                            showTVToast(AMRLocalization.string("queue.cleared", en: "Upcoming queue cleared", ru: "Очередь очищена"))
                         }
                     } label: {
-                        Text(AMRLocalization.string("queue.clear_upcoming", en: "Clear up next", ru: "Очистить далее"))
+                        Text(AMRLocalization.string("queue.clear_upcoming", en: "Clear", ru: "Очистить"))
                             .font(.system(size: 13.5, weight: .semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 14)
@@ -1162,7 +1384,7 @@ public struct TVModeView: View {
                     .buttonStyle(.plain)
                 }
 
-                if drawer == .library {
+                if drawer == .library && (session.isDemoMode || (session.deviceAuth?.allowLibraryModification ?? true)) {
                     Button {
                         HapticsManager.tap()
                         showTVLibraryConfigSheet = true
@@ -1204,7 +1426,11 @@ public struct TVModeView: View {
                     .buttonStyle(.plain)
                 }
 
-                standbyCircleButton(icon: "xmark", size: 42) {
+                standbyCircleButton(
+                    icon: "xmark",
+                    size: 42,
+                    accessibilityLabel: AMRLocalization.string("common.close", en: "Close", ru: "Закрыть")
+                ) {
                     withAnimation(.easeOut(duration: 0.2)) { activeDrawer = nil }
                 }
             }
@@ -1214,11 +1440,9 @@ public struct TVModeView: View {
 
     // MARK: - Queue Modal (History / Current / Up Next)
 
-    private var standbyQueueModalBody: some View {
+    private func standbyQueueModalBody(scrollProxy: ScrollViewProxy) -> some View {
         let allHistory = Array(resolvedHistoryTracks.enumerated())
-        let visibleHistoryRows: [(Int, TrackInfo)] = showHistoryTracks
-            ? Array(allHistory.reversed())
-            : Array(allHistory.prefix(3).reversed())
+        let visibleHistoryRows: [(Int, TrackInfo)] = Array(allHistory.reversed())
         let currentTrack = resolvedCurrentTrack
         let upcomingRows = Array(resolvedUpcomingTracks.enumerated())
         let isEmptyQueue = allHistory.isEmpty && currentTrack == nil && upcomingRows.isEmpty
@@ -1238,40 +1462,22 @@ public struct TVModeView: View {
             } else {
                 if !allHistory.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            tvQueueSectionHeader(
-                                title: AMRLocalization.string("queue.previous", en: "PREVIOUS", ru: "РАНЕЕ"),
-                                count: allHistory.count,
-                                dotColor: .white.opacity(0.35),
-                                isCurrentSection: false
-                            )
-                            Spacer()
-                            if allHistory.count > 3 {
-                                Button {
-                                    withAnimation(.easeInOut(duration: 0.2)) { showHistoryTracks.toggle() }
-                                } label: {
-                                    Text(
-                                        showHistoryTracks
-                                            ? AMRLocalization.string("tv.queue.hide_history", en: "Hide", ru: "Скрыть")
-                                            : AMRLocalization.format("queue.history_more", en: "Show All (%d)", ru: "Показать все (%d)", allHistory.count)
-                                    )
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                        .singleLineNoWrap(fixedHorizontal: true)
-                                        .foregroundStyle(.white.opacity(0.84))
-                                        .padding(.horizontal, 12)
-                                        .frame(height: 28)
-                                        .background(Color.white.opacity(0.08), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
+                        tvQueueSectionHeader(
+                            title: AMRLocalization.string("queue.previous", en: "PREVIOUS", ru: "РАНЕЕ"),
+                            count: allHistory.count,
+                            dotColor: .white.opacity(0.35),
+                            isCurrentSection: false
+                        )
 
                         VStack(spacing: 8) {
                             ForEach(visibleHistoryRows, id: \.0) { historyIdx, track in
                                 standbyQueueRow(
                                     displayNumber: nil,
+                                    upcomingIndex: nil,
                                     track: track,
-                                    role: .history
+                                    role: .history,
+                                    isDragged: false,
+                                    dragHandle: nil
                                 ) {
                                     Task { await session.playHistoryIndex(historyIdx) }
                                 }
@@ -1290,8 +1496,11 @@ public struct TVModeView: View {
                         )
                         standbyQueueRow(
                             displayNumber: nil,
+                            upcomingIndex: nil,
                             track: currentTrack,
-                            role: .current
+                            role: .current,
+                            isDragged: false,
+                            dragHandle: nil
                         ) {}
                     }
                 }
@@ -1312,15 +1521,31 @@ public struct TVModeView: View {
                             .padding(.vertical, 24)
                             .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     } else {
-                        VStack(spacing: 8) {
-                            ForEach(upcomingRows, id: \.0) { upcomingIdx, track in
-                                standbyQueueRow(
-                                    displayNumber: upcomingIdx + 1,
-                                    track: track,
-                                    role: .upcoming
-                                ) {
-                                    Task { await session.playQueueIndex(upcomingIdx) }
-                                }
+                        let storeOffset = upcomingOffsetInStore
+                        AMRReorderableUpcomingStack(
+                            tracks: resolvedUpcomingTracks,
+                            spacing: 8,
+                            coordinateSpaceName: "amrStandByQueueReorderSpace",
+                            scrollProxy: scrollProxy,
+                            isReordering: $isReorderingTVQueue,
+                            onDragActiveChanged: { active in
+                                session.setQueueDragActive(active)
+                            },
+                            onMove: { fromIdx, toIdx in
+                                session.commitQueueMoveOptimistically(from: fromIdx + storeOffset, to: toIdx + storeOffset)
+                            }
+                        ) { upcomingIdx, track, isDragged, gripHandle in
+                            standbyQueueRow(
+                                displayNumber: upcomingIdx + 1,
+                                upcomingIndex: upcomingIdx,
+                                storeIndex: upcomingIdx + storeOffset,
+                                track: track,
+                                role: .upcoming,
+                                isDragged: isDragged,
+                                dragHandle: gripHandle
+                            ) {
+                                guard !isReorderingTVQueue else { return }
+                                Task { await session.playQueueIndex(upcomingIdx + storeOffset) }
                             }
                         }
                     }
@@ -1359,93 +1584,153 @@ public struct TVModeView: View {
 
     private func standbyQueueRow(
         displayNumber: Int?,
+        upcomingIndex: Int?,
+        storeIndex: Int? = nil,
         track: TrackInfo,
         role: QueueRowRole,
+        isDragged: Bool,
+        dragHandle: AnyView?,
         onTap: @escaping () -> Void
     ) -> some View {
         let isCurrent = role == .current
         let coverSide: CGFloat = isCurrent ? (isRegularLandscape ? 78 : 60) : (isRegularLandscape ? 58 : 48)
+        let effectiveStoreIndex = storeIndex ?? upcomingIndex
 
-        return Button {
-            guard !isCurrent else { return }
-            HapticsManager.transportAction()
-            onTap()
-        } label: {
-            HStack(spacing: isRegularLandscape ? 18 : 12) {
-                if isCurrent {
-                    TVEqualizerBars(isPlaying: session.playerStatus.isPlaying)
-                        .frame(width: 34)
-                } else if let displayNumber {
-                    Text(String(format: "%02d", displayNumber))
-                        .font(.system(size: isRegularLandscape ? 15 : 13, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.45))
-                        .frame(width: 34)
-                } else {
-                    Image(systemName: "clock.arrow.circlepath")
-                        .font(.system(size: isRegularLandscape ? 14 : 12.5, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.42))
-                        .frame(width: 34)
-                }
-
-                ArtworkImageView(
-                    artworkPath: track.artworkUrl,
-                    transport: session.currentTransport,
-                    cornerRadius: isCurrent ? 14 : 11
-                )
-                .frame(width: coverSide, height: coverSide)
-                .shadow(color: .black.opacity(isCurrent ? 0.6 : 0.4), radius: isCurrent ? 16 : 10, y: 4)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(track.name)
-                        .font(.system(size: isCurrent ? (isRegularLandscape ? 22 : 17) : (isRegularLandscape ? 18 : 15), weight: isCurrent ? .bold : .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-
-                    Text([track.artist, track.album].filter { !$0.isEmpty }.joined(separator: " • "))
-                        .font(.system(size: isCurrent ? (isRegularLandscape ? 16 : 13) : (isRegularLandscape ? 14.5 : 12.5), weight: .medium))
-                        .foregroundStyle(.white.opacity(isCurrent ? 0.80 : 0.58))
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 10)
-
-                HStack(spacing: 12) {
+        return HStack(spacing: isRegularLandscape ? 18 : 12) {
+            Button {
+                guard !isCurrent else { return }
+                HapticsManager.transportAction()
+                onTap()
+            } label: {
+                HStack(spacing: isRegularLandscape ? 18 : 12) {
                     if isCurrent {
-                        Text(
-                            session.playerStatus.isPlaying
-                                ? AMRLocalization.string("tv.queue.playing", en: "PLAYING", ru: "ИГРАЕТ")
-                                : AMRLocalization.string("tv.queue.paused", en: "PAUSED", ru: "ПАУЗА")
-                        )
-                            .font(.system(size: 11, weight: .heavy))
-                            .tracking(0.8)
-                            .foregroundStyle(session.playerStatus.isPlaying ? Color(red: 1, green: 105 / 255, blue: 126 / 255) : .white.opacity(0.75))
-                            .padding(.horizontal, 10)
-                            .frame(height: 24)
-                            .background(
-                                (session.playerStatus.isPlaying ? OLEDTheme.crimsonLive : Color.white).opacity(0.18),
-                                in: Capsule()
-                            )
+                        TVEqualizerBars(isPlaying: session.playerStatus.isPlaying)
+                            .frame(width: 34)
+                    } else if let displayNumber {
+                        Text(verbatim: String(format: "%02d", displayNumber))
+                            .font(.system(size: isRegularLandscape ? 15 : 13, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.45))
+                            .frame(width: 34)
+                    } else {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: isRegularLandscape ? 14 : 12.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.42))
+                            .frame(width: 34)
                     }
 
-                    Text(track.formattedDuration)
-                        .font(.system(size: isCurrent ? 17 : 15, weight: isCurrent ? .bold : .semibold).monospacedDigit())
-                        .foregroundStyle(.white.opacity(isCurrent ? 0.92 : 0.58))
-                        .frame(minWidth: 46, alignment: .trailing)
+                    ArtworkImageView(
+                        artworkPath: track.resolvedArtworkPath,
+                        transport: session.currentTransport,
+                        cornerRadius: isCurrent ? 14 : 11,
+                        trackSignature: track.canonicalTrackSignature
+                    )
+                    .frame(width: coverSide, height: coverSide)
+                    .shadow(color: .black.opacity(isCurrent ? 0.6 : 0.4), radius: isCurrent ? 16 : 10, y: 4)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(track.name)
+                            .font(.system(size: isCurrent ? (isRegularLandscape ? 22 : 17) : (isRegularLandscape ? 18 : 15), weight: isCurrent ? .bold : .semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+
+                        Text([track.artist, track.album].filter { !$0.isEmpty }.joined(separator: " • "))
+                            .font(.system(size: isCurrent ? (isRegularLandscape ? 16 : 13) : (isRegularLandscape ? 14.5 : 12.5), weight: .medium))
+                            .foregroundStyle(.white.opacity(isCurrent ? 0.80 : 0.58))
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 10)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isCurrent)
+
+            HStack(spacing: 10) {
+                if isCurrent && session.stopAfterCurrent {
+                    Button {
+                        HapticsManager.tap()
+                        Task { await session.toggleStopAfterCurrent(false) }
+                    } label: {
+                        Text(AMRLocalization.string("queue.stop_after_badge", en: "⏸ STOP AFTER", ru: "⏸ ПОСЛЕ ТРЕКА"))
+                            .font(.system(size: 10.5, weight: .heavy))
+                            .tracking(0.6)
+                            .foregroundStyle(OLEDTheme.amberWarn)
+                            .padding(.horizontal, 9)
+                            .frame(height: 24)
+                            .background(OLEDTheme.amberWarn.opacity(0.18), in: Capsule())
+                            .overlay(Capsule().stroke(OLEDTheme.amberWarn.opacity(0.4), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if isCurrent {
+                    Text(
+                        session.playerStatus.isPlaying
+                            ? AMRLocalization.string("tv.queue.playing", en: "PLAYING", ru: "ИГРАЕТ")
+                            : AMRLocalization.string("tv.queue.paused", en: "PAUSED", ru: "ПАУЗА")
+                    )
+                        .font(.system(size: 11, weight: .heavy))
+                        .tracking(0.8)
+                        .foregroundStyle(session.playerStatus.isPlaying ? Color(red: 1, green: 105 / 255, blue: 126 / 255) : .white.opacity(0.75))
+                        .padding(.horizontal, 10)
+                        .frame(height: 24)
+                        .background(
+                            (session.playerStatus.isPlaying ? OLEDTheme.crimsonLive : Color.white).opacity(0.18),
+                            in: Capsule()
+                        )
+                }
+
+                if role == .upcoming, let upcomingIndex, let effectiveStoreIndex {
+                    if upcomingIndex > 0 {
+                        Button {
+                            HapticsManager.selection()
+                            Task { await session.moveQueueTrack(from: effectiveStoreIndex, to: effectiveStoreIndex - 1) }
+                        } label: {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.78))
+                                .frame(width: 28, height: 28)
+                                .background(Color.white.opacity(0.08), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Button {
+                        HapticsManager.tap()
+                        Task { await session.removeQueueIndex(effectiveStoreIndex) }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.66))
+                            .frame(width: 28, height: 28)
+                            .background(Color.white.opacity(0.08), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Text(track.formattedDuration)
+                    .font(.system(size: isCurrent ? 17 : 15, weight: isCurrent ? .bold : .semibold).monospacedDigit())
+                    .foregroundStyle(.white.opacity(isCurrent ? 0.92 : 0.58))
+                    .frame(minWidth: 46, alignment: .trailing)
+
+                if let dragHandle {
+                    dragHandle
                 }
             }
-            .padding(.horizontal, isRegularLandscape ? 20 : 14)
-            .padding(.vertical, isCurrent ? (isRegularLandscape ? 16 : 12) : (isRegularLandscape ? 12 : 9))
-            .background(queueRowBackground(role: role), in: RoundedRectangle(cornerRadius: isCurrent ? 20 : 16, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: isCurrent ? 20 : 16, style: .continuous)
-                    .stroke(
-                        isCurrent ? OLEDTheme.crimsonLive.opacity(0.58) : Color.white.opacity(role == .history ? 0.05 : 0.08),
-                        lineWidth: isCurrent ? 1.5 : 1
-                    )
-            )
-            .opacity(role == .history ? 0.72 : 1.0)
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, isRegularLandscape ? 20 : 14)
+        .padding(.vertical, isCurrent ? (isRegularLandscape ? 16 : 12) : (isRegularLandscape ? 12 : 9))
+        .background(queueRowBackground(role: role), in: RoundedRectangle(cornerRadius: isCurrent ? 20 : 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: isCurrent ? 20 : 16, style: .continuous)
+                .stroke(
+                    isDragged
+                        ? OLEDTheme.cyanICE.opacity(0.75)
+                        : (isCurrent ? OLEDTheme.crimsonLive.opacity(0.58) : Color.white.opacity(role == .history ? 0.05 : 0.08)),
+                    lineWidth: (isDragged || isCurrent) ? 1.5 : 1
+                )
+        )
+        .opacity(role == .history ? 0.72 : 1.0)
     }
 
     private func queueRowBackground(role: QueueRowRole) -> LinearGradient {
@@ -1489,8 +1774,7 @@ public struct TVModeView: View {
         let selectedPlaylistSet = Set(tvCfg.selectedPlaylistNames.map { $0.lowercased() })
         let filteredPlaylists: [PlaylistInfo] = {
             let base = session.playlists.filter { pl in
-                let name = pl.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                return !name.isEmpty && !name.contains("Очередь AMR") && !name.hasPrefix("AMR ")
+                Self.isVisibleStandbyPlaylistName(pl.name)
             }
             switch tvCfg.playlistsMode.lowercased() {
             case "none":
@@ -1512,8 +1796,13 @@ public struct TVModeView: View {
             case "none":
                 return []
             case "selected":
-                let selectedNames = Set(tvCfg.selectedAlbums.map { "\($0.name.lowercased())|\($0.artist.lowercased())" })
-                return session.albums.filter { selectedNames.contains("\($0.name.lowercased())|\($0.artist.lowercased())") }
+                let selectedKeys = Set(tvCfg.selectedAlbums.map {
+                    $0.key.isEmpty ? TVLibraryAlbumSelection.makeSelectionKey(name: $0.name, artist: $0.artist) : $0.key
+                })
+                let pool = session.albums.isEmpty ? session.recentAlbums : session.albums
+                return pool.filter {
+                    selectedKeys.contains(TVLibraryAlbumSelection.makeSelectionKey(name: $0.name, artist: $0.artist))
+                }
             default:
                 return session.recentAlbums.isEmpty ? session.albums : session.recentAlbums
             }
@@ -1557,7 +1846,7 @@ public struct TVModeView: View {
             ForEach(filteredPlaylists, id: \.stableId) { playlist in
                 standbyPosterTile(
                     title: playlist.name,
-                    subtitle: AMRLocalization.format("playlist.track_count", en: "%d tracks", ru: "%d треков", playlist.trackCount),
+                    subtitle: AMRLocalization.tracksCount(playlist.trackCount),
                     artwork: playlist.artworkUrl,
                     isActive: !activeQueueName.isEmpty && activeQueueName == playlist.name.lowercased()
                 ) {
@@ -1568,7 +1857,7 @@ public struct TVModeView: View {
                 }
             }
 
-            ForEach(filteredAlbums) { album in
+            ForEach(filteredAlbums, id: \.stableId) { album in
                 standbyPosterTile(
                     title: album.name,
                     subtitle: album.artist,
@@ -1712,16 +2001,18 @@ public struct TVModeView: View {
                     }
                     .buttonStyle(.plain)
 
-                    Button {
-                        HapticsManager.tap()
-                        Task { await session.togglePinAIPrompt(tag) }
-                    } label: {
-                        Image(systemName: isPinned ? "star.fill" : "star")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(isPinned ? Color(red: 255 / 255, green: 214 / 255, blue: 10 / 255) : .white.opacity(0.38))
-                            .padding(6)
+                    if session.isDemoMode || (session.deviceAuth?.allowLibraryModification ?? true) {
+                        Button {
+                            HapticsManager.tap()
+                            Task { await session.togglePinAIPrompt(tag) }
+                        } label: {
+                            Image(systemName: isPinned ? "star.fill" : "star")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(isPinned ? Color(red: 255 / 255, green: 214 / 255, blue: 10 / 255) : .white.opacity(0.38))
+                                .padding(6)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 12)
@@ -1825,7 +2116,7 @@ public struct TVModeView: View {
         switch drawer {
         case .queue: return AMRLocalization.string("queue.heading", en: "Playback Queue", ru: "Очередь воспроизведения")
         case .library: return AMRLocalization.string("tab.library_stations", en: "Library & Stations", ru: "Медиатека и станции")
-        case .aiMood: return AMRLocalization.string("tv.ai.curator", en: "AI Mood Curator", ru: "ИИ Подбор по атмосфере")
+        case .aiMood: return AMRLocalization.string("tv.ai.curator", en: "AI Mood Curator", ru: "ИИ-подбор по атмосфере")
         }
     }
 
@@ -1833,7 +2124,7 @@ public struct TVModeView: View {
         switch drawer {
         case .queue:
             let qName = session.queue.playlist.isEmpty ? "AMR" : session.queue.playlist
-            return AMRLocalization.format("tv.drawer.queue_sub", en: "%d tracks • %@", ru: "%d треков • %@", session.queue.tracks.count, qName)
+            return "\(AMRLocalization.tracksCount(session.queue.tracks.count)) • \(qName)"
         case .library:
             return AMRLocalization.string("tv.library.sub", en: "Quick launch for stations, mixes, playlists & albums", ru: "Быстрый запуск станций, миксов, плейлистов и альбомов")
         case .aiMood:
@@ -1863,7 +2154,12 @@ public struct TVModeView: View {
         .buttonStyle(.plain)
     }
 
-    private func standbyCircleButton(icon: String, size: CGFloat = 38, action: @escaping () -> Void) -> some View {
+    private func standbyCircleButton(
+        icon: String,
+        size: CGFloat = 38,
+        accessibilityLabel: String,
+        action: @escaping () -> Void
+    ) -> some View {
         Button {
             HapticsManager.tap()
             action()
@@ -1874,8 +2170,11 @@ public struct TVModeView: View {
                 .frame(width: size, height: size)
                 .background(Color.white.opacity(0.12), in: Circle())
                 .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 1))
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityLabel)
     }
 
     private func formatTime(_ seconds: Double) -> String {
@@ -1920,8 +2219,7 @@ private struct StandByLibraryConfigSheet: View {
 
     private var userPlaylists: [PlaylistInfo] {
         session.playlists.filter { pl in
-            let n = pl.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            return !n.isEmpty && !n.contains("Очередь AMR") && !n.hasPrefix("AMR ")
+            TVModeView.isVisibleStandbyPlaylistName(pl.name)
         }
     }
 
@@ -1973,8 +2271,49 @@ private struct StandByLibraryConfigSheet: View {
 
                 Section(AMRLocalization.string("search.albums", en: "Albums", ru: "Альбомы")) {
                     Picker(AMRLocalization.string("tv.cfg.display", en: "Display", ru: "Отображение"), selection: $draft.albumsMode) {
-                        Text(AMRLocalization.string("tv.cfg.all", en: "Recent / Library", ru: "Недавние / Медиатека")).tag("all")
+                        Text(AMRLocalization.string("tv.cfg.recent_albums", en: "Recently Added", ru: "Недавние альбомы")).tag("recent")
+                        Text(AMRLocalization.string("tv.cfg.selected_only", en: "Selected Only", ru: "Выбранные")).tag("selected")
                         Text(AMRLocalization.string("tv.cfg.hidden", en: "Hidden", ru: "Скрыть")).tag("none")
+                    }
+                    if draft.albumsMode == "selected" {
+                        let albumPool = session.albums.isEmpty ? session.recentAlbums : session.albums
+                        ForEach(albumPool, id: \.stableId) { alb in
+                            let albKey = TVLibraryAlbumSelection.makeSelectionKey(name: alb.name, artist: alb.artist)
+                            let isChosen = draft.selectedAlbums.contains {
+                                ($0.key.isEmpty ? TVLibraryAlbumSelection.makeSelectionKey(name: $0.name, artist: $0.artist) : $0.key) == albKey
+                            }
+                            Button {
+                                HapticsManager.selection()
+                                if isChosen {
+                                    draft.selectedAlbums.removeAll {
+                                        ($0.key.isEmpty ? TVLibraryAlbumSelection.makeSelectionKey(name: $0.name, artist: $0.artist) : $0.key) == albKey
+                                    }
+                                } else {
+                                    draft.selectedAlbums.append(
+                                        TVLibraryAlbumSelection(key: albKey, id: alb.id, name: alb.name, artist: alb.artist)
+                                    )
+                                }
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(alb.name)
+                                            .foregroundStyle(OLEDTheme.primaryText)
+                                            .lineLimit(1)
+                                        if !alb.artist.isEmpty {
+                                            Text(alb.artist)
+                                                .font(.caption)
+                                                .foregroundStyle(OLEDTheme.secondaryText)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Spacer()
+                                    if isChosen {
+                                        Image(systemName: "checkmark")
+                                            .foregroundStyle(OLEDTheme.crimsonLive)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1997,5 +2336,29 @@ private struct StandByLibraryConfigSheet: View {
                 }
             }
         }
+        .amrModalToastOverlay(session: session)
+    }
+}
+
+private struct LiveStandbyRTABackdropView: View {
+    let session: AMRSessionStore
+    let isCompactMobileLandscape: Bool
+    let isPaused: Bool
+
+    var body: some View {
+        VStack {
+            Spacer()
+            SpectralRTAView(
+                levels: session.rtaLevels,
+                sampleRateHz: session.playerStatus.sourceSampleRate ?? Int(session.playerStatus.audioDeviceSampleRate ?? 192000),
+                isAuthenticHiRes: session.playerStatus.spectralAnalysis?.isAuthentic ?? true,
+                isPlaying: session.playerStatus.isPlaying && !isPaused,
+                style: .standbyBackdrop
+            )
+            .frame(height: isCompactMobileLandscape ? 110 : 195)
+            .opacity(0.68)
+            .allowsHitTesting(false)
+        }
+        .ignoresSafeArea()
     }
 }

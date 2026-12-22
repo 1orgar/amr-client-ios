@@ -32,11 +32,11 @@ public struct PlaylistInfo: Codable, Sendable, Equatable, Hashable, Identifiable
         let protectedNames: Set<String> = [
             "music", "музыка", "library", "медиатека",
             "favorite songs", "favorites", "favourite songs", "favourites", "любимые песни", "избранное",
-            "amr queue", "очередь amr", "purchased", "покупки", "downloaded", "загружено",
+            "amr queue", "очередь amr", "amr buffer", "буфер amr",
+            "purchased", "покупки", "downloaded", "загружено",
             "recently added", "недавно добавленные", "recently played", "недавно прослушанные"
         ]
-        if protectedNames.contains(lower) { return true }
-        return lower.hasPrefix("amr ") || lower.contains("очередь amr")
+        return protectedNames.contains(lower)
     }
 
     enum CodingKeys: String, CodingKey {
@@ -209,6 +209,13 @@ public struct AlbumInfo: Codable, Sendable, Equatable, Hashable, Identifiable {
     public var isCompleteInLibrary: Bool?
     public var isLibraryView: Bool?
     public var dateAdded: Double?
+
+    /// Collision-free SwiftUI identity even when local Apple Music library albums omit catalog `id`.
+    public var stableId: String {
+        if !id.isEmpty { return id }
+        if let catalogAlbumId, !catalogAlbumId.isEmpty { return catalogAlbumId }
+        return "alb:\(artist.lowercased())::\(name.lowercased())"
+    }
 
     /// Clean 4-digit release year extracted from ISO-8601 (`2024-10-25T12:00:00Z`) or `YYYY-MM-DD` strings.
     public var formattedReleaseYear: String? {
@@ -407,6 +414,8 @@ public struct PlaybackQueueInfo: Codable, Sendable, Equatable {
     public var currentIndex: Int
     public var totalTracks: Int
     public var shuffle: Bool
+    public var revision: UInt64
+    public var stopAfterCurrent: Bool
     public var upcomingTracks: [TrackInfo]
     public var tracks: [TrackInfo]
     public var historyTracks: [TrackInfo]
@@ -416,6 +425,8 @@ public struct PlaybackQueueInfo: Codable, Sendable, Equatable {
         case currentIndex = "current_index"
         case totalTracks = "total_tracks"
         case shuffle
+        case revision
+        case stopAfterCurrent = "stop_after_current"
         case upcomingTracks = "upcoming_tracks"
         case tracks
         case historyTracks = "history_tracks"
@@ -426,6 +437,8 @@ public struct PlaybackQueueInfo: Codable, Sendable, Equatable {
         currentIndex: Int = 0,
         totalTracks: Int = 0,
         shuffle: Bool = false,
+        revision: UInt64 = 0,
+        stopAfterCurrent: Bool = false,
         upcomingTracks: [TrackInfo] = [],
         tracks: [TrackInfo] = [],
         historyTracks: [TrackInfo] = []
@@ -434,6 +447,8 @@ public struct PlaybackQueueInfo: Codable, Sendable, Equatable {
         self.currentIndex = currentIndex
         self.totalTracks = totalTracks
         self.shuffle = shuffle
+        self.revision = revision
+        self.stopAfterCurrent = stopAfterCurrent
         self.upcomingTracks = upcomingTracks
         self.tracks = tracks
         self.historyTracks = historyTracks
@@ -445,6 +460,14 @@ public struct PlaybackQueueInfo: Codable, Sendable, Equatable {
         self.currentIndex = try container.decodeIfPresent(Int.self, forKey: .currentIndex) ?? 0
         self.totalTracks = try container.decodeIfPresent(Int.self, forKey: .totalTracks) ?? 0
         self.shuffle = try container.decodeIfPresent(Bool.self, forKey: .shuffle) ?? false
+        if let revUInt = try? container.decodeIfPresent(UInt64.self, forKey: .revision) {
+            self.revision = revUInt
+        } else if let revInt = container.decodeFlexibleIntIfPresent(forKey: .revision), revInt >= 0 {
+            self.revision = UInt64(revInt)
+        } else {
+            self.revision = 0
+        }
+        self.stopAfterCurrent = container.decodeFlexibleBoolIfPresent(forKey: .stopAfterCurrent) ?? false
         self.upcomingTracks = try container.decodeIfPresent([TrackInfo].self, forKey: .upcomingTracks) ?? []
         self.tracks = try container.decodeIfPresent([TrackInfo].self, forKey: .tracks) ?? []
         self.historyTracks = try container.decodeIfPresent([TrackInfo].self, forKey: .historyTracks) ?? []

@@ -16,6 +16,9 @@ public actor DemoAMRTransport: AMRTransportProtocol {
     private var currentTrackIndex: Int = 0
     private var status: PlayerStatus
     private var dspState: DSPSettingsState
+    private var signalPathTopology = SignalPathTopologyConfig()
+    private var queueRevision: UInt64 = 1
+    private var preDuckVolume: Int?
     private var lateNightState: LateNightDRCState
     private var masteringState: MasteringRestorationState
     private var roomState: RoomAcousticState
@@ -30,6 +33,13 @@ public actor DemoAMRTransport: AMRTransportProtocol {
     private var dlnaDiscoveryEnabled: Bool = false
     private var localDMREnabled: Bool = true
     private var tvConfig: TVLibraryConfiguration = TVLibraryConfiguration()
+    private var softwareUpdateStatus = ServerSoftwareUpdateStatus(
+        currentVersion: "3.1.0-demo",
+        latestVersion: "3.1.0-demo",
+        phase: .upToDate,
+        updateAvailable: false,
+        canInstallRemotely: false
+    )
 
     private var playbackTickerTask: Task<Void, Never>?
     private var rtaTickerTask: Task<Void, Never>?
@@ -78,7 +88,10 @@ public actor DemoAMRTransport: AMRTransportProtocol {
                 isEnabled: true,
                 isCached: true,
                 verdict: "true_hires",
-                verdictTitle: "Verified True Hi-Res",
+                verdictTitle: AMRLocalization.pick(
+                    en: "Verified True Hi-Res",
+                    ru: "Подлинный Hi-Res"
+                ),
                 verdictDescription: AMRLocalization.pick(
                     en: "Authentic studio Hi-Res master: active ultrasonic content and full 24-bit depth verified.",
                     ru: "Подлинный студийный Hi-Res мастер: зафиксирована живая ультразвуковая составляющая и активность всех 24 бит."
@@ -123,16 +136,35 @@ public actor DemoAMRTransport: AMRTransportProtocol {
             sourceBitRate: 5120
         )
 
+        let passthroughPresetName = AMRLocalization.pick(
+            en: "Bit-Perfect Passthrough",
+            ru: "Bit-Perfect Passthrough (Прямой тракт)"
+        )
         let presets: [DSPPresetSummary] = [
             DSPPresetSummary(
                 id: "builtin_passthrough",
-                name: "Bit-Perfect Passthrough",
+                name: passthroughPresetName,
                 subtitle: AMRLocalization.pick(
                     en: "Direct bit-exact PCM transfer without oversampling or modulation",
                     ru: "Прямая побитовая передача PCM без оверсэмплинга и модуляции"
                 ),
                 isBuiltIn: true,
                 mode: "passthrough"
+            ),
+            DSPPresetSummary(
+                id: "builtin_dsd512_upnp_naa",
+                name: AMRLocalization.pick(
+                    en: "Network Native DSD512 (UPnP / AMR NAA • 7EC-Balanced)",
+                    ru: "Network Native DSD512 (UPnP / AMR NAA • 7EC-Balanced)"
+                ),
+                subtitle: AMRLocalization.pick(
+                    en: "7th-order 7EC-Balanced 1-bit modulator over SDM-Link / UPnP NAA (22.58 / 24.58 MHz)",
+                    ru: "Модулятор 7-го порядка 7EC-Balanced через SDM-Link / UPnP NAA (22.58 / 24.58 МГц)"
+                ),
+                isBuiltIn: true,
+                mode: "sdm_dop",
+                dsdRate: 512,
+                profile: "7EC-Balanced"
             ),
             DSPPresetSummary(
                 id: "builtin_dsd256_sacd",
@@ -149,24 +181,70 @@ public actor DemoAMRTransport: AMRTransportProtocol {
                 dsdRate: 256
             ),
             DSPPresetSummary(
-                id: "builtin_oversample_352",
-                name: "Reference 24/352.8 (Linear Phase)",
+                id: "builtin_dsd256_super_metal",
+                name: AMRLocalization.pick(
+                    en: "Super-Detail (DSD256 • 7EC-Super)",
+                    ru: "Сверхдетальность (DSD256 • 7EC-Super)"
+                ),
                 subtitle: AMRLocalization.pick(
-                    en: "8x integer oversampling via Accelerate AMX",
-                    ru: "Целочисленный оверсэмплинг 8x через Accelerate AMX"
+                    en: "Ultra-steep 7th-order modulator for maximum micro-dynamics",
+                    ru: "Модулятор 7-го порядка с предельной микродинамикой"
+                ),
+                isBuiltIn: true,
+                mode: "sdm_dop",
+                dsdRate: 256
+            ),
+            DSPPresetSummary(
+                id: "builtin_dsd128_transient",
+                name: AMRLocalization.pick(
+                    en: "Transient Speed (DSD128 • 7EC-Transient)",
+                    ru: "Транзиентная атака (DSD128 • 7EC-Transient)"
+                ),
+                subtitle: AMRLocalization.pick(
+                    en: "Minimum-phase filter + 7th-order modulator over DoP 5.6 MHz",
+                    ru: "Минимально-фазовый фильтр + модулятор 7-го порядка поверх DoP 5.6 МГц"
+                ),
+                isBuiltIn: true,
+                mode: "sdm_dop",
+                dsdRate: 128,
+                profile: "7EC-Transient"
+            ),
+            DSPPresetSummary(
+                id: "builtin_dsd64_spdif",
+                name: AMRLocalization.pick(
+                    en: "DoP 176.4k (DSD64 • Coax / Optical)",
+                    ru: "DoP 176.4k (DSD64 • Коаксиал / Оптика)"
+                ),
+                subtitle: AMRLocalization.pick(
+                    en: "7th-order SDM over S/PDIF & AES/EBU 176.4 kHz DoP carrier",
+                    ru: "Модуляция 7-го порядка для S/PDIF и AES/EBU (DoP 176.4 кГц)"
+                ),
+                isBuiltIn: true,
+                mode: "sdm_dop",
+                dsdRate: 64
+            ),
+            DSPPresetSummary(
+                id: "builtin_hq_nos_r2r",
+                name: AMRLocalization.pick(
+                    en: "Multibit / R2R 24-Bit (NOS 768k • LNS15)",
+                    ru: "Мультибит / R2R 24-бит (NOS 768k • LNS15)"
+                ),
+                subtitle: AMRLocalization.pick(
+                    en: "Sinc-M 262k oversampling + LNS15 shaper + ZOH sinc⁻¹ & FP64 ISP limiter",
+                    ru: "Sinc-M 262k + шейпер LNS15 + ZOH sinc⁻¹ и FP64 True-Peak лимитер"
                 ),
                 isBuiltIn: true,
                 mode: "hq_nos_pcm"
             ),
             DSPPresetSummary(
-                id: "builtin_hq_nos_r2r",
+                id: "builtin_hq_nos_r2r20_minphase",
                 name: AMRLocalization.pick(
-                    en: "Multibit / R2R (HQ PCM NOS • LNS15)",
-                    ru: "Мультибит / R2R (HQ PCM NOS • LNS15)"
+                    en: "Discrete R2R 20-bit (Zero Pre-Ring • LNS15)",
+                    ru: "Дискретный R2R 20-бит (Zero Pre-Ring • LNS15)"
                 ),
                 subtitle: AMRLocalization.pick(
-                    en: "Non-oversampling ladder filter with LNS15 noise shaping",
-                    ru: "Фильтр без оверсэмплинга с формированием шума LNS15"
+                    en: "True 20-bit MSB ladder masking + AMX 64k minimum-phase + LNS15 & ZOH sinc⁻¹",
+                    ru: "Строгое 20-битное R2R-маскирование + AMX 64k мин-фаза + LNS15 и ZOH sinc⁻¹"
                 ),
                 isBuiltIn: true,
                 mode: "hq_nos_pcm"
@@ -175,7 +253,7 @@ public actor DemoAMRTransport: AMRTransportProtocol {
 
         self.dspState = DSPSettingsState(
             activePresetId: "builtin_passthrough",
-            activePresetName: "Bit-Perfect Passthrough",
+            activePresetName: passthroughPresetName,
             activePresetSubtitle: AMRLocalization.pick(
                 en: "Direct bit-exact PCM transfer without oversampling or modulation",
                 ru: "Прямая побитовая передача PCM без оверсэмплинга и модуляции"
@@ -186,6 +264,7 @@ public actor DemoAMRTransport: AMRTransportProtocol {
             configuredMode: "passthrough",
             dsdRate: 256,
             profile: "balanced",
+            headroomDb: -0.5,
             isRunning: false,
             inputSampleRate: 192000,
             outputSampleRate: 192000,
@@ -312,9 +391,12 @@ public actor DemoAMRTransport: AMRTransportProtocol {
         }
         let demoRoomProfile = RoomAcousticProfile(
             id: "living-room-demo",
-            name: "Living Room — B&W 705 S3",
-            measuredOnDevice: "iPhone 18 Pro",
-            createdAt: "2026-11-28T18:20:00Z",
+            name: AMRLocalization.pick(
+                en: "Living Room — B&W 705 S3",
+                ru: "Гостиная — B&W 705 S3"
+            ),
+            measuredOnDevice: "iPhone Pro",
+            createdAt: "1764354000",
             measuredResponseDB: measuredResponse,
             targetCurveDB: targetCurve,
             correctedResponseDB: correctedResponse,
@@ -351,6 +433,33 @@ public actor DemoAMRTransport: AMRTransportProtocol {
             supportsDSDDoP: true,
             maxDSDRate: 256
         )
+        let holoRed = AudioOutputDevice(
+            id: 88,
+            uid: "dlna:demo-holo-red-sdmlink",
+            name: "Holo Audio Red (NAA)",
+            icon: "network",
+            currentSampleRate: 192000,
+            availableSampleRates: [44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000, 705600, 768000],
+            isDefault: false,
+            type: "dlna",
+            transportProtocol: "upnp_native_dsd",
+            manufacturer: "Holo Audio",
+            model: "Red SDM-Link",
+            isUSB: false,
+            maxBitDepth: 32,
+            supportsNOS: true,
+            supportsDSDDoP: true,
+            maxDSDRate: 512,
+            maxSampleRate: 768000,
+            supportsNativeDSD: true,
+            preferredDSDContainer: "dsd_u32_be",
+            preferredDSDMimeType: "audio/x-sdmlink",
+            isSDMLink: true,
+            hasSDMLinkCapability: true,
+            sdmLinkEnabled: true,
+            sdmLinkTransport: "udp-iso",
+            sdmLinkPort: 49153
+        )
         let bluos = AudioOutputDevice(
             id: 77,
             uid: "demo-bluos-node",
@@ -368,15 +477,15 @@ public actor DemoAMRTransport: AMRTransportProtocol {
             supportsNOS: false,
             supportsDSDDoP: false
         )
-        self.audioDevices = AudioDevicesResponse(devices: [chord, bluos], currentDevice: chord)
+        self.audioDevices = AudioDevicesResponse(devices: [chord, holoRed, bluos], currentDevice: chord)
 
         self.wledSettings = WLEDSettings(
             enabled: true,
             ip: "192.168.1.94",
-            udpPort: 4048,
-            mode: "ambient_vu",
+            udpPort: 21324,
+            mode: "vu_center",
             ledCount: 120,
-            brightness: 185,
+            brightness: 204,
             idleAutoOffSeconds: 300,
             idleSleeping: false
         )
@@ -527,6 +636,99 @@ public actor DemoAMRTransport: AMRTransportProtocol {
             eventContinuation.yield(.statusUpdated(status))
             return try .encoding(status, action: action)
 
+        case "step_volume", "amp_step_volume":
+            let delta = max(-10, min(10, params["delta"]?.intValue ?? params["step"]?.intValue ?? 1))
+            let maxVol = status.effectiveMaxVolume
+            let nextVol = max(0, min(maxVol, status.effectiveVolume + delta))
+            status.volume = nextVol
+            status.ampVolume = nextVol
+            if delta > 0 { status.ampMuted = false }
+            eventContinuation.yield(.statusUpdated(status))
+            return try .encoding([
+                "status": AnyCodable.string("ok"),
+                "volume": AnyCodable.int(nextVol),
+                "amp_volume": AnyCodable.int(nextVol)
+            ], action: action)
+
+        case "set_amp_power", "toggle_amp_power":
+            let targetOn = params["on"]?.boolValue
+                ?? params["powered_on"]?.boolValue
+                ?? params["power"]?.boolValue
+                ?? params["enabled"]?.boolValue
+                ?? !(status.ampPoweredOn ?? true)
+            status.ampPoweredOn = targetOn
+            status.ampWarmingUp = false
+            status.ampWarmupRemainingSec = 0
+            eventContinuation.yield(.statusUpdated(status))
+            return try .encoding([
+                "status": AnyCodable.string("ok"),
+                "amp_powered_on": AnyCodable.bool(targetOn),
+                "amp_volume": AnyCodable.int(status.effectiveVolume),
+                "amp_muted": AnyCodable.bool(status.ampMuted ?? false)
+            ], action: action)
+
+        case "reconnect_amp", "amp_reconnect":
+            status.ampConnected = true
+            status.ampReconnecting = false
+            status.ampReconnectAttempt = 0
+            status.ampLastError = nil
+            eventContinuation.yield(.statusUpdated(status))
+            return try .encoding([
+                "status": AnyCodable.string("ok"),
+                "amp_connected": AnyCodable.bool(true),
+                "amp_reconnecting": AnyCodable.bool(false)
+            ], action: action)
+
+        case "set_stereo_master_enforcement", "stereo_master_enforcement":
+            let enabled = params["enabled"]?.boolValue ?? params["stereo_master_enforced"]?.boolValue ?? !(status.isStereoMasterEnforced ?? false)
+            status.isStereoMasterEnforced = enabled
+            eventContinuation.yield(.statusUpdated(status))
+            return try .encoding([
+                "status": AnyCodable.string("ok"),
+                "stereo_master_enforced": AnyCodable.bool(enabled)
+            ], action: action)
+
+        case "get_stereo_master_enforcement":
+            return try .encoding([
+                "status": AnyCodable.string("ok"),
+                "stereo_master_enforced": AnyCodable.bool(status.isStereoMasterEnforced ?? false)
+            ], action: action)
+
+        case "set_stop_after_current", "toggle_stop_after_current", "stop_after_current":
+            let enabled = params["enabled"]?.boolValue
+                ?? params["stop_after_current"]?.boolValue
+                ?? !(status.stopAfterCurrent ?? false)
+            status.stopAfterCurrent = enabled
+            queueRevision &+= 1
+            var ack: [String: AnyCodable] = [
+                "status": .string("ok"),
+                "stop_after_current": .bool(enabled),
+                "queue_revision": .int(Int(queueRevision))
+            ]
+            if let mutId = params["client_mutation_id"]?.intValue {
+                ack["client_mutation_id"] = .int(mutId)
+            }
+            eventContinuation.yield(.statusUpdated(status))
+            eventContinuation.yield(.queueUpdated(currentQueueInfo()))
+            return try .encoding(ack, action: action)
+
+        case "get_signal_path_topology", "signal_path_topology":
+            var payload = signalPathTopology
+            if payload.deviceUid.isEmpty {
+                payload.deviceUid = "usb:chord-qutest"
+                payload.deviceName = status.audioDeviceName ?? "Chord Qutest (USB)"
+            }
+            return try .encoding(payload, action: action)
+
+        case "set_signal_path_topology":
+            throw AMRTransportError.serverError(
+                action: action,
+                message: AMRLocalization.pick(
+                    en: "Signal path topology is configured per output device in AMR Settings on Mac",
+                    ru: "Настройка тракта сигнала выполняется отдельно для каждого устройства вывода в настройках приложения AMR на Mac"
+                )
+            )
+
         case "toggle_amp_mute":
             status.ampMuted = !(status.ampMuted ?? false)
             eventContinuation.yield(.statusUpdated(status))
@@ -638,6 +840,8 @@ public actor DemoAMRTransport: AMRTransportProtocol {
             return try .encoding(currentQueueInfo(), action: action)
 
         case "queue_play_next":
+            var insertedCount = 0
+            let insertBase = min(demoTracks.count, currentTrackIndex + 1)
             if let dict = params["track"]?.dictionaryValue,
                let name = dict["name"]?.stringValue, !name.isEmpty {
                 let inserted = TrackInfo(
@@ -649,13 +853,58 @@ public actor DemoAMRTransport: AMRTransportProtocol {
                     hasArtwork: true,
                     artworkUrl: dict["artwork_url"]?.stringValue ?? "/assets/stations/jazz.png"
                 )
-                let insertIdx = min(demoTracks.count, currentTrackIndex + 1)
-                demoTracks.insert(inserted, at: insertIdx)
+                demoTracks.insert(inserted, at: insertBase)
+                insertedCount += 1
+            }
+            if let arr = params["tracks"]?.arrayValue {
+                var offset = 0
+                for item in arr {
+                    guard let dict = item.dictionaryValue,
+                          let name = dict["name"]?.stringValue, !name.isEmpty else { continue }
+                    let inserted = TrackInfo(
+                        id: dict["id"]?.stringValue ?? UUID().uuidString,
+                        name: name,
+                        artist: dict["artist"]?.stringValue ?? "",
+                        album: dict["album"]?.stringValue ?? "",
+                        duration: dict["duration"]?.doubleValue ?? 210,
+                        hasArtwork: true,
+                        artworkUrl: dict["artwork_url"]?.stringValue ?? "/assets/stations/jazz.png"
+                    )
+                    demoTracks.insert(inserted, at: min(demoTracks.count, insertBase + offset))
+                    offset += 1
+                    insertedCount += 1
+                }
+            }
+            if insertedCount > 0 {
+                queueRevision &+= 1
                 eventContinuation.yield(.queueUpdated(currentQueueInfo()))
             }
             return try .encoding(currentQueueInfo(), action: action)
 
+        case "queue_move", "move_queue_track":
+            let fromIdx = params["from"]?.intValue ?? params["from_index"]?.intValue ?? -1
+            let toIdx = params["to"]?.intValue ?? params["to_index"]?.intValue ?? -1
+            let upcomingStart = currentTrackIndex + 1
+            let upcomingCount = max(0, demoTracks.count - upcomingStart)
+            if fromIdx >= 0, toIdx >= 0, fromIdx < upcomingCount, toIdx < upcomingCount, fromIdx != toIdx {
+                let moved = demoTracks.remove(at: upcomingStart + fromIdx)
+                demoTracks.insert(moved, at: upcomingStart + toIdx)
+                queueRevision &+= 1
+                eventContinuation.yield(.queueUpdated(currentQueueInfo()))
+            }
+            var ack: [String: AnyCodable] = [
+                "status": .string("ok"),
+                "from": .int(fromIdx),
+                "to": .int(toIdx),
+                "queue_revision": .int(Int(queueRevision))
+            ]
+            if let mutId = params["client_mutation_id"]?.intValue {
+                ack["client_mutation_id"] = .int(mutId)
+            }
+            return try .encoding(ack, action: action)
+
         case "queue_add", "add_to_queue":
+            var appendedAny = false
             if let dict = params["track"]?.dictionaryValue,
                let name = dict["name"]?.stringValue, !name.isEmpty {
                 let appended = TrackInfo(
@@ -668,6 +917,27 @@ public actor DemoAMRTransport: AMRTransportProtocol {
                     artworkUrl: dict["artwork_url"]?.stringValue ?? "/assets/stations/jazz.png"
                 )
                 demoTracks.append(appended)
+                appendedAny = true
+            }
+            if let arr = params["tracks"]?.arrayValue {
+                for item in arr {
+                    guard let dict = item.dictionaryValue,
+                          let name = dict["name"]?.stringValue, !name.isEmpty else { continue }
+                    let appended = TrackInfo(
+                        id: dict["id"]?.stringValue ?? UUID().uuidString,
+                        name: name,
+                        artist: dict["artist"]?.stringValue ?? "",
+                        album: dict["album"]?.stringValue ?? "",
+                        duration: dict["duration"]?.doubleValue ?? 210,
+                        hasArtwork: true,
+                        artworkUrl: dict["artwork_url"]?.stringValue ?? "/assets/stations/jazz.png"
+                    )
+                    demoTracks.append(appended)
+                    appendedAny = true
+                }
+            }
+            if appendedAny {
+                queueRevision &+= 1
                 eventContinuation.yield(.queueUpdated(currentQueueInfo()))
             }
             return try .encoding(currentQueueInfo(), action: action)
@@ -677,6 +947,7 @@ public actor DemoAMRTransport: AMRTransportProtocol {
             let targetIdx = currentTrackIndex + 1 + upcomingIdx
             if upcomingIdx >= 0 && demoTracks.indices.contains(targetIdx) {
                 demoTracks.remove(at: targetIdx)
+                queueRevision &+= 1
                 eventContinuation.yield(.queueUpdated(currentQueueInfo()))
             }
             return try .encoding(currentQueueInfo(), action: action)
@@ -684,6 +955,7 @@ public actor DemoAMRTransport: AMRTransportProtocol {
         case "queue_clear":
             if currentTrackIndex + 1 < demoTracks.count {
                 demoTracks = Array(demoTracks.prefix(currentTrackIndex + 1))
+                queueRevision &+= 1
                 eventContinuation.yield(.queueUpdated(currentQueueInfo()))
             }
             return try .encoding(currentQueueInfo(), action: action)
@@ -712,19 +984,27 @@ public actor DemoAMRTransport: AMRTransportProtocol {
         case "get_artists":
             return try .encoding(ArtistsResponse(artists: artists), action: action)
 
-        case "get_library_artist_detail":
-            let artistName = params["artist"]?.stringValue ?? ""
+        case "get_artist_detail", "artist_detail", "get_library_artist_detail":
+            let artistName = params["artist"]?.stringValue ?? params["name"]?.stringValue ?? ""
+            let source = (params["source"]?.stringValue ?? (action == "get_library_artist_detail" ? "library" : "catalog")).lowercased()
             let matchedArtist = artists.first { $0.name.caseInsensitiveCompare(artistName) == .orderedSame }
             let matchedAlbums = albums.filter { $0.artist.caseInsensitiveCompare(artistName) == .orderedSame }
             let matchedSongs = demoTracks.filter { $0.artist.caseInsensitiveCompare(artistName) == .orderedSame }
             let artwork = matchedArtist?.artwork ?? matchedAlbums.first?.artwork ?? matchedSongs.first?.artworkUrl
             return try .encoding(
-                ArtistLibraryDetailResponse(
+                ArtistDetailResponse(
                     artist: matchedArtist?.name ?? artistName,
                     id: matchedArtist?.id,
+                    genre: matchedArtist?.genre ?? "Audiophile Jazz",
                     artwork: artwork,
+                    inLibrary: !matchedSongs.isEmpty || !matchedAlbums.isEmpty,
+                    isLibraryView: source == "library",
                     trackCount: matchedSongs.count,
                     albumCount: matchedAlbums.count,
+                    libraryTrackCount: matchedSongs.count,
+                    libraryAlbumCount: matchedAlbums.count,
+                    catalogTrackCount: matchedSongs.count,
+                    catalogAlbumCount: matchedAlbums.count,
                     albums: matchedAlbums,
                     songs: matchedSongs
                 ),
@@ -867,29 +1147,57 @@ public actor DemoAMRTransport: AMRTransportProtocol {
                 tvConfig.selectedPlaylistNames = arr.compactMap(\.stringValue)
             }
             if let m = params["albums_mode"]?.stringValue { tvConfig.albumsMode = m }
+            if let arr = params["selected_albums"]?.arrayValue {
+                tvConfig.selectedAlbums = arr.compactMap { item -> TVLibraryAlbumSelection? in
+                    guard let dict = item.dictionaryValue,
+                          let name = dict["name"]?.stringValue, !name.isEmpty else { return nil }
+                    return TVLibraryAlbumSelection(
+                        key: dict["key"]?.stringValue,
+                        id: dict["id"]?.stringValue ?? "",
+                        name: name,
+                        artist: dict["artist"]?.stringValue ?? ""
+                    )
+                }
+            }
             eventContinuation.yield(.tvLibraryConfigUpdated(tvConfig))
             return try .encoding(tvConfig, action: action)
 
         case "deselect_dlna_renderer":
             if let local = audioDevices.devices.first(where: { !$0.isDLNA }) {
-                audioDevices.currentDevice = local
-                status.audioDeviceName = local.name
-                status.isDlnaActive = false
-                eventContinuation.yield(.audioDevicesUpdated(audioDevices))
-                eventContinuation.yield(.statusUpdated(status))
+                applyDemoSelectedDevice(local)
             }
             return try .encoding(["status": "ok"], action: action)
 
         case "set_ducking", "ducking", "duck", "unduck":
             let enabled = params["enabled"]?.boolValue ?? (action != "unduck")
-            status.volume = enabled ? max(8, status.volume / 4) : 42
+            if enabled {
+                if !status.isDucked {
+                    preDuckVolume = status.isExternalAmpActive ? (status.ampVolume ?? status.volume) : status.volume
+                }
+                let baseVol = preDuckVolume ?? status.volume
+                let duckedVol = max(8, baseVol / 4)
+                if status.isExternalAmpActive {
+                    status.ampVolume = duckedVol
+                } else {
+                    status.volume = duckedVol
+                }
+            } else {
+                let restoredVol = preDuckVolume ?? 42
+                preDuckVolume = nil
+                if status.isExternalAmpActive {
+                    status.ampVolume = restoredVol
+                } else {
+                    status.volume = restoredVol
+                }
+            }
+            status.isDucked = enabled
             eventContinuation.yield(.statusUpdated(status))
             struct DemoDuckAck: Encodable {
                 let status: String
                 let is_ducked: Bool
                 let volume: Int
             }
-            return try .encoding(DemoDuckAck(status: "ok", is_ducked: enabled, volume: status.volume), action: action)
+            return try .encoding(DemoDuckAck(status: "ok", is_ducked: enabled, volume: status.effectiveVolume), action: action)
 
         case "trigger_cloud_sync":
             let synced = CloudSyncStatus(
@@ -952,11 +1260,11 @@ public actor DemoAMRTransport: AMRTransportProtocol {
 
         case "set_audio_device":
             let targetUID = params["uid"]?.stringValue
-            if let chosen = audioDevices.devices.first(where: { $0.uid == targetUID || String($0.id) == targetUID }) {
-                audioDevices.currentDevice = chosen
-                status.audioDeviceName = chosen.name
-                eventContinuation.yield(.audioDevicesUpdated(audioDevices))
-                eventContinuation.yield(.statusUpdated(status))
+            let targetID = params["id"]?.intValue
+            if let chosen = audioDevices.devices.first(where: {
+                $0.uid == targetUID || String($0.id) == targetUID || ($0.id == targetID && targetID != nil)
+            }) {
+                applyDemoSelectedDevice(chosen)
             }
             return try .encoding(audioDevices, action: action)
 
@@ -965,17 +1273,38 @@ public actor DemoAMRTransport: AMRTransportProtocol {
 
         case "select_dsp_preset":
             let presetKey = params["preset_id"]?.stringValue ?? params["id"]?.stringValue ?? params["name"]?.stringValue ?? "builtin_passthrough"
-            if let matched = dspState.presets.first(where: { $0.id == presetKey || $0.name == presetKey }) {
+            if let matched = dspState.presets.first(where: {
+                $0.id == presetKey
+                    || $0.name == presetKey
+                    || (presetKey == "Bit-Perfect Passthrough" && $0.id == "builtin_passthrough")
+            }) {
                 dspState.activePresetId = matched.id
+                dspState.configuredPresetId = matched.id
                 dspState.activePresetName = matched.name
                 dspState.activePresetSubtitle = matched.subtitle
                 dspState.mode = matched.mode
+                dspState.configuredMode = matched.mode
                 dspState.isRunning = (matched.mode != "passthrough")
                 dspState.dsdRate = matched.dsdRate
-                dspState.outputSampleRate = matched.name.contains("352.8") ? 352800 : (matched.mode == "sdm_dop" ? 176400 : 192000)
-                dspState.dopCarrierRate = matched.mode == "sdm_dop" ? 352800 : 192000
+                if matched.mode == "passthrough" {
+                    dspState.outputSampleRate = 0
+                    dspState.dopCarrierRate = 0
+                } else if matched.mode == "sdm_dop" {
+                    let carrier = matched.dsdRate >= 256 ? 705600 : (matched.dsdRate >= 128 ? 352800 : 176400)
+                    dspState.outputSampleRate = carrier
+                    dspState.dopCarrierRate = carrier
+                } else {
+                    let rate = matched.name.contains("768") ? 768000
+                        : (matched.name.contains("705.6") ? 705600
+                        : (matched.name.contains("384") ? 384000
+                        : (matched.name.contains("352.8") ? 352800 : 192000)))
+                    dspState.outputSampleRate = rate
+                    dspState.dopCarrierRate = 0
+                }
                 status.dspMode = matched.mode
-                status.dspBadge = matched.name
+                status.dspConfiguredMode = matched.mode
+                status.dspBadge = matched.mode == "passthrough" ? nil : matched.name
+                status.dspOutputSampleRate = dspState.outputSampleRate > 0 ? dspState.outputSampleRate : nil
                 recomputeBitPerfectState()
             }
             eventContinuation.yield(.dspPresetChanged(dspState))
@@ -1118,8 +1447,17 @@ public actor DemoAMRTransport: AMRTransportProtocol {
 
         case "set_wled_settings":
             if let en = params["enabled"]?.boolValue { wledSettings.enabled = en }
-            if let mode = params["mode"]?.stringValue { wledSettings.mode = mode }
-            if let br = params["brightness"]?.doubleValue { wledSettings.brightness = Int(br.rounded()) }
+            if let ip = params["ip"]?.stringValue { wledSettings.ip = ip }
+            if let ledCount = params["led_count"]?.intValue { wledSettings.ledCount = min(max(ledCount, 1), 480) }
+            if let mode = params["mode"]?.stringValue { wledSettings.mode = WLEDMode.normalize(mode) }
+            if let br = params["brightness"]?.doubleValue {
+                if br <= 1.0 {
+                    wledSettings.brightness = min(255, max(0, Int((br * 255.0).rounded())))
+                } else {
+                    wledSettings.brightness = min(255, max(0, Int(br.rounded())))
+                }
+            }
+            if let defTv = params["default_tv_mode"]?.boolValue { wledSettings.defaultTVMode = defTv }
             if let idle = params["idle_auto_off_seconds"]?.intValue { wledSettings.idleAutoOffSeconds = idle }
             eventContinuation.yield(.wledUpdated(wledSettings))
             return try .encoding(wledSettings, action: action)
@@ -1179,13 +1517,29 @@ public actor DemoAMRTransport: AMRTransportProtocol {
                     port: 8080,
                     primaryUrl: "http://127.0.0.1:8080",
                     ips: ["127.0.0.1"],
-                    version: "3.0.1-demo",
+                    version: "3.1.0-demo",
+                    updateAvailable: false,
+                    latestVersion: "3.1.0-demo",
                     aiCuratorEnabled: true,
                     isAppleSilicon: true,
                     platform: "macOS"
                 ),
                 action: action
             )
+
+        case "get_software_update_status", "software_update_status":
+            return try .encoding(softwareUpdateStatus, action: action)
+
+        case "check_for_updates", "check_software_update":
+            softwareUpdateStatus.phase = .upToDate
+            softwareUpdateStatus.updateAvailable = false
+            softwareUpdateStatus.isBusy = false
+            softwareUpdateStatus.lastCheckedAt = Date().timeIntervalSince1970
+            eventContinuation.yield(.softwareUpdateStatusUpdated(softwareUpdateStatus))
+            return try .encoding(softwareUpdateStatus, action: action)
+
+        case "install_software_update", "start_software_update":
+            return try .encoding(softwareUpdateStatus, action: action)
 
         case "get_digital_booklet":
             let reqAlbum = params["album"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1211,15 +1565,30 @@ public actor DemoAMRTransport: AMRTransportProtocol {
                 albumName: targetAlbum ?? "Blue Note Tokyo Sessions",
                 artistName: params["artist"]?.stringValue ?? status.track?.artist ?? "Kenji Sato Trio",
                 hasBooklet: true,
-                source: "Demo Liner Notes",
+                source: AMRLocalization.pick(en: "Demo Liner Notes", ru: "Демо-буклет сессии"),
                 pageCount: 1,
-                pages: [BookletPageInfo(pageNumber: 1, title: "Session Recording Notes", caption: "Recorded direct to 24-bit/192kHz PCM at Blue Note Studio Tokyo.")],
+                pages: [
+                    BookletPageInfo(
+                        pageNumber: 1,
+                        title: AMRLocalization.pick(en: "Session Recording Notes", ru: "Заметки со студийной сессии"),
+                        caption: AMRLocalization.pick(
+                            en: "Recorded direct to 24-bit/192kHz PCM at Blue Note Studio Tokyo.",
+                            ru: "Прямая двухканальная запись в 24-бит / 192 кГц PCM в студии Blue Note Tokyo."
+                        )
+                    )
+                ],
                 editorial: BookletEditorialContent(
-                    headline: "Pure Acoustic Trio Session",
-                    summary: "Captured with a single stereo ribbon pair and zero dynamic compression during mastering.",
+                    headline: AMRLocalization.pick(en: "Pure Acoustic Trio Session", ru: "Живая акустическая сессия трио"),
+                    summary: AMRLocalization.pick(
+                        en: "Captured with a single stereo ribbon pair and zero dynamic compression during mastering.",
+                        ru: "Записано на стереопару ленточных микрофонов без динамической компрессии на мастеринге."
+                    ),
                     recordLabel: "AMR Reference Masters",
                     releaseDate: "2026-09-14",
-                    genres: ["Acoustic Jazz", "Audiophile Reference"]
+                    genres: [
+                        AMRLocalization.pick(en: "Acoustic Jazz", ru: "Акустический джаз"),
+                        AMRLocalization.pick(en: "Audiophile Reference", ru: "Аудиофильский эталон")
+                    ]
                 ),
                 trackCredits: demoTracks.enumerated().map { idx, t in
                     BookletTrackCreditInfo(
@@ -1278,8 +1647,12 @@ public actor DemoAMRTransport: AMRTransportProtocol {
             if let qName = params["queue_name"]?.stringValue, !qName.isEmpty {
                 status.playlist = qName
             }
-            let requestedId = params["tracks"]?.arrayValue?.first?.dictionaryValue?["id"]?.stringValue
-            let requestedIdx = max(0, params["startIndex"]?.intValue ?? 0)
+            let tracksArr = params["tracks"]?.arrayValue ?? []
+            let requestedIdx = max(0, params["start_index"]?.intValue ?? params["startIndex"]?.intValue ?? 0)
+            let targetTrackDict = tracksArr.indices.contains(requestedIdx)
+                ? tracksArr[requestedIdx].dictionaryValue
+                : tracksArr.first?.dictionaryValue
+            let requestedId = targetTrackDict?["id"]?.stringValue
             if shuffle {
                 currentTrackIndex = demoTracks.isEmpty ? 0 : Int.random(in: 0..<demoTracks.count)
             } else if let requestedId,
@@ -1357,7 +1730,9 @@ public actor DemoAMRTransport: AMRTransportProtocol {
             return try .encoding(aiSettings, action: action)
 
         case "ai_curate", "ai_curate_from_track":
-            let prompt = params["prompt"]?.stringValue ?? params["name"]?.stringValue ?? "Audiophile Night Session"
+            let prompt = params["prompt"]?.stringValue
+                ?? params["name"]?.stringValue
+                ?? AMRLocalization.pick(en: "Audiophile Night Session", ru: "Ночная аудиофильская сессия")
             let autoPlay = params["auto_play"]?.boolValue ?? false
             if autoPlay {
                 demoTracks.shuffle()
@@ -1368,10 +1743,17 @@ public actor DemoAMRTransport: AMRTransportProtocol {
             let res = AICurateResult(
                 status: "ok",
                 prompt: prompt,
-                title: "Neural Mix: \(prompt)",
-                subtitle: "Apple Neural Engine • DR14 Reference Wave",
-                tags: ["24-bit Hi-Res", "DR14", "Bit-Perfect"],
-                engine: "Neural Engine (Demo)",
+                title: AMRLocalization.pick(en: "Neural Mix: \(prompt)", ru: "ИИ-подборка: \(prompt)"),
+                subtitle: AMRLocalization.pick(
+                    en: "Apple Neural Engine • DR14 Reference Wave",
+                    ru: "Apple Neural Engine • Эталонный поток DR14"
+                ),
+                tags: [
+                    AMRLocalization.pick(en: "24-bit Hi-Res", ru: "24-бит Hi-Res"),
+                    "DR14",
+                    "Bit-Perfect"
+                ],
+                engine: AMRLocalization.pick(en: "Neural Engine (Demo)", ru: "Neural Engine (Демо)"),
                 seedQueries: ["Kenji Sato Trio", "Solenne Ensemble"],
                 confidence: 0.96,
                 songs: demoTracks,
@@ -1382,8 +1764,8 @@ public actor DemoAMRTransport: AMRTransportProtocol {
             return try .encoding(res, action: action)
 
         case "build_sonic_bridge":
-            let fromQ = params["from_query"]?.stringValue ?? "Acoustic Jazz"
-            let toQ = params["to_query"]?.stringValue ?? "Analog Electronica"
+            let fromQ = params["from_query"]?.stringValue ?? AMRLocalization.pick(en: "Acoustic Jazz", ru: "Акустический джаз")
+            let toQ = params["to_query"]?.stringValue ?? AMRLocalization.pick(en: "Analog Electronica", ru: "Аналоговая электроника")
             let autoPlay = params["auto_play"]?.boolValue ?? false
             if autoPlay {
                 currentTrackIndex = 0
@@ -1397,10 +1779,19 @@ public actor DemoAMRTransport: AMRTransportProtocol {
                 toQuery: toQ,
                 fromLabel: fromQ,
                 toLabel: toQ,
-                title: "Sonic Bridge: \(fromQ) → \(toQ)",
-                subtitle: "6-step harmonic vector morph across tempo and timbre",
-                tags: ["Smooth Transition", "DR13"],
-                engine: "Acoustic Vector Graph (Demo)",
+                title: AMRLocalization.pick(
+                    en: "Sonic Bridge: \(fromQ) → \(toQ)",
+                    ru: "Sonic Bridge: \(fromQ) → \(toQ)"
+                ),
+                subtitle: AMRLocalization.pick(
+                    en: "6-step harmonic vector morph across tempo and timbre",
+                    ru: "6-шаговый гармонический переход по темпу и тембру"
+                ),
+                tags: [
+                    AMRLocalization.pick(en: "Smooth Transition", ru: "Плавный переход"),
+                    "DR13"
+                ],
+                engine: AMRLocalization.pick(en: "Acoustic Vector Graph (Demo)", ru: "Акустический граф (Демо)"),
                 stepCount: demoTracks.count,
                 cosineDistance: 0.24,
                 songs: demoTracks,
@@ -1474,6 +1865,62 @@ public actor DemoAMRTransport: AMRTransportProtocol {
 
     // MARK: - Internal Helpers & Loops
 
+    private func applyDemoSelectedDevice(_ chosen: AudioOutputDevice) {
+        audioDevices.devices = audioDevices.devices.map { item in
+            var copy = item
+            copy.isDefault = (item.uid == chosen.uid)
+            return copy
+        }
+        var active = chosen
+        active.isDefault = true
+        audioDevices.currentDevice = active
+        status.audioDeviceName = active.name
+        status.isDlnaActive = active.isDLNA
+        status.isUpnpNativeDsd = active.isTrueNativeDSD
+        status.upnpDsdContainer = active.preferredDSDContainer
+
+        dspState.outputDeviceName = active.name
+        dspState.isDlnaActive = active.isDLNA
+        dspState.isSdmLink = active.isSDMLink
+        dspState.sdmLinkTransport = active.sdmLinkTransport ?? (active.isSDMLink ? "udp-iso" : "")
+        dspState.sdmLinkWireFormat = active.isSDMLink ? (active.preferredDSDContainer ?? "dsd_u32_be") : ""
+        dspState.sdmLinkPort = active.sdmLinkPort ?? 0
+        dspState.sdmLinkBufferPermille = active.isSDMLink ? 520 : 0
+        dspState.isUpnpNativeDsd = active.isTrueNativeDSD
+        dspState.upnpDsdContainer = active.preferredDSDContainer ?? "dff"
+        dspState.upnpDsdMime = active.preferredDSDMimeType ?? "audio/x-dff"
+        dspState.usbDacAvailable = !active.isDLNA && active.isUSB
+        dspState.supportsNosPcm = active.supportsNOS
+        dspState.supportsDsdDop = active.supportsDSDDoP
+        dspState.maxDsdRate = active.maxDSDRate ?? 0
+        dspState.activeOutputTransport = active.isNetworkDSPCapable
+            ? "upnp_native_dsd"
+            : (active.isDLNA ? (active.transportProtocol ?? "dlna") : "usb")
+
+        let exceedsMaxDsd = dspState.mode == "sdm_dop"
+            && dspState.dsdRate > 0
+            && dspState.effectiveMaxDSDRate > 0
+            && dspState.dsdRate > dspState.effectiveMaxDSDRate
+        if (dspState.isBlockedNetworkDevice || exceedsMaxDsd) && dspState.mode != "passthrough" {
+            dspState.mode = "passthrough"
+            dspState.configuredMode = "passthrough"
+            dspState.activePresetId = "builtin_passthrough"
+            dspState.configuredPresetId = "builtin_passthrough"
+            dspState.isRunning = false
+            dspState.outputSampleRate = 0
+            dspState.dopCarrierRate = 0
+            status.dspMode = "passthrough"
+            status.dspConfiguredMode = "passthrough"
+            status.dspBadge = nil
+            status.dspOutputSampleRate = nil
+        }
+
+        recomputeBitPerfectState()
+        eventContinuation.yield(.audioDevicesUpdated(audioDevices))
+        eventContinuation.yield(.dspSettingsUpdated(dspState))
+        eventContinuation.yield(.statusUpdated(status))
+    }
+
     private func recomputeBitPerfectState() {
         let anyProcessing = (dspState.mode != "passthrough")
             || roomState.enabled
@@ -1500,7 +1947,12 @@ public actor DemoAMRTransport: AMRTransportProtocol {
         guard status.isPlaying else { return }
         status.position += 1.0
         if status.position >= status.duration {
-            if status.repeatMode == "one" {
+            if status.stopAfterCurrent == true {
+                status.stopAfterCurrent = false
+                status.playerState = "paused"
+                status.position = 0
+                eventContinuation.yield(.statusUpdated(status))
+            } else if status.repeatMode == "one" {
                 status.position = 0
                 eventContinuation.yield(.statusUpdated(status))
             } else {
@@ -1557,6 +2009,8 @@ public actor DemoAMRTransport: AMRTransportProtocol {
             currentIndex: currentTrackIndex,
             totalTracks: demoTracks.count,
             shuffle: status.shuffle,
+            revision: queueRevision,
+            stopAfterCurrent: status.stopAfterCurrent ?? false,
             upcomingTracks: upcoming,
             tracks: demoTracks,
             historyTracks: history
@@ -1721,7 +2175,7 @@ public actor DemoAMRTransport: AMRTransportProtocol {
             isTokenExpired: false,
             isAccountsMatched: isAuthorized,
             message: isAuthorized
-                ? AMRLocalization.pick(en: "Apple Music synchronized • Demo Mode", ru: "Apple Music синхронизирована • Demo Mode")
+                ? AMRLocalization.pick(en: "Apple Music synchronized • Demo Mode", ru: "Apple Music синхронизирована • Демо-режим")
                 : AMRLocalization.pick(en: "Apple ID authorization required", ru: "Требуется вход через Apple ID")
         )
     }

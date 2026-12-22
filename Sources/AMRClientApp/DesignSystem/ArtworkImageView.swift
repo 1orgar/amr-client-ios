@@ -49,24 +49,43 @@ public struct ArtworkImageView: View {
     public let transport: (any AMRTransportProtocol)?
     public var cornerRadius: CGFloat
     public var fallbackSymbol: String
+    public var maxPixelSize: Int?
+    public var contentMode: ContentMode
+    public var trackSignature: String?
 
     @State private var uiImage: UIImage?
     @State private var bundledAssetName: String?
+    @State private var loadedTrackSignature: String?
 
     public init(
         artworkPath: String?,
         transport: (any AMRTransportProtocol)?,
         cornerRadius: CGFloat = 12,
-        fallbackSymbol: String = "music.note"
+        fallbackSymbol: String = "music.note",
+        maxPixelSize: Int? = nil,
+        contentMode: ContentMode = .fill,
+        trackSignature: String? = nil
     ) {
         self.artworkPath = artworkPath
         self.transport = transport
         self.cornerRadius = cornerRadius
         self.fallbackSymbol = fallbackSymbol
+        self.maxPixelSize = maxPixelSize
+        self.contentMode = contentMode
+        self.trackSignature = trackSignature
     }
 
     private var targetMaxPixelSize: Int {
-        cornerRadius >= 16 ? 960 : 320
+        if let maxPixelSize {
+            return maxPixelSize
+        }
+        if cornerRadius <= 9 {
+            return 240
+        }
+        if cornerRadius <= 13 {
+            return 520
+        }
+        return 1024
     }
 
     private var taskKey: String {
@@ -83,11 +102,12 @@ public struct ArtworkImageView: View {
             if let bundledAssetName {
                 Image(bundledAssetName)
                     .resizable()
-                    .aspectRatio(contentMode: .fill)
+                    .aspectRatio(contentMode: contentMode)
             } else if let uiImage {
                 Image(uiImage: uiImage)
                     .resizable()
-                    .aspectRatio(contentMode: .fill)
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: contentMode)
             } else {
                 Image(systemName: fallbackSymbol)
                     .font(.system(size: cornerRadius > 16 ? 42 : 18, weight: .semibold))
@@ -106,15 +126,22 @@ public struct ArtworkImageView: View {
 
     private func loadArtwork() async {
         let trimmed = artworkPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let sig = trackSignature?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isSameTrackUpgrade = !sig.isEmpty && sig == loadedTrackSignature && (uiImage != nil || bundledAssetName != nil)
+
         guard !trimmed.isEmpty else {
-            uiImage = nil
-            bundledAssetName = nil
+            if !isSameTrackUpgrade {
+                uiImage = nil
+                bundledAssetName = nil
+                loadedTrackSignature = nil
+            }
             return
         }
 
         if let immediateAsset = ArtworkCacheManager.bundledAssetName(for: trimmed) {
             bundledAssetName = immediateAsset
             uiImage = nil
+            loadedTrackSignature = sig.isEmpty ? nil : sig
             return
         }
 
@@ -123,12 +150,16 @@ public struct ArtworkImageView: View {
         if let hit = DecodedArtworkImageCache.shared.image(forKey: decodedKey) {
             bundledAssetName = nil
             uiImage = hit
+            loadedTrackSignature = sig.isEmpty ? nil : sig
             return
         }
 
-        // Prevent stale artwork flash when SwiftUI reuses a row for a different track
-        bundledAssetName = nil
-        uiImage = nil
+        // Keep existing cover visible on same-track URL upgrades (e.g. `/api/artwork/search` -> CDN URL);
+        // only clear placeholder when switching to a genuinely different track/row.
+        if !isSameTrackUpgrade {
+            bundledAssetName = nil
+            uiImage = nil
+        }
 
         do {
             let resolved = try await ArtworkCacheManager.shared.resolveArtwork(
@@ -140,19 +171,25 @@ public struct ArtworkImageView: View {
             case .bundledAsset(let name):
                 bundledAssetName = name
                 uiImage = nil
+                loadedTrackSignature = sig.isEmpty ? nil : sig
             case .imageData(let data):
                 let decoded = await DecodedArtworkImageCache.decodeOffMainThread(data: data, maxPixelSize: maxPx)
                 if Task.isCancelled { return }
                 if let decoded {
                     DecodedArtworkImageCache.shared.store(decoded, forKey: decodedKey)
+                    bundledAssetName = nil
+                    uiImage = decoded
+                    loadedTrackSignature = sig.isEmpty ? nil : sig
+                } else if !isSameTrackUpgrade {
+                    bundledAssetName = nil
+                    uiImage = nil
                 }
-                bundledAssetName = nil
-                uiImage = decoded
             }
         } catch {
-            if !Task.isCancelled {
+            if !Task.isCancelled && !isSameTrackUpgrade {
                 bundledAssetName = nil
                 uiImage = nil
+                loadedTrackSignature = nil
             }
         }
     }

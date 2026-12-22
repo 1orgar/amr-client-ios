@@ -111,7 +111,7 @@ public struct WelcomeConnectionView: View {
                     }
                 }
             )
-            .presentationDetents([.medium])
+            .presentationDetents([.medium, .large])
         }
     }
 
@@ -391,7 +391,8 @@ public struct WelcomeConnectionView: View {
                         Button {
                             HapticsManager.tap()
                             Task {
-                                await session.connect(to: server.toHostProfile())
+                                let profile = await session.bonjourService.resolveConnectableProfile(for: server)
+                                await session.connect(to: profile)
                             }
                         } label: {
                             HStack(spacing: 12) {
@@ -463,10 +464,12 @@ private struct ManualConnectSheet: View {
                     header: Text(AMRLocalization.string("manual.section_server", en: "Mac Server Address", ru: "Адрес сервера Mac")),
                     footer: Text(AMRLocalization.string("manual.footer_hint", en: "Enter your Mac's local IP address (e.g. 192.168.1.42) or Bonjour hostname (e.g. studio.local).", ru: "Укажите локальный IP-адрес Mac (например 192.168.1.42) или имя .local."))
                 ) {
-                    TextField("192.168.1.42", text: $host)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
+                    TextField(text: $host, prompt: Text(verbatim: "192.168.1.42")) {
+                        EmptyView()
+                    }
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
                     TextField(AMRLocalization.string("manual.port", en: "Port (8080)", ru: "Порт (8080)"), text: $port)
                         .keyboardType(.numberPad)
                     TextField(AMRLocalization.string("manual.name_optional", en: "Friendly Name (optional)", ru: "Название (необязательно)"), text: $name)
@@ -511,7 +514,7 @@ private struct AboutAndDemoSheet: View {
                         AMRLocalization.string(
                             "about.description",
                             en: "Control bit-perfect playback, DAC output, DSP oversampling, room calibration, amplifier volume, and AI curation on your Mac.",
-                            ru: "Управляйте bit-perfect воспроизведением, ЦАП, DSP-фильтрами, рум-коррекцией, громкостью усилителя и AI-куратором на вашем Mac."
+                            ru: "Управляйте bit-perfect воспроизведением, ЦАП, DSP-фильтрами, рум-коррекцией, громкостью усилителя и ИИ-куратором на вашем Mac."
                         )
                     )
                     .font(.subheadline)

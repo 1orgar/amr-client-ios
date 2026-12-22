@@ -1,5 +1,7 @@
 import AMRKit
+import QuartzCore
 import SwiftUI
+import UIKit
 
 /// Strict pure-OLED AMR Now Playing deck matching `AMRMac/Web` (`#view-now-playing`) 1:1 in geometry,
 /// typography, badge hierarchy, interactive artwork physics, and transport button sizes/colors.
@@ -14,6 +16,7 @@ public struct NowPlayingPaneView: View {
     public var onOpenTVMode: (() -> Void)?
     public var onNavigateToAlbum: ((AlbumInfo) -> Void)?
     public var onLaunchSonicBridge: ((String) -> Void)?
+    public var onModalPresentationChange: ((Bool) -> Void)?
 
     #if DEBUG
     @State private var showSignalPath = false
@@ -25,6 +28,8 @@ public struct NowPlayingPaneView: View {
     @State private var showTrackActions = false
     @State private var showAlbumSheet = false
     @State private var resolvedAlbum: AlbumInfo?
+    @State private var showArtistSheet = false
+    @State private var resolvedArtist: ArtistInfo?
     @State private var isDraggingVolume = false
     @State private var localVolumeDraft: Double = 0
     @State private var artworkDragOffset: CGSize = .zero
@@ -38,7 +43,8 @@ public struct NowPlayingPaneView: View {
         onDismiss: (() -> Void)? = nil,
         onOpenTVMode: (() -> Void)? = nil,
         onNavigateToAlbum: ((AlbumInfo) -> Void)? = nil,
-        onLaunchSonicBridge: ((String) -> Void)? = nil
+        onLaunchSonicBridge: ((String) -> Void)? = nil,
+        onModalPresentationChange: ((Bool) -> Void)? = nil
     ) {
         self.session = session
         self.isModalSheet = isModalSheet
@@ -48,15 +54,36 @@ public struct NowPlayingPaneView: View {
         self.onOpenTVMode = onOpenTVMode
         self.onNavigateToAlbum = onNavigateToAlbum
         self.onLaunchSonicBridge = onLaunchSonicBridge
+        self.onModalPresentationChange = onModalPresentationChange
     }
 
     private var isStreamLoading: Bool {
-        session.playerStatus.isStreamStalled == true
+        session.playerStatus.isAmpWarmingUp
+            || session.playerStatus.isStreamStalled == true
             || session.playerStatus.isBuffering == true
             || session.playerStatus.isStagingBuffer == true
     }
 
+    private var isAnySheetPresented: Bool {
+        showSignalPath || showSystemInfo || showTrackActions || showAlbumSheet || showArtistSheet
+    }
+
     private var streamLoadingPillText: String? {
+        if session.playerStatus.isAmpWarmingUp {
+            let cleanBrand = (session.playerStatus.ampBrandName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rem = max(0, session.playerStatus.ampWarmupRemainingSec ?? session.playerStatus.ampPowerOnDelaySec ?? 5)
+            if !cleanBrand.isEmpty {
+                if rem > 0 {
+                    return AMRLocalization.format("amp.warmup_countdown", en: "⚡ Powering on %@ (%ds)…", ru: "⚡ Включение %@ (%d с)…", cleanBrand, rem)
+                }
+                return AMRLocalization.format("amp.warmup_plain", en: "⚡ Powering on %@…", ru: "⚡ Включение %@…", cleanBrand)
+            } else {
+                if rem > 0 {
+                    return AMRLocalization.format("amp.warmup_generic_countdown", en: "⚡ Powering on amplifier (%ds)…", ru: "⚡ Включение усилителя (%d с)…", rem)
+                }
+                return AMRLocalization.string("amp.warmup_generic_plain", en: "⚡ Powering on amplifier…", ru: "⚡ Включение усилителя…")
+            }
+        }
         if session.playerStatus.isStreamStalled == true {
             return AMRLocalization.string("player.cdn_waiting", en: "Waiting for Apple Music CDN…", ru: "Ожидание CDN Apple Music…")
         }
@@ -68,17 +95,20 @@ public struct NowPlayingPaneView: View {
 
     public var body: some View {
         let showsVolume = session.playerStatus.isVolumeControlAvailable
-        let horizPad: CGFloat = isDesktopSplit ? 28 : 20
-        let bottomClearance: CGFloat = isModalSheet
-            ? 24
-            : (isDesktopSplit ? 24 : max(24, bottomDockInset + 14))
+        let horizPad: CGFloat = isDesktopSplit ? 30 : 20
+        let topPad: CGFloat = isModalSheet ? 4 : (isDesktopSplit ? 18 : 10)
+        let extraDockClearance: CGFloat = (!isModalSheet && !isDesktopSplit && bottomDockInset > 0) ? bottomDockInset : 0
 
         return GeometryReader { geo in
             let containerWidth = max(240, geo.size.width - horizPad * 2)
-            let isCompactHeight = geo.size.height < 780
-            let heightCapRatio: CGFloat = isDesktopSplit ? 0.42 : (isCompactHeight ? 0.365 : 0.42)
-            let absoluteMaxSide: CGFloat = isDesktopSplit ? 380 : 400
-            let artworkSide = max(180, min(containerWidth, absoluteMaxSide, geo.size.height * heightCapRatio))
+            let metrics = PlayerVerticalMetrics(
+                containerWidth: containerWidth,
+                containerHeight: geo.size.height - extraDockClearance,
+                isDesktopSplit: isDesktopSplit,
+                isModalSheet: isModalSheet,
+                showsVolume: showsVolume
+            )
+            let artworkSide = metrics.artworkSide
             let artRadius: CGFloat = 16
             let dragScale = max(0.92, 1.0 - abs(artworkDragOffset.width) / 1000.0 - max(0, artworkDragOffset.height) / 1200.0)
 
@@ -87,31 +117,49 @@ public struct NowPlayingPaneView: View {
 
                 VStack(spacing: 0) {
                     if isModalSheet {
-                        Capsule()
-                            .fill(OLEDTheme.borderBright)
-                            .frame(width: 40, height: 4.5)
-                            .padding(.top, 8)
-                            .padding(.bottom, 8)
+                        Button {
+                            HapticsManager.tap()
+                            onDismiss?()
+                        } label: {
+                            Capsule()
+                                .fill(Color.white.opacity(0.28))
+                                .frame(width: 38, height: 5)
+                                .frame(width: 96, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(AMRLocalization.string("player.collapse", en: "Close Player", ru: "Свернуть плеер"))
+                        .padding(.top, 4)
+                        .padding(.bottom, 2)
                     }
 
                     headerBar
 
-                    Spacer(minLength: 10)
+                    Spacer(minLength: 0)
+                        .frame(maxHeight: metrics.headerToArt)
 
-                    // 1:1 Square Artwork (`min(100%, 400px, 42vh)`, `border-radius: 16px`, `scale(1)`)
+                    // 1:1 Square Artwork (`border-radius: 16px`, full container width when space allows)
                     ZStack {
                         ArtworkImageView(
-                            artworkPath: session.playerStatus.track?.artworkUrl,
+                            artworkPath: session.playerStatus.track?.resolvedArtworkPath,
                             transport: session.currentTransport,
                             cornerRadius: artRadius,
-                            fallbackSymbol: "hifispeaker.fill"
+                            fallbackSymbol: "hifispeaker.fill",
+                            trackSignature: session.playerStatus.track?.canonicalTrackSignature
                         )
 
-                        if let motionURL = session.currentMotionArtworkURL, !isMotionSuppressed {
+                        if isTabVisible,
+                           !isMotionSuppressed,
+                           !showSignalPath,
+                           !showSystemInfo,
+                           !showTrackActions,
+                           !showAlbumSheet,
+                           !showArtistSheet,
+                           let motionURL = session.currentMotionArtworkURL {
                             MotionArtworkOverlayView(
                                 videoURL: motionURL,
                                 headers: session.currentMotionArtworkHeaders,
-                                isPlaying: session.playerStatus.isPlaying && isTabVisible,
+                                isPlaying: session.playerStatus.isPlaying,
                                 cornerRadius: artRadius,
                                 showBadge: false
                             )
@@ -154,26 +202,27 @@ public struct NowPlayingPaneView: View {
                             }
                     )
 
-                    Spacer(minLength: 10)
+                    VStack(spacing: 0) {
+                        trackMetadataRow
+                            .padding(.bottom, metrics.metaToScrub)
 
-                    trackMetadataRow
+                        pllScrubberSection
+                            .padding(.bottom, metrics.scrubToTransport)
 
-                    Spacer(minLength: 10)
+                        transportControlsRow
 
-                    pllScrubberSection
-
-                    Spacer(minLength: 10)
-
-                    transportControlsRow
-
-                    if showsVolume {
-                        Spacer(minLength: 8)
-                        volumeControlSection
+                        if showsVolume {
+                            volumeControlSection
+                                .padding(.top, metrics.transportToVolume)
+                        }
                     }
+                    .padding(.top, metrics.artToMeta)
+
+                    Spacer(minLength: 0)
                 }
                 .padding(.horizontal, horizPad)
-                .padding(.top, isModalSheet ? 4 : (isDesktopSplit ? 18 : 10))
-                .padding(.bottom, bottomClearance)
+                .padding(.top, topPad)
+                .padding(.bottom, metrics.bottomPad + extraDockClearance)
                 .frame(width: geo.size.width, height: geo.size.height)
             }
         }
@@ -194,6 +243,7 @@ public struct NowPlayingPaneView: View {
                     },
                     onLaunchSonicBridge: onLaunchSonicBridge
                 )
+                .environment(\.openInlineBooklet, nil)
             }
         }
         .sheet(isPresented: $showAlbumSheet) {
@@ -202,7 +252,13 @@ public struct NowPlayingPaneView: View {
                     AlbumDetailView(
                         session: session,
                         album: resolvedAlbum,
-                        onLaunchSonicBridge: onLaunchSonicBridge
+                        onLaunchSonicBridge: { seed in
+                            showAlbumSheet = false
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(360))
+                                onLaunchSonicBridge?(seed)
+                            }
+                        }
                     )
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
@@ -212,7 +268,47 @@ public struct NowPlayingPaneView: View {
                         }
                     }
                 }
+                .environment(\.openInlineBooklet, nil)
+                .amrModalToastOverlay(session: session)
             }
+        }
+        .sheet(isPresented: $showArtistSheet) {
+            if let resolvedArtist {
+                NavigationStack {
+                    ArtistDetailView(
+                        session: session,
+                        artist: resolvedArtist,
+                        initialSource: "catalog",
+                        onLaunchSonicBridge: { seed in
+                            showArtistSheet = false
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(360))
+                                onLaunchSonicBridge?(seed)
+                            }
+                        }
+                    )
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button(AMRLocalization.string("common.close", en: "Close", ru: "Закрыть")) {
+                                showArtistSheet = false
+                            }
+                        }
+                    }
+                }
+                .environment(\.openInlineBooklet, nil)
+                .amrModalToastOverlay(session: session)
+            }
+        }
+        .onAppear {
+            onModalPresentationChange?(isAnySheetPresented)
+        }
+        .onChange(of: isAnySheetPresented) { _, presented in
+            onModalPresentationChange?(presented)
+        }
+        .onChange(of: session.playerPresentationRequestToken) { _, _ in
+            showTrackActions = false
+            showAlbumSheet = false
+            showArtistSheet = false
         }
     }
 
@@ -241,6 +337,7 @@ public struct NowPlayingPaneView: View {
                         .overlay(Capsule().stroke(drColor.opacity(0.32), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(AMRLocalization.format("signal.dr_badge_a11y", en: "Dynamic Range DR%d, open Signal Path", ru: "Динамический диапазон DR%d, открыть Аудиотракт", dr))
             }
 
             Button {
@@ -250,6 +347,7 @@ public struct NowPlayingPaneView: View {
                 let tierColor: Color = {
                     switch session.playerStatus.pwaQualityVerificationTier {
                     case .verified: return OLEDTheme.emerald
+                    case .conversion: return Color(red: 192 / 255, green: 132 / 255, blue: 252 / 255)
                     case .warning: return OLEDTheme.amberWarn
                     case .degraded: return OLEDTheme.crimsonLive
                     case .unverified: return OLEDTheme.secondaryText
@@ -277,40 +375,17 @@ public struct NowPlayingPaneView: View {
                 )
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(AMRLocalization.format("signal.open_a11y", en: "Signal Path: %@", ru: "Аудиотракт: %@", session.playerStatus.pwaQualityBadgeText))
 
-            if !isDesktopSplit, session.wledSettings != nil {
-                Menu {
-                    let isEn = session.wledSettings?.enabled ?? false
-                    Button {
-                        Task { await session.updateWLEDSettings(enabled: !isEn) }
-                    } label: {
-                        Label(
-                            isEn
-                                ? AMRLocalization.string("wled.turn_off", en: "Turn Off WLED", ru: "Выключить WLED")
-                                : AMRLocalization.string("wled.turn_on", en: "Turn On WLED", ru: "Включить WLED"),
-                            systemImage: isEn ? "lightbulb.slash" : "lightbulb.fill"
-                        )
-                    }
-                    ForEach(["vu", "spectrum", "ambilight", "fire", "aurora"], id: \.self) { mode in
-                        Button {
-                            Task { await session.updateWLEDSettings(enabled: true, mode: mode) }
-                        } label: {
-                            HStack {
-                                Text(mode.uppercased())
-                                if session.wledSettings?.mode == mode {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(session.wledSettings?.enabled == true ? OLEDTheme.cyanICE : OLEDTheme.secondaryText)
-                        .frame(width: 32, height: 32)
-                        .background(OLEDTheme.surfaceCard, in: Circle())
-                        .overlay(Circle().stroke(OLEDTheme.hairlineBorder, lineWidth: 1))
+            if !isDesktopSplit, (session.isDemoMode || (session.deviceAuth?.allowLibraryModification ?? true)), let wled = session.wledSettings, wled.enabled {
+                WLEDModeMenuButton(
+                    normalizedMode: wled.normalizedMode,
+                    idleSleeping: wled.idleSleeping,
+                    style: .playerCircle
+                ) { chosenMode in
+                    Task { await session.updateWLEDSettings(mode: chosenMode) }
                 }
+                .equatable()
             }
 
             if let onOpenTVMode {
@@ -326,18 +401,7 @@ public struct NowPlayingPaneView: View {
                         .overlay(Circle().stroke(OLEDTheme.hairlineBorder, lineWidth: 1))
                 }
                 .buttonStyle(.plain)
-            }
-
-            if isModalSheet, let onDismiss {
-                Button(action: onDismiss) {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(OLEDTheme.primaryText)
-                        .frame(width: 32, height: 32)
-                        .background(OLEDTheme.surfaceCard, in: Circle())
-                        .overlay(Circle().stroke(OLEDTheme.hairlineBorder, lineWidth: 1))
-                }
-                .buttonStyle(.plain)
+                .accessibilityLabel(AMRLocalization.string("tv.standby", en: "StandBy TV", ru: "ТВ-режим StandBy"))
             }
         }
     }
@@ -348,7 +412,7 @@ public struct NowPlayingPaneView: View {
         let track = session.playerStatus.track
         let titleText = track?.name.isEmpty == false
             ? track!.name
-            : AMRLocalization.string("player.idle", en: "Not Playing", ru: "Не играет")
+            : AMRLocalization.string("player.not_playing", en: "Not Playing", ru: "Не исполняется")
         let artistText = track?.artist.isEmpty == false ? track!.artist : "Apple Music"
         let albumText = track?.album.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let isFav = track?.favorited ?? false
@@ -357,13 +421,27 @@ public struct NowPlayingPaneView: View {
             VStack(alignment: .leading, spacing: 2) {
                 AMRPingPongMarqueeTitle(
                     text: titleText,
-                    isActive: isTabVisible
+                    isActive: isTabVisible && !isAnySheetPresented && !isMotionSuppressed
                 )
 
-                Text(artistText)
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(OLEDTheme.secondaryText)
-                    .lineLimit(1)
+                let trimmedArtist = track?.artist.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let isNavigableArtist = !trimmedArtist.isEmpty && trimmedArtist.caseInsensitiveCompare("Apple Music") != .orderedSame
+                Button {
+                    guard let track, isNavigableArtist else { return }
+                    HapticsManager.tap()
+                    resolvedArtist = ArtistInfo(
+                        name: trimmedArtist,
+                        artwork: track.resolvedArtworkPath
+                    )
+                    showArtistSheet = true
+                } label: {
+                    Text(artistText)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(OLEDTheme.secondaryText)
+                        .lineLimit(1)
+                }
+                .buttonStyle(.plain)
+                .disabled(!isNavigableArtist)
 
                 Button {
                     guard let track, !albumText.isEmpty else { return }
@@ -377,6 +455,53 @@ public struct NowPlayingPaneView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(albumText.isEmpty)
+
+                if session.stopAfterCurrent || session.needsHiResBridgeDriver {
+                    WrappingPillsLayout(spacing: 6) {
+                        if session.stopAfterCurrent {
+                            Button {
+                                HapticsManager.tap()
+                                Task { await session.toggleStopAfterCurrent(false) }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "stop.circle.fill")
+                                        .font(.system(size: 10, weight: .bold))
+                                    Text(AMRLocalization.string("player.stop_after_pill", en: "Stop After Track", ru: "Стоп после трека"))
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(OLEDTheme.amberWarn)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(OLEDTheme.amberWarn.opacity(0.14), in: Capsule())
+                                .overlay(Capsule().stroke(OLEDTheme.amberWarn.opacity(0.35), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if session.needsHiResBridgeDriver {
+                            Button {
+                                HapticsManager.tap()
+                                showSignalPath = true
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.system(size: 10, weight: .bold))
+                                    Text(AMRLocalization.string("player.hires_bridge_pill", en: "Hi-Res Driver Needed", ru: "Нужен драйвер Hi-Res"))
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(OLEDTheme.amberWarn)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(OLEDTheme.amberWarn.opacity(0.14), in: Capsule())
+                                .overlay(Capsule().stroke(OLEDTheme.amberWarn.opacity(0.35), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -428,7 +553,7 @@ public struct NowPlayingPaneView: View {
     // MARK: - Scrubber (`div.scrubber-section`)
 
     private var pllScrubberSection: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !isTabVisible || !session.playerStatus.isPlaying)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 15.0, paused: !isTabVisible || isAnySheetPresented || isMotionSuppressed || !session.isSceneForeground || !session.playerStatus.isPlaying)) { context in
             let duration = max(1.0, session.scrubberClock.duration)
             let position = session.scrubberClock.position(at: context.date)
             let sliderBinding = Binding<Double>(
@@ -446,15 +571,19 @@ public struct NowPlayingPaneView: View {
                     trackTint: OLEDTheme.hairlineBorder,
                     thumbDiameter: 12.6,
                     activeThumbDiameter: 16.8,
-                    isIndeterminateLoading: isStreamLoading
-                ) { editing in
-                    if editing {
-                        session.beginScrub()
-                    } else {
-                        let target = session.scrubberClock.position(at: Date())
-                        Task { await session.commitScrub(to: target) }
+                    isIndeterminateLoading: isStreamLoading,
+                    onEditingChanged: { editing in
+                        if editing {
+                            session.beginScrub()
+                        } else {
+                            let target = session.scrubberClock.position(at: Date())
+                            Task { await session.commitScrub(to: target) }
+                        }
+                    },
+                    onEditingCancelled: {
+                        session.cancelScrub()
                     }
-                }
+                )
                 .accessibilityLabel(AMRLocalization.string("player.scrubber", en: "Playback Position", ru: "Позиция воспроизведения"))
                 .accessibilityValue(formatTime(position))
 
@@ -466,25 +595,26 @@ public struct NowPlayingPaneView: View {
                     Spacer(minLength: 4)
 
                     if let loadingMsg = streamLoadingPillText {
+                        let isWarmup = session.playerStatus.isAmpWarmingUp
                         HStack(spacing: 5) {
                             ProgressView()
                                 .controlSize(.mini)
-                                .tint(.white)
+                                .tint(isWarmup ? OLEDTheme.amberWarn : .white)
                             Text(loadingMsg)
                                 .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.88))
+                                .foregroundStyle(isWarmup ? OLEDTheme.amberWarn : .white.opacity(0.88))
                                 .lineLimit(1)
                         }
                         .padding(.horizontal, 9)
                         .padding(.vertical, 2)
-                        .background(Color.white.opacity(0.08), in: Capsule())
-                        .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
+                        .background((isWarmup ? OLEDTheme.amberWarn.opacity(0.14) : Color.white.opacity(0.08)), in: Capsule())
+                        .overlay(Capsule().stroke((isWarmup ? OLEDTheme.amberWarn.opacity(0.38) : Color.white.opacity(0.14)), lineWidth: 1))
 
                         Spacer(minLength: 4)
                     }
 
                     if session.playerStatus.isRadio {
-                        Text("LIVE")
+                        Text(AMRLocalization.string("badge.live", en: "LIVE", ru: "ЭФИР"))
                             .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                             .foregroundStyle(OLEDTheme.crimsonLive)
                     } else {
@@ -520,6 +650,8 @@ public struct NowPlayingPaneView: View {
             .buttonStyle(PWAScaleButtonStyle())
             .disabled(session.playerStatus.isRadio)
             .opacity(session.playerStatus.isRadio ? 0.34 : 1.0)
+            .accessibilityLabel(AMRLocalization.string("player.shuffle", en: "Shuffle", ru: "Перемешать"))
+            .accessibilityAddTraits(isShuffle ? .isSelected : [])
 
             Spacer(minLength: 0)
 
@@ -535,6 +667,7 @@ public struct NowPlayingPaneView: View {
                     .contentShape(Circle())
             }
             .buttonStyle(PWAScaleButtonStyle())
+            .accessibilityLabel(AMRLocalization.string("player.prev", en: "Previous Track", ru: "Предыдущий трек"))
 
             Spacer(minLength: 0)
 
@@ -555,7 +688,7 @@ public struct NowPlayingPaneView: View {
                         .offset(x: session.playerStatus.isPlaying ? 0 : 1.5)
 
                     if isStreamLoading {
-                        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+                        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isTabVisible || isAnySheetPresented || isMotionSuppressed || !session.isSceneForeground)) { ctx in
                             let angle = (ctx.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 0.85) / 0.85) * 360.0
                             Circle()
                                 .trim(from: 0, to: 0.28)
@@ -568,6 +701,11 @@ public struct NowPlayingPaneView: View {
                 .frame(width: 72, height: 72)
             }
             .buttonStyle(PWAScaleButtonStyle(pressedScale: 0.94))
+            .accessibilityLabel(
+                session.playerStatus.isPlaying
+                    ? AMRLocalization.string("player.pause", en: "Pause", ru: "Пауза")
+                    : AMRLocalization.string("player.play", en: "Play", ru: "Воспроизвести")
+            )
 
             Spacer(minLength: 0)
 
@@ -583,6 +721,7 @@ public struct NowPlayingPaneView: View {
                     .contentShape(Circle())
             }
             .buttonStyle(PWAScaleButtonStyle())
+            .accessibilityLabel(AMRLocalization.string("player.next", en: "Next Track", ru: "Следующий трек"))
 
             Spacer(minLength: 0)
 
@@ -609,6 +748,8 @@ public struct NowPlayingPaneView: View {
                     }
             }
             .buttonStyle(PWAScaleButtonStyle())
+            .accessibilityLabel(AMRLocalization.string("player.repeat", en: "Repeat", ru: "Повтор"))
+            .accessibilityAddTraits(isRepeatActive ? .isSelected : [])
         }
         .padding(.horizontal, 4)
         .frame(maxWidth: .infinity)
@@ -622,7 +763,10 @@ public struct NowPlayingPaneView: View {
         let activeVol = isDraggingVolume ? localVolumeDraft : min(maxVol, currentVol)
         let intVol = Int(activeVol.rounded())
         let isExtAmp = session.playerStatus.isExternalAmpActive
+        let isInteractive = session.isExternalAmpVolumeInteractive
         let muted = (session.playerStatus.ampMuted ?? false) || (!isExtAmp && intVol == 0)
+        let ampOn = session.playerStatus.ampPoweredOn != false
+        let ampWarming = session.playerStatus.isAmpWarmingUp
 
         let speakerSymbol: String = {
             if muted || intVol == 0 { return "speaker.slash.fill" }
@@ -630,62 +774,124 @@ public struct NowPlayingPaneView: View {
             return "speaker.wave.2.fill"
         }()
 
-        let levelLabel: String = {
+        let levelLabel = "\(intVol)%"
+
+        return HStack(spacing: 4) {
             if isExtAmp {
-                let rawBrand = (session.playerStatus.ampBrandName ?? "Amp")
-                    .split(separator: " ").first.map(String.init) ?? "Amp"
-                return muted ? "\(rawBrand) • MUTE" : "\(rawBrand) • \(intVol)%"
-            }
-            return "\(intVol)%"
-        }()
-
-        return HStack(spacing: 12) {
-            Button {
-                HapticsManager.tap()
-                Task { await session.toggleMute() }
-            } label: {
-                Image(systemName: speakerSymbol)
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(muted ? OLEDTheme.amberWarn : OLEDTheme.secondaryText)
-                    .frame(width: 40, height: 40)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(PWAScaleButtonStyle(pressedScale: 0.90))
-
-            AMRSlimSlider(
-                value: Binding(
-                    get: { activeVol },
-                    set: { newVal in
-                        localVolumeDraft = newVal
-                        session.setVolumeLive(newVal)
-                    }
-                ),
-                in: 0...maxVol,
-                fillTint: Color.white,
-                trackTint: Color.white.opacity(0.15),
-                thumbDiameter: 14,
-                activeThumbDiameter: 16
-            ) { editing in
-                isDraggingVolume = editing
-                if editing {
-                    localVolumeDraft = min(maxVol, Double(session.playerStatus.effectiveVolume))
-                } else {
-                    let committed = localVolumeDraft
-                    Task { await session.setVolume(committed) }
+                Button {
+                    HapticsManager.transportAction()
+                    Task { await session.toggleAmpPower() }
+                } label: {
+                    let powerTint: Color = ampWarming ? OLEDTheme.amberWarn : (ampOn && session.playerStatus.ampConnected == true ? OLEDTheme.emerald : OLEDTheme.secondaryText)
+                    Image(systemName: "power")
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundStyle(powerTint)
+                        .frame(width: 32, height: 32)
+                        .background(powerTint.opacity(0.14), in: Circle())
+                        .overlay(Circle().stroke(powerTint.opacity(0.35), lineWidth: 1))
+                        .frame(width: 42, height: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(PWAScaleButtonStyle(pressedScale: 0.90))
+                .disabled(session.playerStatus.ampConnected != true)
+                .opacity(session.playerStatus.ampConnected == true ? 1.0 : 0.45)
+                .accessibilityLabel(AMRLocalization.string("amp.power_btn", en: "Amplifier Power", ru: "Питание усилителя"))
             }
-            .accessibilityLabel(AMRLocalization.string("player.volume", en: "Volume", ru: "Громкость"))
-            .accessibilityValue(levelLabel)
 
-            Text(verbatim: levelLabel)
-                .font(.system(size: 12, weight: .medium).monospacedDigit())
-                .foregroundStyle(OLEDTheme.secondaryText)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .frame(minWidth: 34, alignment: .trailing)
+            HStack(spacing: 2) {
+                Button {
+                    HapticsManager.tap()
+                    Task { await session.toggleMute() }
+                } label: {
+                    Image(systemName: speakerSymbol)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(muted ? OLEDTheme.amberWarn : OLEDTheme.secondaryText)
+                        .frame(width: 40, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PWAScaleButtonStyle(pressedScale: 0.90))
+                .disabled(!isInteractive)
+                .accessibilityLabel(
+                    muted
+                        ? AMRLocalization.string("volume.unmute_a11y", en: "Unmute", ru: "Включить звук")
+                        : AMRLocalization.string("volume.mute_a11y", en: "Mute", ru: "Выключить звук")
+                )
+
+                Button {
+                    HapticsManager.selection()
+                    Task { await session.stepVolume(by: -1) }
+                } label: {
+                    Image(systemName: "minus")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(OLEDTheme.primaryText)
+                        .frame(width: 28, height: 28)
+                        .background(Color.white.opacity(0.08), in: Circle())
+                        .frame(width: 38, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PWAScaleButtonStyle(pressedScale: 0.88))
+                .disabled(!isInteractive)
+                .accessibilityLabel(AMRLocalization.string("volume.step_down", en: "Volume -1%", ru: "Громкость -1%"))
+
+                AMRSlimSlider(
+                    value: Binding(
+                        get: { activeVol },
+                        set: { newVal in
+                            localVolumeDraft = newVal
+                            session.setVolumeLive(newVal)
+                        }
+                    ),
+                    in: 0...maxVol,
+                    fillTint: Color.white,
+                    trackTint: Color.white.opacity(0.15),
+                    thumbDiameter: 14,
+                    activeThumbDiameter: 16,
+                    onEditingChanged: { editing in
+                        isDraggingVolume = editing
+                        if editing {
+                            localVolumeDraft = min(maxVol, Double(session.playerStatus.effectiveVolume))
+                        } else {
+                            let committed = localVolumeDraft
+                            Task { await session.setVolume(committed) }
+                        }
+                    },
+                    onEditingCancelled: {
+                        isDraggingVolume = false
+                    }
+                )
+                .padding(.horizontal, 4)
+                .disabled(!isInteractive)
+                .accessibilityLabel(AMRLocalization.string("player.volume", en: "Volume", ru: "Громкость"))
+                .accessibilityValue(levelLabel)
+
+                Button {
+                    HapticsManager.selection()
+                    Task { await session.stepVolume(by: 1) }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(OLEDTheme.primaryText)
+                        .frame(width: 28, height: 28)
+                        .background(Color.white.opacity(0.08), in: Circle())
+                        .frame(width: 38, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PWAScaleButtonStyle(pressedScale: 0.88))
+                .disabled(!isInteractive)
+                .accessibilityLabel(AMRLocalization.string("volume.step_up", en: "Volume +1%", ru: "Громкость +1%"))
+
+                Text(verbatim: levelLabel)
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(OLEDTheme.secondaryText)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(minWidth: 32, alignment: .trailing)
+                    .padding(.leading, 4)
+            }
+            .opacity(isInteractive ? 1.0 : 0.45)
         }
-        .padding(.horizontal, 6)
-        .frame(maxWidth: 360, minHeight: 42)
+        .padding(.horizontal, isDesktopSplit ? 2 : 6)
+        .frame(maxWidth: isDesktopSplit ? .infinity : 396, minHeight: 44)
     }
 
     // MARK: - Helpers
@@ -696,7 +902,7 @@ public struct NowPlayingPaneView: View {
             id: track.extractedCatalogAlbumId ?? "",
             name: track.album,
             artist: track.artist,
-            artwork: track.artworkUrl
+            artwork: track.resolvedArtworkPath
         )
         navigateToResolvedAlbum(stub)
     }
@@ -716,84 +922,250 @@ public struct NowPlayingPaneView: View {
     }
 }
 
-// MARK: - Ping-Pong Single-Line Marquee (`titleMarqueeScroll`)
+// MARK: - Adaptive Balanced Vertical Distribution (`showsVolume` & Bit-Perfect No-Volume)
 
-private struct AMRPingPongMarqueeTitle: View {
-    let text: String
-    let isActive: Bool
+private struct PlayerVerticalMetrics {
+    let artworkSide: CGFloat
+    let headerToArt: CGFloat
+    let artToMeta: CGFloat
+    let metaToScrub: CGFloat
+    let scrubToTransport: CGFloat
+    let transportToVolume: CGFloat
+    let bottomPad: CGFloat
 
-    @State private var containerWidth: CGFloat = 0
-    @State private var textWidth: CGFloat = 0
+    init(
+        containerWidth: CGFloat,
+        containerHeight: CGFloat,
+        isDesktopSplit: Bool,
+        isModalSheet: Bool,
+        showsVolume: Bool
+    ) {
+        let topPad: CGFloat = isModalSheet ? 4 : (isDesktopSplit ? 18 : 10)
+        let baseBottom: CGFloat = isModalSheet ? 12 : (isDesktopSplit ? 16 : 14)
+        let grabberH: CGFloat = isModalSheet ? 28 : 0
+        let headerH: CGFloat = 36
+        let metaH: CGFloat = 64
+        let scrubH: CGFloat = 58
+        let transportH: CGFloat = 72
+        let volumeH: CGFloat = showsVolume ? 42 : 0
 
-    private var overflow: CGFloat {
-        max(0, textWidth - containerWidth)
+        // Keep artwork size strictly constant regardless of whether the volume slider is visible or hidden
+        let artHeightRatio: CGFloat = isDesktopSplit ? 0.47 : 0.45
+        let maxArt: CGFloat = isDesktopSplit ? 444 : 400
+        let resolvedArt = max(180, min(containerWidth, maxArt, containerHeight * artHeightRatio))
+        self.artworkSide = resolvedArt
+
+        // Optical offset (+18pt) compensating for the 20pt timestamp row inside `pllScrubberSection`
+        // so Scrubber-line -> Play-circle and Play-circle -> Volume-line remain optically symmetrical.
+        let symmetryOffset: CGFloat = showsVolume ? 18 : 0
+        let fixedTotal = topPad + baseBottom + grabberH + headerH + resolvedArt + metaH + scrubH + transportH + volumeH
+        let distributable = max(24, containerHeight - fixedTotal - symmetryOffset)
+
+        if showsVolume {
+            let a2m = Self.clamp(distributable * 0.23, min: 14, max: 34)
+            let m2s = Self.clamp(distributable * 0.16, min: 12, max: 24)
+            let s2t = Self.clamp(distributable * 0.15, min: 12, max: 22)
+            self.artToMeta = a2m
+            self.metaToScrub = m2s
+            self.scrubToTransport = s2t
+            self.transportToVolume = s2t + symmetryOffset
+
+            let outerRemainder = max(12, distributable - (a2m + m2s + s2t + s2t))
+            self.headerToArt = outerRemainder * 0.52
+            self.bottomPad = baseBottom + outerRemainder * 0.48
+        } else {
+            let a2m = Self.clamp(distributable * 0.25, min: 18, max: 42)
+            let m2s = Self.clamp(distributable * 0.18, min: 14, max: 30)
+            let s2t = Self.clamp(distributable * 0.19, min: 16, max: 32)
+            self.artToMeta = a2m
+            self.metaToScrub = m2s
+            self.scrubToTransport = s2t
+            self.transportToVolume = 0
+
+            let outerRemainder = max(16, distributable - (a2m + m2s + s2t))
+            self.headerToArt = outerRemainder * 0.50
+            self.bottomPad = baseBottom + outerRemainder * 0.50
+        }
     }
 
+    private static func clamp(_ value: CGFloat, min lower: CGFloat, max upper: CGFloat) -> CGFloat {
+        Swift.min(upper, Swift.max(lower, value))
+    }
+}
+
+// MARK: - 120 Hz Hardware-Composited Ping-Pong Marquee (`CAKeyframeAnimation`)
+
+/// Runs ping-pong horizontal scrolling directly inside iOS RenderServer (`CAKeyframeAnimation`
+/// on `UILabel.layer` at `60–120 Hz` ProMotion) with zero SwiftUI main-thread timer wakeups
+/// and zero quantization/layout jitter.
+struct AMRPingPongMarqueeTitle: View {
+    let text: String
+    var fontSize: CGFloat = 20
+    var height: CGFloat = 26
+    let isActive: Bool
+
     var body: some View {
-        GeometryReader { geo in
-            let w = geo.size.width
-            ZStack(alignment: .leading) {
-                if overflow > 3 && isActive {
-                    let distance = overflow + max(20, round(w * 0.055))
-                    let cycleSeconds = min(20.0, max(7.0, Double(distance) / 36.0 + 3.6))
-                    TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
-                        let phase = ctx.date.timeIntervalSinceReferenceDate
-                            .truncatingRemainder(dividingBy: cycleSeconds) / cycleSeconds
-                        let fraction: CGFloat = {
-                            if phase < 0.12 { return 0 }
-                            if phase < 0.46 {
-                                let p = (phase - 0.12) / 0.34
-                                return CGFloat(0.5 - 0.5 * cos(p * .pi))
-                            }
-                            if phase < 0.62 { return 1 }
-                            if phase < 0.94 {
-                                let p = (phase - 0.62) / 0.32
-                                return CGFloat(0.5 + 0.5 * cos(p * .pi))
-                            }
-                            return 0
-                        }()
-                        Text(text)
-                            .font(.system(size: 20, weight: .bold))
-                            .foregroundStyle(OLEDTheme.primaryText)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .offset(x: -distance * fraction)
-                    }
-                    .mask(
-                        LinearGradient(
-                            stops: [
-                                .init(color: .clear, location: 0.0),
-                                .init(color: .black, location: 0.025),
-                                .init(color: .black, location: 0.955),
-                                .init(color: .clear, location: 1.0)
-                            ],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                    )
-                } else {
-                    Text(text)
-                        .font(.system(size: 20, weight: .bold))
-                        .foregroundStyle(OLEDTheme.primaryText)
-                        .lineLimit(1)
-                }
-            }
-            .frame(width: w, height: 25, alignment: .leading)
-            .clipped()
-            .onAppear { containerWidth = w }
-            .onChange(of: w) { _, newW in containerWidth = newW }
+        AMRCoreAnimationMarqueeRepresentable(
+            text: text,
+            fontSize: fontSize,
+            isActive: isActive
+        )
+        .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .leading)
+    }
+}
+
+private struct AMRCoreAnimationMarqueeRepresentable: UIViewRepresentable {
+    let text: String
+    let fontSize: CGFloat
+    let isActive: Bool
+
+    func makeUIView(context: Context) -> MarqueeHostUIView {
+        let view = MarqueeHostUIView()
+        view.configure(text: text, fontSize: fontSize, isActive: isActive)
+        return view
+    }
+
+    func updateUIView(_ uiView: MarqueeHostUIView, context: Context) {
+        uiView.configure(text: text, fontSize: fontSize, isActive: isActive)
+    }
+}
+
+private final class MarqueeHostUIView: UIView {
+    private struct AnimSignature: Equatable {
+        let text: String
+        let fontSize: CGFloat
+        let widthBucket: Int
+        let isActive: Bool
+    }
+
+    private let label = UILabel()
+    private let fadeMaskLayer = CAGradientLayer()
+    private var currentText: String = ""
+    private var currentFontSize: CGFloat = 20
+    private var currentIsActive: Bool = true
+    private var appliedSignature: AnimSignature?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        clipsToBounds = true
+        isUserInteractionEnabled = false
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        label.numberOfLines = 1
+        label.textColor = .white
+        label.backgroundColor = .clear
+        addSubview(label)
+
+        fadeMaskLayer.colors = [
+            UIColor.clear.cgColor,
+            UIColor.black.cgColor,
+            UIColor.black.cgColor,
+            UIColor.clear.cgColor
+        ]
+        fadeMaskLayer.locations = [0.0, 0.025, 0.955, 1.0]
+        fadeMaskLayer.startPoint = CGPoint(x: 0.0, y: 0.5)
+        fadeMaskLayer.endPoint = CGPoint(x: 1.0, y: 0.5)
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWillEnterForeground),
+            name: UIApplication.willEnterForegroundNotification,
+            object: nil
+        )
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func handleWillEnterForeground() {
+        appliedSignature = nil
+        refreshLayoutAndAnimation()
+    }
+
+    override var intrinsicContentSize: CGSize {
+        CGSize(width: UIView.noIntrinsicMetric, height: ceil(currentFontSize * 1.28))
+    }
+
+    func configure(text: String, fontSize: CGFloat, isActive: Bool) {
+        let needsUpdate = (currentText != text) || (currentFontSize != fontSize) || (currentIsActive != isActive)
+        currentText = text
+        currentFontSize = fontSize
+        currentIsActive = isActive
+        if needsUpdate {
+            label.font = .systemFont(ofSize: fontSize, weight: .bold)
+            label.text = text
+            invalidateIntrinsicContentSize()
+            refreshLayoutAndAnimation()
         }
-        .frame(height: 25)
-        .background {
-            Text(text)
-                .font(.system(size: 20, weight: .bold))
-                .fixedSize(horizontal: true, vertical: false)
-                .hidden()
-                .onGeometryChange(for: CGFloat.self) { proxy in
-                    proxy.size.width
-                } action: { measured in
-                    textWidth = measured
-                }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        refreshLayoutAndAnimation()
+    }
+
+    private func refreshLayoutAndAnimation() {
+        let w = bounds.width
+        let h = bounds.height
+        guard w > 10, h > 4 else { return }
+
+        let sig = AnimSignature(
+            text: currentText,
+            fontSize: currentFontSize,
+            widthBucket: Int(w.rounded()),
+            isActive: currentIsActive
+        )
+
+        let measuredWidth = ceil(label.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: h)).width)
+        let overflow = measuredWidth - w
+
+        guard overflow > 3.0, currentIsActive else {
+            appliedSignature = sig
+            label.layer.removeAnimation(forKey: "amr.pingpong")
+            layer.mask = nil
+            label.lineBreakMode = .byTruncatingTail
+            label.frame = CGRect(x: 0, y: 0, width: w, height: h)
+            return
         }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        fadeMaskLayer.frame = bounds
+        if layer.mask !== fadeMaskLayer {
+            layer.mask = fadeMaskLayer
+        }
+        label.lineBreakMode = .byClipping
+        label.frame = CGRect(x: 0, y: 0, width: measuredWidth + 4, height: h)
+        CATransaction.commit()
+
+        if appliedSignature == sig, label.layer.animation(forKey: "amr.pingpong") != nil {
+            return
+        }
+        appliedSignature = sig
+
+        label.layer.removeAnimation(forKey: "amr.pingpong")
+        let distance = overflow + max(18.0, round(w * 0.05))
+        let cycleSeconds = min(20.0, max(7.5, Double(distance) / 34.0 + 3.8))
+
+        let anim = CAKeyframeAnimation(keyPath: "transform.translation.x")
+        anim.values = [0.0, 0.0, -distance, -distance, 0.0, 0.0]
+        anim.keyTimes = [0.0, 0.14, 0.48, 0.64, 0.98, 1.0]
+        anim.timingFunctions = [
+            CAMediaTimingFunction(name: .linear),
+            CAMediaTimingFunction(name: .easeInEaseOut),
+            CAMediaTimingFunction(name: .linear),
+            CAMediaTimingFunction(name: .easeInEaseOut),
+            CAMediaTimingFunction(name: .linear)
+        ]
+        anim.duration = cycleSeconds
+        anim.repeatCount = .infinity
+        anim.isRemovedOnCompletion = false
+        anim.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        label.layer.add(anim, forKey: "amr.pingpong")
     }
 }
 

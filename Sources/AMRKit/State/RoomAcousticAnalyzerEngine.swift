@@ -1,5 +1,7 @@
 import Accelerate
+#if os(iOS)
 import AVFAudio
+#endif
 import Foundation
 import Observation
 
@@ -23,6 +25,12 @@ public enum RoomAcousticDSPAnalyzer {
         }
     }
 
+    private static let cachedHannWindow: [Float] = {
+        var w = [Float](repeating: 0, count: fftSize)
+        vDSP_hann_window(&w, vDSP_Length(fftSize), Int32(vDSP_HANN_NORM))
+        return w
+    }()
+
     /// Computes pink-noise-weighted linear power across the 31 ISO 1/3-octave bands (`20 Hz ... 20 kHz`)
     /// from an 8192-sample mono PCM buffer using Accelerate `vDSP`.
     public static func computeISO31BandPinkWeightedPowers(
@@ -39,12 +47,9 @@ public enum RoomAcousticDSPAnalyzer {
         }
         defer { vDSP_destroy_fftsetup(fftSetup) }
 
-        var hann = [Float](repeating: 0, count: n)
-        vDSP_hann_window(&hann, vDSP_Length(n), Int32(vDSP_HANN_NORM))
-
         var windowed = [Float](repeating: 0, count: n)
         samples.withUnsafeBufferPointer { ptr in
-            vDSP_vmul(ptr.baseAddress!, 1, hann, 1, &windowed, 1, vDSP_Length(n))
+            vDSP_vmul(ptr.baseAddress!, 1, cachedHannWindow, 1, &windowed, 1, vDSP_Length(n))
         }
 
         var realPart = [Float](repeating: 0, count: halfN)
@@ -100,8 +105,10 @@ public enum RoomAcousticDSPAnalyzer {
         bandsHz: [Double] = RoomAcousticState.iso31BandsHz
     ) -> [Double] {
         let rawDB = powers.map { 10.0 * log10(max(1e-18, $0)) }
-        guard rawDB.count == bandsHz.count else { return rawDB }
-        let midSlice = rawDB[11...min(20, rawDB.count - 1)]
+        guard rawDB.count == bandsHz.count, !rawDB.isEmpty else { return rawDB }
+        let midSlice: ArraySlice<Double> = rawDB.count > 11
+            ? rawDB[11...min(20, rawDB.count - 1)]
+            : rawDB[...]
         let midRef = midSlice.isEmpty ? 0.0 : (midSlice.reduce(0, +) / Double(midSlice.count))
 
         return rawDB.enumerated().map { idx, val in
@@ -114,39 +121,57 @@ public enum RoomAcousticDSPAnalyzer {
     }
 }
 
-/// Thread-safe ring collector feeding `AVAudioEngine` microphone tap buffers into 8192-sample frames.
-private final class AudioSampleRingCollector: @unchecked Sendable {
+/// Fixed-capacity ring collector feeding `AVAudioEngine` microphone tap buffers into 8192-sample frames
+/// without heap reallocations or `O(N)` shifts on CoreAudio's real-time input tap thread.
+final class AudioSampleRingCollector: @unchecked Sendable {
+    private static let capacity = RoomAcousticDSPAnalyzer.fftSize * 3
     private let lock = NSLock()
-    private var samples: [Float] = []
+    private var ring = [Float](repeating: 0, count: AudioSampleRingCollector.capacity)
+    private var writeIndex: Int = 0
+    private var validCount: Int = 0
     private var sampleRate: Double = 48000
 
     func append(channelSamples: UnsafePointer<Float>, count: Int, sampleRate: Double) {
         guard count > 0 else { return }
+        let cap = Self.capacity
+        let copyLen = min(count, cap)
+        let srcOffset = count - copyLen
         lock.lock()
         self.sampleRate = sampleRate
-        samples.append(contentsOf: UnsafeBufferPointer(start: channelSamples, count: count))
-        let maxStored = RoomAcousticDSPAnalyzer.fftSize * 3
-        if samples.count > maxStored {
-            samples.removeFirst(samples.count - maxStored)
+        for i in 0..<copyLen {
+            ring[writeIndex] = channelSamples[srcOffset + i]
+            writeIndex += 1
+            if writeIndex >= cap { writeIndex = 0 }
         }
+        validCount = min(cap, validCount + copyLen)
         lock.unlock()
     }
 
     func latestWindow() -> (samples: [Float], sampleRate: Double)? {
+        let win = RoomAcousticDSPAnalyzer.fftSize
+        let cap = Self.capacity
         lock.lock()
         defer { lock.unlock() }
-        guard samples.count >= RoomAcousticDSPAnalyzer.fftSize else { return nil }
-        let tail = Array(samples.suffix(RoomAcousticDSPAnalyzer.fftSize))
-        return (tail, sampleRate)
+        guard validCount >= win else { return nil }
+        var out = [Float](repeating: 0, count: win)
+        var idx = (writeIndex - win + cap) % cap
+        for i in 0..<win {
+            out[i] = ring[idx]
+            idx += 1
+            if idx >= cap { idx = 0 }
+        }
+        return (out, sampleRate)
     }
 
     func reset() {
         lock.lock()
-        samples.removeAll(keepingCapacity: false)
+        writeIndex = 0
+        validCount = 0
         lock.unlock()
     }
 }
 
+#if os(iOS)
 /// Live `@MainActor` coordinator for iPhone / iPad Room Auto-PEQ microphone calibration.
 @MainActor
 @Observable
@@ -167,6 +192,7 @@ public final class RoomMicrophoneCalibrator {
     private var audioEngine: AVAudioEngine?
     private let collector = AudioSampleRingCollector()
     private var captureTask: Task<Void, Never>?
+    private var sessionTeardownTask: Task<Void, Never>?
 
     public init() {}
 
@@ -190,7 +216,7 @@ public final class RoomMicrophoneCalibrator {
     public func cancelCalibration(using session: AMRSessionStore) {
         captureTask?.cancel()
         captureTask = nil
-        teardownAudioEngine()
+        teardownAudioEngine(restoringSessionFor: session)
         liveMeasuredCurveDB = nil
         phase = .idle
         Task {
@@ -205,8 +231,21 @@ public final class RoomMicrophoneCalibrator {
             return
         }
 
+        // Wait for any previous AVAudioSession deactivation to finish before activating `.record`.
+        if let pendingTeardown = sessionTeardownTask {
+            await pendingTeardown.value
+        }
+        guard !Task.isCancelled else {
+            phase = .idle
+            return
+        }
+
         phase = .requestingPermission
         let granted = await AVAudioApplication.requestRecordPermission()
+        guard !Task.isCancelled else {
+            phase = .idle
+            return
+        }
         guard granted else {
             phase = .failed(
                 AMRLocalization.string(
@@ -230,7 +269,15 @@ public final class RoomMicrophoneCalibrator {
             let inputNode = engine.inputNode
             let format = inputNode.outputFormat(forBus: 0)
             guard format.sampleRate > 0, format.channelCount > 0 else {
-                throw AMRTransportError.invalidResponse("Microphone input unavailable")
+                teardownAudioEngine(restoringSessionFor: session)
+                phase = .failed(
+                    AMRLocalization.string(
+                        "room.mic_unavailable",
+                        en: "Microphone input is unavailable.",
+                        ru: "Вход микрофона недоступен."
+                    )
+                )
+                return
             }
 
             let ring = self.collector
@@ -239,13 +286,20 @@ public final class RoomMicrophoneCalibrator {
             try engine.start()
             self.audioEngine = engine
         } catch {
-            teardownAudioEngine()
+            teardownAudioEngine(restoringSessionFor: session)
             phase = .failed(error.localizedDescription)
             return
         }
 
         // Start calibrated pink noise on Mac
-        await session.startRoomTestSignal(duration: 16.0)
+        await session.startRoomTestSignal(duration: 12.0)
+        guard !Task.isCancelled else {
+            await session.stopRoomTestSignal()
+            teardownAudioEngine(restoringSessionFor: session)
+            liveMeasuredCurveDB = nil
+            phase = .idle
+            return
+        }
 
         let warmupDuration = 1.5
         let totalDuration = 8.0
@@ -262,10 +316,12 @@ public final class RoomMicrophoneCalibrator {
                 phase = .warmingUp(progress: progress)
             } else {
                 if let window = collector.latestWindow(),
-                   let instantPowers = RoomAcousticDSPAnalyzer.computeISO31BandPinkWeightedPowers(
-                       samples: window.samples,
-                       sampleRate: window.sampleRate
-                   ) {
+                   let instantPowers = await Task.detached(priority: .userInitiated, operation: {
+                       RoomAcousticDSPAnalyzer.computeISO31BandPinkWeightedPowers(
+                           samples: window.samples,
+                           sampleRate: window.sampleRate
+                       )
+                   }).value {
                     for i in bandPowerSums.indices {
                         bandPowerSums[i] += instantPowers[i]
                     }
@@ -285,7 +341,8 @@ public final class RoomMicrophoneCalibrator {
             try? await Task.sleep(for: .milliseconds(85))
         }
 
-        teardownAudioEngine()
+        await session.stopRoomTestSignal()
+        teardownAudioEngine(restoringSessionFor: session)
 
         guard !Task.isCancelled else {
             liveMeasuredCurveDB = nil
@@ -294,7 +351,6 @@ public final class RoomMicrophoneCalibrator {
         }
 
         guard accumulatedFrames > 0 else {
-            await session.stopRoomTestSignal()
             liveMeasuredCurveDB = nil
             phase = .failed(
                 AMRLocalization.string(
@@ -348,6 +404,7 @@ public final class RoomMicrophoneCalibrator {
             }
             try? await Task.sleep(for: .milliseconds(90))
         }
+        await session.stopRoomTestSignal()
         guard !Task.isCancelled else {
             liveMeasuredCurveDB = nil
             phase = .idle
@@ -361,7 +418,7 @@ public final class RoomMicrophoneCalibrator {
         phase = .idle
     }
 
-    private static func makeDefaultProfileName(session: AMRSessionStore, custom: String?) -> String {
+    static func makeDefaultProfileName(session: AMRSessionStore, custom: String?) -> String {
         if let custom, !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return custom.trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -388,12 +445,29 @@ public final class RoomMicrophoneCalibrator {
         }
     }
 
-    private func teardownAudioEngine() {
+    private func teardownAudioEngine(restoringSessionFor session: AMRSessionStore? = nil) {
         if let engine = audioEngine {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
             audioEngine = nil
         }
-        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        let previousTeardown = sessionTeardownTask
+        sessionTeardownTask = Task.detached(priority: .utility) {
+            if let previousTeardown {
+                await previousTeardown.value
+            }
+            let audioSession = AVAudioSession.sharedInstance()
+            try? audioSession.setActive(false, options: [.notifyOthersOnDeactivation])
+            // Crucial: clear `.record` category so `AMRRemoteMediaController` can re-acquire `.playback` Now Playing!
+            if audioSession.category == .record || audioSession.category == .playAndRecord {
+                try? audioSession.setCategory(.ambient, mode: .default, options: [])
+            }
+            if let session {
+                await MainActor.run {
+                    session.onSystemMediaSyncRequested?(session)
+                }
+            }
+        }
     }
 }
+#endif

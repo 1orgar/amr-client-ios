@@ -54,7 +54,10 @@ public struct ParsedQRInvite: Sendable, Equatable {
             return true
         }
         var addr6 = in6_addr()
-        let stripped = value.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        var stripped = value.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if let zoneIdx = stripped.firstIndex(of: "%") {
+            stripped = String(stripped[..<zoneIdx])
+        }
         if inet_pton(AF_INET6, stripped, &addr6) == 1 {
             return true
         }
@@ -102,7 +105,11 @@ public enum QRInviteParser {
         guard !trimmed.isEmpty else { return false }
         if trimmed.contains("://"), let comp = URLComponents(string: trimmed) {
             if comp.port != nil { return true }
-            if comp.queryItems?.first(where: { $0.name == "port" })?.value != nil { return true }
+            if let rawPort = comp.queryItems?.first(where: { $0.name == "port" })?.value,
+               let parsedPort = Int(rawPort.trimmingCharacters(in: .whitespacesAndNewlines)),
+               (1...65535).contains(parsedPort) {
+                return true
+            }
             return false
         }
         if !trimmed.hasPrefix("[") && ParsedQRInvite.isIPAddressLiteral(trimmed) {
@@ -118,7 +125,11 @@ public enum QRInviteParser {
         }
 
         // Check if string has an explicit scheme (e.g. http://, https://, ws://, wss://, amr://)
-        if trimmed.contains("://"), let components = URLComponents(string: trimmed) {
+        if trimmed.contains("://") {
+            let sanitized = trimmed.replacingOccurrences(of: " ", with: "%20")
+            guard let components = URLComponents(string: trimmed) ?? URLComponents(string: sanitized) else {
+                throw QRInviteParseError.invalidAddress
+            }
             return try parseURLComponents(components)
         }
 
@@ -133,6 +144,13 @@ public enum QRInviteParser {
         return try parseURLComponents(components, allowDefaultHTTPPort: 8080)
     }
 
+    private static func validatedPort(_ port: Int) throws -> Int {
+        guard (1...65535).contains(port) else {
+            throw QRInviteParseError.invalidAddress
+        }
+        return port
+    }
+
     private static func parseURLComponents(
         _ components: URLComponents,
         allowDefaultHTTPPort: Int = 8080
@@ -144,16 +162,17 @@ public enum QRInviteParser {
         }
 
         // Check future E2EE Cloud Relay fragment (#s=<server_id>&i=<invite>&k=<pub>)
-        if let fragment = components.fragment, !fragment.isEmpty {
-            let fragmentParams = parseQueryString(fragment)
+        if let rawFragment = components.percentEncodedFragment ?? components.fragment, !rawFragment.isEmpty {
+            let fragmentParams = parseQueryString(rawFragment)
             if let serverId = fragmentParams["s"], !serverId.isEmpty {
-                let host = components.host ?? "remote.amraudio.app"
-                let port = components.port ?? (scheme == "http" || scheme == "ws" ? 80 : 443)
+                let host = (components.host?.isEmpty == false) ? components.host! : "remote.amraudio.app"
+                let relayTLS = (scheme != "http" && scheme != "ws")
+                let port = try validatedPort(components.port ?? (relayTLS ? 443 : 80))
                 return ParsedQRInvite(
                     kind: .cloudRelay,
                     host: host,
                     port: port,
-                    isTLS: true,
+                    isTLS: relayTLS,
                     inviteToken: fragmentParams["i"] ?? queryValue("invite", in: components),
                     displayName: queryValue("name", in: components),
                     relayServerId: serverId,
@@ -168,7 +187,10 @@ public enum QRInviteParser {
             guard let host = resolvedHost, !host.isEmpty else {
                 throw QRInviteParseError.invalidAddress
             }
-            let port = queryValue("port", in: components).flatMap(Int.init) ?? components.port ?? 8080
+            if let rawPortStr = queryValue("port", in: components), Int(rawPortStr) == nil {
+                throw QRInviteParseError.invalidAddress
+            }
+            let port = try validatedPort(queryValue("port", in: components).flatMap(Int.init) ?? components.port ?? 8080)
             let tls = queryValue("tls", in: components) == "1" || queryValue("tls", in: components) == "true"
             return ParsedQRInvite(
                 kind: .lanDirect,
@@ -186,7 +208,7 @@ public enum QRInviteParser {
 
         let isTLS = (scheme == "https" || scheme == "wss")
         let defaultPort = isTLS ? 443 : allowDefaultHTTPPort
-        let port = components.port ?? defaultPort
+        let port = try validatedPort(components.port ?? defaultPort)
         let invite = queryValue("invite", in: components) ?? queryValue("token", in: components)
         let name = queryValue("name", in: components)
 
@@ -205,12 +227,16 @@ public enum QRInviteParser {
     }
 
     private static func parseQueryString(_ query: String) -> [String: String] {
-        var fake = URLComponents()
-        fake.percentEncodedQuery = query
         var result: [String: String] = [:]
-        for item in fake.queryItems ?? [] {
-            if let value = item.value {
-                result[item.name] = value
+        for pair in query.split(separator: "&", omittingEmptySubsequences: true) {
+            let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2 else { continue }
+            let rawKey = String(parts[0]).replacingOccurrences(of: "+", with: " ")
+            let rawVal = String(parts[1]).replacingOccurrences(of: "+", with: " ")
+            let key = rawKey.removingPercentEncoding ?? rawKey
+            let value = rawVal.removingPercentEncoding ?? rawVal
+            if !key.isEmpty {
+                result[key] = value
             }
         }
         return result

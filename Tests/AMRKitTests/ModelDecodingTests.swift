@@ -145,7 +145,7 @@ struct ModelDecodingTests {
         let wled = try JSONDecoder().decode(WLEDSettings.self, from: Data(wledJSON.utf8))
         #expect(wled.udpPort == 21324)
         #expect(wled.brightness == 235)
-        #expect(wled.defaultTVMode == "false")
+        #expect(wled.defaultTVMode == false)
 
         let accountJSON = """
         {

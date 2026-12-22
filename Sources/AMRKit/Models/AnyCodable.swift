@@ -12,7 +12,7 @@ public enum AnyCodable: Codable, Sendable, Equatable {
     case null
 
     public init(_ value: Any?) {
-        guard let value else {
+        guard let value, !(value is NSNull) else {
             self = .null
             return
         }
@@ -89,7 +89,9 @@ public enum AnyCodable: Codable, Sendable, Equatable {
     public var intValue: Int? {
         switch self {
         case .int(let i): return i
-        case .double(let d): return Int(d)
+        case .double(let d):
+            guard d.isFinite, d >= Double(Int.min), d < Double(Int.max) else { return nil }
+            return Int(d)
         case .string(let s): return Int(s)
         default: return nil
         }

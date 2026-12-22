@@ -95,12 +95,24 @@ public struct LibraryRecentResponse: Codable, Sendable, Equatable {
     }
 }
 
+/// Unified Artist Detail response returned by `get_artist_detail` (both Library & Apple Music Catalog)
+/// and legacy `get_library_artist_detail`.
+public typealias ArtistDetailResponse = ArtistLibraryDetailResponse
+
 public struct ArtistLibraryDetailResponse: Codable, Sendable, Equatable {
     public var artist: String
     public var id: String?
+    public var genre: String?
     public var artwork: String?
+    public var url: String?
+    public var inLibrary: Bool
+    public var isLibraryView: Bool
     public var trackCount: Int
     public var albumCount: Int
+    public var libraryTrackCount: Int
+    public var libraryAlbumCount: Int
+    public var catalogTrackCount: Int
+    public var catalogAlbumCount: Int
     public var albums: [AlbumInfo]
     public var songs: [TrackInfo]
 
@@ -108,10 +120,18 @@ public struct ArtistLibraryDetailResponse: Codable, Sendable, Equatable {
         case artist
         case name
         case id
+        case genre
         case artwork
         case artworkUrl = "artwork_url"
+        case url
+        case inLibrary = "in_library"
+        case isLibraryView = "is_library_view"
         case trackCount = "track_count"
         case albumCount = "album_count"
+        case libraryTrackCount = "library_track_count"
+        case libraryAlbumCount = "library_album_count"
+        case catalogTrackCount = "catalog_track_count"
+        case catalogAlbumCount = "catalog_album_count"
         case albums
         case songs
     }
@@ -119,17 +139,33 @@ public struct ArtistLibraryDetailResponse: Codable, Sendable, Equatable {
     public init(
         artist: String = "",
         id: String? = nil,
+        genre: String? = nil,
         artwork: String? = nil,
+        url: String? = nil,
+        inLibrary: Bool = true,
+        isLibraryView: Bool = true,
         trackCount: Int = 0,
         albumCount: Int = 0,
+        libraryTrackCount: Int = 0,
+        libraryAlbumCount: Int = 0,
+        catalogTrackCount: Int = 0,
+        catalogAlbumCount: Int = 0,
         albums: [AlbumInfo] = [],
         songs: [TrackInfo] = []
     ) {
         self.artist = artist
         self.id = id
+        self.genre = genre
         self.artwork = artwork
+        self.url = url
+        self.inLibrary = inLibrary
+        self.isLibraryView = isLibraryView
         self.trackCount = trackCount
         self.albumCount = albumCount
+        self.libraryTrackCount = libraryTrackCount
+        self.libraryAlbumCount = libraryAlbumCount
+        self.catalogTrackCount = catalogTrackCount
+        self.catalogAlbumCount = catalogAlbumCount
         self.albums = albums
         self.songs = songs
     }
@@ -140,23 +176,42 @@ public struct ArtistLibraryDetailResponse: Codable, Sendable, Equatable {
             ?? (try? container.decodeIfPresent(String.self, forKey: .name))
             ?? ""
         self.id = container.decodeFlexibleStringIfPresent(forKey: .id)
+        self.genre = try container.decodeIfPresent(String.self, forKey: .genre)
         self.artwork = (try? container.decodeIfPresent(String.self, forKey: .artwork))
             ?? (try? container.decodeIfPresent(String.self, forKey: .artworkUrl))
+        self.url = try container.decodeIfPresent(String.self, forKey: .url)
         let decodedAlbums = try container.decodeIfPresent([AlbumInfo].self, forKey: .albums) ?? []
         let decodedSongs = try container.decodeIfPresent([TrackInfo].self, forKey: .songs) ?? []
         self.albums = decodedAlbums
         self.songs = decodedSongs
         self.albumCount = container.decodeFlexibleIntIfPresent(forKey: .albumCount) ?? decodedAlbums.count
         self.trackCount = container.decodeFlexibleIntIfPresent(forKey: .trackCount) ?? decodedSongs.count
+        let decodedIsLibView = container.decodeFlexibleBoolIfPresent(forKey: .isLibraryView) ?? true
+        self.isLibraryView = decodedIsLibView
+        let decodedLibTracks = container.decodeFlexibleIntIfPresent(forKey: .libraryTrackCount) ?? (decodedIsLibView ? self.trackCount : 0)
+        let decodedLibAlbums = container.decodeFlexibleIntIfPresent(forKey: .libraryAlbumCount) ?? (decodedIsLibView ? self.albumCount : 0)
+        self.libraryTrackCount = decodedLibTracks
+        self.libraryAlbumCount = decodedLibAlbums
+        self.catalogTrackCount = container.decodeFlexibleIntIfPresent(forKey: .catalogTrackCount) ?? (!decodedIsLibView ? self.trackCount : 0)
+        self.catalogAlbumCount = container.decodeFlexibleIntIfPresent(forKey: .catalogAlbumCount) ?? (!decodedIsLibView ? self.albumCount : 0)
+        self.inLibrary = container.decodeFlexibleBoolIfPresent(forKey: .inLibrary) ?? (decodedIsLibView || decodedLibTracks > 0)
     }
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(artist, forKey: .artist)
         try container.encodeIfPresent(id, forKey: .id)
+        try container.encodeIfPresent(genre, forKey: .genre)
         try container.encodeIfPresent(artwork, forKey: .artwork)
+        try container.encodeIfPresent(url, forKey: .url)
+        try container.encode(inLibrary, forKey: .inLibrary)
+        try container.encode(isLibraryView, forKey: .isLibraryView)
         try container.encode(trackCount, forKey: .trackCount)
         try container.encode(albumCount, forKey: .albumCount)
+        try container.encode(libraryTrackCount, forKey: .libraryTrackCount)
+        try container.encode(libraryAlbumCount, forKey: .libraryAlbumCount)
+        try container.encode(catalogTrackCount, forKey: .catalogTrackCount)
+        try container.encode(catalogAlbumCount, forKey: .catalogAlbumCount)
         try container.encode(albums, forKey: .albums)
         try container.encode(songs, forKey: .songs)
     }
@@ -610,6 +665,8 @@ public struct ServerInfoResponse: Codable, Sendable, Equatable {
     public var primaryUrl: String
     public var ips: [String]
     public var version: String
+    public var updateAvailable: Bool
+    public var latestVersion: String?
     public var gitCommit: String
     public var gitCommitDate: String
     public var aiCuratorEnabled: Bool
@@ -621,6 +678,8 @@ public struct ServerInfoResponse: Codable, Sendable, Equatable {
         case primaryUrl = "primary_url"
         case ips
         case version
+        case updateAvailable = "update_available"
+        case latestVersion = "latest_version"
         case gitCommit = "git_commit"
         case gitCommitDate = "git_commit_date"
         case aiCuratorEnabled = "ai_curator_enabled"
@@ -632,7 +691,9 @@ public struct ServerInfoResponse: Codable, Sendable, Equatable {
         port: Int = 8080,
         primaryUrl: String = "",
         ips: [String] = [],
-        version: String = "3.0.0",
+        version: String = "3.1.0",
+        updateAvailable: Bool = false,
+        latestVersion: String? = nil,
         gitCommit: String = "",
         gitCommitDate: String = "",
         aiCuratorEnabled: Bool = true,
@@ -643,6 +704,8 @@ public struct ServerInfoResponse: Codable, Sendable, Equatable {
         self.primaryUrl = primaryUrl
         self.ips = ips
         self.version = version
+        self.updateAvailable = updateAvailable
+        self.latestVersion = latestVersion
         self.gitCommit = gitCommit
         self.gitCommitDate = gitCommitDate
         self.aiCuratorEnabled = aiCuratorEnabled
@@ -652,14 +715,303 @@ public struct ServerInfoResponse: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.port = try container.decodeIfPresent(Int.self, forKey: .port) ?? 8080
-        self.primaryUrl = try container.decodeIfPresent(String.self, forKey: .primaryUrl) ?? ""
-        self.ips = try container.decodeIfPresent([String].self, forKey: .ips) ?? []
-        self.version = try container.decodeIfPresent(String.self, forKey: .version) ?? "3.0.0"
-        self.gitCommit = try container.decodeIfPresent(String.self, forKey: .gitCommit) ?? ""
-        self.gitCommitDate = try container.decodeIfPresent(String.self, forKey: .gitCommitDate) ?? ""
-        self.aiCuratorEnabled = try container.decodeIfPresent(Bool.self, forKey: .aiCuratorEnabled) ?? false
-        self.isAppleSilicon = try container.decodeIfPresent(Bool.self, forKey: .isAppleSilicon) ?? false
-        self.platform = try container.decodeIfPresent(String.self, forKey: .platform) ?? "macOS"
+        self.port = container.decodeFlexibleIntIfPresent(forKey: .port) ?? 8080
+        self.primaryUrl = (try? container.decodeIfPresent(String.self, forKey: .primaryUrl)) ?? ""
+        self.ips = (try? container.decodeIfPresent([String].self, forKey: .ips)) ?? []
+        let decodedVer = (try? container.decodeIfPresent(String.self, forKey: .version)) ?? "3.1.0"
+        self.version = decodedVer
+        self.updateAvailable = container.decodeFlexibleBoolIfPresent(forKey: .updateAvailable) ?? false
+        self.latestVersion = container.decodeFlexibleStringIfPresent(forKey: .latestVersion)
+        self.gitCommit = (try? container.decodeIfPresent(String.self, forKey: .gitCommit)) ?? ""
+        self.gitCommitDate = (try? container.decodeIfPresent(String.self, forKey: .gitCommitDate)) ?? ""
+        self.aiCuratorEnabled = container.decodeFlexibleBoolIfPresent(forKey: .aiCuratorEnabled) ?? false
+        self.isAppleSilicon = container.decodeFlexibleBoolIfPresent(forKey: .isAppleSilicon) ?? false
+        self.platform = (try? container.decodeIfPresent(String.self, forKey: .platform)) ?? "macOS"
+    }
+}
+
+// MARK: - Remote Server Software Update (GitHub Releases Headless OTA)
+
+public enum ServerSoftwareUpdatePhase: String, Codable, Sendable, Equatable {
+    case idle = "idle"
+    case checking = "checking"
+    case upToDate = "up_to_date"
+    case updateAvailable = "update_available"
+    case downloading = "downloading"
+    case verifying = "verifying"
+    case installing = "installing"
+    case restarting = "restarting"
+    case error = "error"
+
+    public init(rawWireValue: String?) {
+        let normalized = (rawWireValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = Self(rawValue: normalized) ?? .idle
+    }
+
+    public var isInstallingOrRestarting: Bool {
+        switch self {
+        case .downloading, .verifying, .installing, .restarting:
+            return true
+        default:
+            return false
+        }
+    }
+
+    public var isBusyPhase: Bool {
+        self == .checking || isInstallingOrRestarting
+    }
+}
+
+public struct ServerSoftwareReleaseInfo: Codable, Sendable, Equatable {
+    public var version: String
+    public var tagName: String
+    public var title: String
+    public var notesSummary: String
+    public var htmlURL: String
+    public var dmgDownloadURL: String
+    public var sha256DownloadURL: String?
+    public var dmgSizeBytes: Int64
+    public var publishedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case tagName = "tag_name"
+        case title
+        case notesSummary = "notes_summary"
+        case htmlURL = "html_url"
+        case dmgDownloadURL = "dmg_download_url"
+        case sha256DownloadURL = "sha256_download_url"
+        case dmgSizeBytes = "dmg_size_bytes"
+        case publishedAt = "published_at"
+    }
+
+    public init(
+        version: String = "",
+        tagName: String = "",
+        title: String = "",
+        notesSummary: String = "",
+        htmlURL: String = "",
+        dmgDownloadURL: String = "",
+        sha256DownloadURL: String? = nil,
+        dmgSizeBytes: Int64 = 0,
+        publishedAt: String = ""
+    ) {
+        self.version = version
+        self.tagName = tagName
+        self.title = title
+        self.notesSummary = notesSummary
+        self.htmlURL = htmlURL
+        self.dmgDownloadURL = dmgDownloadURL
+        self.sha256DownloadURL = sha256DownloadURL
+        self.dmgSizeBytes = dmgSizeBytes
+        self.publishedAt = publishedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = container.decodeFlexibleStringIfPresent(forKey: .version) ?? ""
+        self.tagName = container.decodeFlexibleStringIfPresent(forKey: .tagName) ?? ""
+        self.title = (try? container.decodeIfPresent(String.self, forKey: .title)) ?? ""
+        self.notesSummary = (try? container.decodeIfPresent(String.self, forKey: .notesSummary)) ?? ""
+        self.htmlURL = (try? container.decodeIfPresent(String.self, forKey: .htmlURL)) ?? ""
+        self.dmgDownloadURL = (try? container.decodeIfPresent(String.self, forKey: .dmgDownloadURL)) ?? ""
+        self.sha256DownloadURL = try? container.decodeIfPresent(String.self, forKey: .sha256DownloadURL)
+        if let i64 = try? container.decodeIfPresent(Int64.self, forKey: .dmgSizeBytes) {
+            self.dmgSizeBytes = i64
+        } else if let flex = container.decodeFlexibleIntIfPresent(forKey: .dmgSizeBytes) {
+            self.dmgSizeBytes = Int64(flex)
+        } else {
+            self.dmgSizeBytes = 0
+        }
+        self.publishedAt = container.decodeFlexibleStringIfPresent(forKey: .publishedAt) ?? ""
+    }
+}
+
+public struct ServerSoftwareUpdateStatus: Codable, Sendable, Equatable {
+    public var currentVersion: String
+    public var latestVersion: String
+    public var phase: ServerSoftwareUpdatePhase
+    public var updateAvailable: Bool
+    public var isBusy: Bool
+    public var progress: Double
+    public var downloadedBytes: Int64
+    public var totalBytes: Int64
+    public var canInstallRemotely: Bool
+    public var cannotInstallReason: String?
+    public var lastCheckedAt: Double?
+    public var error: String?
+    public var release: ServerSoftwareReleaseInfo?
+
+    enum CodingKeys: String, CodingKey {
+        case currentVersion = "current_version"
+        case latestVersion = "latest_version"
+        case phase
+        case updateAvailable = "update_available"
+        case isBusy = "is_busy"
+        case progress
+        case downloadedBytes = "downloaded_bytes"
+        case totalBytes = "total_bytes"
+        case canInstallRemotely = "can_install_remotely"
+        case cannotInstallReason = "cannot_install_reason"
+        case lastCheckedAt = "last_checked_at"
+        case error
+        case release
+    }
+
+    public init(
+        currentVersion: String = "3.1.0",
+        latestVersion: String? = nil,
+        phase: ServerSoftwareUpdatePhase = .idle,
+        updateAvailable: Bool = false,
+        isBusy: Bool = false,
+        progress: Double = 0.0,
+        downloadedBytes: Int64 = 0,
+        totalBytes: Int64 = 0,
+        canInstallRemotely: Bool = true,
+        cannotInstallReason: String? = nil,
+        lastCheckedAt: Double? = nil,
+        error: String? = nil,
+        release: ServerSoftwareReleaseInfo? = nil
+    ) {
+        self.currentVersion = currentVersion
+        self.latestVersion = latestVersion ?? currentVersion
+        self.phase = phase
+        self.updateAvailable = updateAvailable
+        self.isBusy = isBusy
+        self.progress = min(1.0, max(0.0, progress))
+        self.downloadedBytes = downloadedBytes
+        self.totalBytes = totalBytes
+        self.canInstallRemotely = canInstallRemotely
+        self.cannotInstallReason = cannotInstallReason
+        self.lastCheckedAt = lastCheckedAt
+        self.error = error
+        self.release = release
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let curVer = container.decodeFlexibleStringIfPresent(forKey: .currentVersion) ?? "3.1.0"
+        self.currentVersion = curVer.isEmpty ? "3.1.0" : curVer
+        let latVer = container.decodeFlexibleStringIfPresent(forKey: .latestVersion) ?? self.currentVersion
+        self.latestVersion = latVer.isEmpty ? self.currentVersion : latVer
+        let rawPhase = try? container.decodeIfPresent(String.self, forKey: .phase)
+        self.phase = ServerSoftwareUpdatePhase(rawWireValue: rawPhase)
+        self.updateAvailable = container.decodeFlexibleBoolIfPresent(forKey: .updateAvailable) ?? false
+        self.isBusy = container.decodeFlexibleBoolIfPresent(forKey: .isBusy) ?? false
+        let rawProg = container.decodeFlexibleDoubleIfPresent(forKey: .progress) ?? 0.0
+        self.progress = rawProg.isFinite ? min(1.0, max(0.0, rawProg)) : 0.0
+        if let dl64 = try? container.decodeIfPresent(Int64.self, forKey: .downloadedBytes) {
+            self.downloadedBytes = dl64
+        } else if let dlFlex = container.decodeFlexibleIntIfPresent(forKey: .downloadedBytes) {
+            self.downloadedBytes = Int64(dlFlex)
+        } else {
+            self.downloadedBytes = 0
+        }
+        if let tot64 = try? container.decodeIfPresent(Int64.self, forKey: .totalBytes) {
+            self.totalBytes = tot64
+        } else if let totFlex = container.decodeFlexibleIntIfPresent(forKey: .totalBytes) {
+            self.totalBytes = Int64(totFlex)
+        } else {
+            self.totalBytes = 0
+        }
+        self.canInstallRemotely = container.decodeFlexibleBoolIfPresent(forKey: .canInstallRemotely) ?? true
+        let rawReason = (try? container.decodeIfPresent(String.self, forKey: .cannotInstallReason))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.cannotInstallReason = (rawReason?.isEmpty == false) ? rawReason : nil
+        self.lastCheckedAt = container.decodeFlexibleDoubleIfPresent(forKey: .lastCheckedAt)
+        let rawErr = (try? container.decodeIfPresent(String.self, forKey: .error))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.error = (rawErr?.isEmpty == false) ? rawErr : nil
+        self.release = try? container.decodeIfPresent(ServerSoftwareReleaseInfo.self, forKey: .release)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(currentVersion, forKey: .currentVersion)
+        try container.encode(latestVersion, forKey: .latestVersion)
+        try container.encode(phase.rawValue, forKey: .phase)
+        try container.encode(updateAvailable, forKey: .updateAvailable)
+        try container.encode(isBusy, forKey: .isBusy)
+        try container.encode(progress, forKey: .progress)
+        try container.encode(downloadedBytes, forKey: .downloadedBytes)
+        try container.encode(totalBytes, forKey: .totalBytes)
+        try container.encode(canInstallRemotely, forKey: .canInstallRemotely)
+        try container.encodeIfPresent(cannotInstallReason, forKey: .cannotInstallReason)
+        try container.encodeIfPresent(lastCheckedAt, forKey: .lastCheckedAt)
+        try container.encodeIfPresent(error, forKey: .error)
+        try container.encodeIfPresent(release, forKey: .release)
+    }
+
+    public var effectiveIsBusy: Bool {
+        isBusy || phase.isBusyPhase
+    }
+
+    public var progressPercent: Int {
+        min(100, max(0, Int((progress * 100.0).rounded())))
+    }
+
+    public var localizedCannotInstallReason: String? {
+        Self.localizeKnownServerMessage(cannotInstallReason)
+    }
+
+    public var localizedErrorMessage: String? {
+        Self.localizeKnownServerMessage(error)
+    }
+
+    private static func localizeKnownServerMessage(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        let lower = trimmed.lowercased()
+        if lower.contains("outside an .app bundle") || lower.contains("вне пакета .app") {
+            return AMRLocalization.string(
+                "sw_update.reason.dev_bundle",
+                en: "Running outside an .app bundle (development build)",
+                ru: "Запущено вне пакета .app (режим разработки)"
+            )
+        }
+        if lower.contains("move audio & music remote.app") || lower.contains("переместите audio & music remote.app") {
+            return AMRLocalization.string(
+                "sw_update.reason.move_to_applications",
+                en: "Move Audio & Music Remote.app to /Applications before updating",
+                ru: "Переместите Audio & Music Remote.app в папку /Applications перед обновлением"
+            )
+        }
+        if lower.contains("volume is read-only") || lower.contains("только для чтения") {
+            return AMRLocalization.string(
+                "sw_update.reason.readonly_volume",
+                en: "Application volume is read-only — move the app to /Applications",
+                ru: "Том приложения доступен только для чтения — переместите приложение в /Applications"
+            )
+        }
+        if lower.contains("administrator privileges") || lower.contains("прав администратора") {
+            return AMRLocalization.string(
+                "sw_update.reason.admin_privileges",
+                en: "Application folder requires macOS administrator privileges to overwrite",
+                ru: "Папка приложения требует прав администратора macOS для перезаписи"
+            )
+        }
+        if lower.contains("disabled for this device") || lower.contains("отключено для этого устройства") {
+            return AMRLocalization.string(
+                "sw_update.reason.device_disabled",
+                en: "Remote software update is disabled for this device in Mac settings",
+                ru: "Удалённое обновление ПО сервера отключено для этого устройства в настройках Mac"
+            )
+        }
+        if lower.contains("already in progress") || lower.contains("уже выполняется") {
+            return AMRLocalization.string(
+                "sw_update.reason.in_progress",
+                en: "An update operation is already in progress",
+                ru: "Операция обновления уже выполняется"
+            )
+        }
+        if lower.contains("automatic installation is unavailable") || lower.contains("автоматическая установка недоступна") {
+            return AMRLocalization.string(
+                "sw_update.reason.unavailable",
+                en: "Automatic installation is unavailable",
+                ru: "Автоматическая установка недоступна"
+            )
+        }
+        return trimmed
     }
 }

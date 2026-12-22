@@ -15,7 +15,7 @@ struct AMRPlayPauseControlWidget: ControlWidget {
             }
         }
         .displayName("AMR Play / Pause")
-        .description("Toggles bit-perfect playback on your connected Mac.")
+        .description("Toggles bit-perfect playback on your connected AMR audio server.")
     }
 }
 
@@ -29,7 +29,7 @@ struct AMRMyStationControlWidget: ControlWidget {
             }
         }
         .displayName("AMR My Station")
-        .description("Starts your personal Apple Music station on Mac.")
+        .description("Starts your personal radio station on your connected AMR audio server.")
     }
 }
 
@@ -43,7 +43,7 @@ struct AMRLateNightControlWidget: ControlWidget {
             }
         }
         .displayName("AMR Late Night DRC")
-        .description("Toggles Late Night Dynamic Range Compression on Mac.")
+        .description("Toggles Late Night Dynamic Range Compression on your connected AMR audio server.")
     }
 }
 
@@ -115,7 +115,7 @@ private struct AMRHomeQuickWidgetView: View {
                 Image(systemName: "waveform.circle.fill")
                     .font(.system(size: 16, weight: .bold))
                     .foregroundStyle(Color(red: 0.98, green: 0.18, blue: 0.28))
-                Text("AMR")
+                Text(verbatim: "AMR")
                     .font(.system(size: 12, weight: .heavy))
                     .tracking(0.8)
                     .foregroundStyle(.white)
@@ -124,9 +124,10 @@ private struct AMRHomeQuickWidgetView: View {
                     Image(systemName: "cpu")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.75))
-                        .frame(width: 26, height: 26)
+                        .frame(width: 28, height: 28)
                         .background(Color.white.opacity(0.10), in: Circle())
                 }
+                .accessibilityLabel(AMRLocalization.string("signal.title", en: "Signal Path", ru: "Тракт сигнала"))
             }
 
             Spacer(minLength: 2)
@@ -135,7 +136,7 @@ private struct AMRHomeQuickWidgetView: View {
                 HStack(spacing: 5) {
                     Image(systemName: "dot.radiowaves.left.and.right")
                         .font(.system(size: 11.5, weight: .bold))
-                    Text("My Station")
+                    Text(AMRLocalization.string("plaque.personal_title", en: "My Station", ru: "Моя станция"))
                         .font(.system(size: 12, weight: .semibold))
                         .lineLimit(1)
                 }
@@ -156,6 +157,7 @@ private struct AMRHomeQuickWidgetView: View {
                         .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(AMRLocalization.string("player.previous", en: "Previous Track", ru: "Предыдущий трек"))
 
                 Button(intent: AMRTogglePlayPauseIntent()) {
                     Image(systemName: "playpause.fill")
@@ -166,6 +168,7 @@ private struct AMRHomeQuickWidgetView: View {
                         .background(Color.white, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(AMRLocalization.string("player.play_pause", en: "Play / Pause", ru: "Пуск / Пауза"))
 
                 Button(intent: AMRNextTrackIntent()) {
                     Image(systemName: "forward.fill")
@@ -176,6 +179,7 @@ private struct AMRHomeQuickWidgetView: View {
                         .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(AMRLocalization.string("player.next", en: "Next Track", ru: "Следующий трек"))
             }
         }
     }
@@ -188,10 +192,10 @@ private struct AMRHomeQuickWidgetView: View {
                     .foregroundStyle(Color(red: 0.98, green: 0.18, blue: 0.28))
 
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("AMR Client")
+                    Text(verbatim: "AMR Client")
                         .font(.system(size: 14, weight: .bold))
                         .foregroundStyle(.white)
-                    Text("Bit-Perfect Studio Remote")
+                    Text(AMRLocalization.string("widget.subtitle", en: "Bit-Perfect Studio Remote", ru: "Bit-Perfect пульт управления"))
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.white.opacity(0.58))
                 }
@@ -202,7 +206,7 @@ private struct AMRHomeQuickWidgetView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "tv")
                             .font(.system(size: 11, weight: .semibold))
-                        Text("TV")
+                        Text(AMRLocalization.string("widget.tv_short", en: "TV", ru: "ТВ"))
                             .font(.system(size: 11.5, weight: .semibold))
                     }
                     .foregroundStyle(.white.opacity(0.88))
@@ -215,7 +219,7 @@ private struct AMRHomeQuickWidgetView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "cpu")
                             .font(.system(size: 11, weight: .semibold))
-                        Text("DSP")
+                        Text(verbatim: "DSP")
                             .font(.system(size: 11.5, weight: .semibold))
                     }
                     .foregroundStyle(Color(red: 0.39, green: 0.82, blue: 1.0))
@@ -230,7 +234,7 @@ private struct AMRHomeQuickWidgetView: View {
                     HStack(spacing: 5) {
                         Image(systemName: "dot.radiowaves.left.and.right")
                             .font(.system(size: 12, weight: .bold))
-                        Text("My Station")
+                        Text(AMRLocalization.string("plaque.personal_title", en: "My Station", ru: "Моя станция"))
                             .font(.system(size: 12.5, weight: .semibold))
                             .lineLimit(1)
                     }
@@ -249,6 +253,7 @@ private struct AMRHomeQuickWidgetView: View {
                         .background(Color.white.opacity(0.10), in: Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(AMRLocalization.string("widget.late_night", en: "Late Night Mode", ru: "Ночной режим"))
 
                 Spacer(minLength: 4)
 
@@ -260,6 +265,7 @@ private struct AMRHomeQuickWidgetView: View {
                         .background(Color.white.opacity(0.10), in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(AMRLocalization.string("player.previous", en: "Previous Track", ru: "Предыдущий трек"))
 
                 Button(intent: AMRTogglePlayPauseIntent()) {
                     Image(systemName: "playpause.fill")
@@ -269,6 +275,7 @@ private struct AMRHomeQuickWidgetView: View {
                         .background(Color.white, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(AMRLocalization.string("player.play_pause", en: "Play / Pause", ru: "Пуск / Пауза"))
 
                 Button(intent: AMRNextTrackIntent()) {
                     Image(systemName: "forward.fill")
@@ -278,6 +285,7 @@ private struct AMRHomeQuickWidgetView: View {
                         .background(Color.white.opacity(0.10), in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(AMRLocalization.string("player.next", en: "Next Track", ru: "Следующий трек"))
             }
         }
     }

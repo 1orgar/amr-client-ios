@@ -33,19 +33,17 @@ public enum AMRTransportError: Error, LocalizedError, Sendable, Equatable {
             return detail ?? AMRLocalization.string("transport.error.unauthorized", en: "Device authorization required.", ru: "Требуется авторизация устройства на Mac.")
         case .serverError(_, let message):
             return message
-        case .requestCancelled(let action):
-            return AMRLocalization.format(
-                "transport.error.cancelled",
-                en: "Request cancelled: %@",
-                ru: "Запрос отменён: %@",
-                action
+        case .requestCancelled:
+            return AMRLocalization.string(
+                "transport.error.cancelled_clean",
+                en: "Request was cancelled.",
+                ru: "Запрос отменён."
             )
-        case .timeout(let action):
-            return AMRLocalization.format(
-                "transport.error.timeout",
-                en: "Server timed out responding to %@.",
-                ru: "Сервер не ответил вовремя (%@).",
-                action
+        case .timeout:
+            return AMRLocalization.string(
+                "transport.error.timeout_clean",
+                en: "AMR server did not respond in time.",
+                ru: "Сервер AMR не ответил вовремя."
             )
         case .invalidResponse(let detail):
             return AMRLocalization.format(
@@ -95,6 +93,14 @@ public struct AMRRPCEnvelope: Sendable {
         return try decoder.decode(type, from: dataJSON)
     }
 
+    /// Decodes large catalog payloads on a background executor so `@MainActor` UI scrolling stays smooth.
+    public func decodeOffMainThread<T: Decodable & Sendable>(_ type: T.Type) async throws -> T {
+        let payload = dataJSON
+        return try await Task.detached(priority: .userInitiated) {
+            try JSONDecoder().decode(T.self, from: payload)
+        }.value
+    }
+
     public static func encoding<T: Encodable>(_ value: T, action: String, status: String = "ok") throws -> AMRRPCEnvelope {
         let data = try JSONEncoder().encode(value)
         return AMRRPCEnvelope(action: action, status: status, dataJSON: data)
@@ -105,6 +111,7 @@ public struct AMRRPCEnvelope: Sendable {
 public enum AMRIncomingEvent: Sendable {
     case connectionStateChanged(AMRConnectionState)
     case deviceAuthUpdated(ClientDeviceAuth)
+    case deviceRegistrationSpoofRejected(ClientDeviceAuth)
     case statusUpdated(PlayerStatus)
     case trackChanged(PlayerStatus)
     case queueUpdated(PlaybackQueueInfo)
@@ -120,6 +127,7 @@ public enum AMRIncomingEvent: Sendable {
     case masteringRestorationUpdated(MasteringRestorationState)
     case wledUpdated(WLEDSettings)
     case audioDevicesUpdated(AudioDevicesResponse)
+    case signalPathTopologyUpdated(SignalPathTopologyConfig)
     case aiCuratorUpdated(AICuratorSettings)
     case artworkPaletteUpdated(ArtworkPalette)
     case spectralRTA([Double])
@@ -129,10 +137,17 @@ public enum AMRIncomingEvent: Sendable {
     case userTokenStatusUpdated(UserTokenStatus)
     case tvLibraryConfigUpdated(TVLibraryConfiguration)
     case shareAccessQRUpdated(ShareAccessQRPayload)
+    case softwareUpdateStatusUpdated(ServerSoftwareUpdateStatus)
+    case stopAfterCurrentUpdated(Bool)
+    case ampVolumeUpdated(volume: Int?, muted: Bool?)
+    case ampPowerUpdated(poweredOn: Bool)
+    case normalizationPolicyUpdated(soundCheckEnabled: Bool?, lowVolSmartNormEnabled: Bool?)
+    case operationCancelled(action: String)
     case searchResults(SearchResponse)
     case aiCurateResult(AICurateResult)
     case sonicBridgeResult(SonicBridgeResult)
     case serverToast(title: String?, message: String)
+    case serverError(action: String, message: String)
     case unknown(event: String, rawJSON: Data)
 }
 
@@ -167,11 +182,13 @@ public struct AMRClientRegistrationInfo: Sendable, Equatable {
 public protocol AMRTransportProtocol: AnyObject, Sendable {
     var isDemo: Bool { get }
     var activeProfile: HostProfile? { get async }
+    var isImmediatelyReadyForCommands: Bool { get async }
     var events: AsyncStream<AMRIncomingEvent> { get }
 
     func connect(to profile: HostProfile, registration: AMRClientRegistrationInfo) async
     func disconnect() async
     func reconnectNow() async
+    func ensureHealthyConnectionOnWake() async
     func updateRegistration(_ registration: AMRClientRegistrationInfo) async
     func send(action: String, params: [String: AnyCodable]) async throws
     func request(action: String, params: [String: AnyCodable], timeout: Duration) async throws -> AMRRPCEnvelope
@@ -181,6 +198,11 @@ public protocol AMRTransportProtocol: AnyObject, Sendable {
 }
 
 public extension AMRTransportProtocol {
+    var isImmediatelyReadyForCommands: Bool {
+        get async { true }
+    }
+
+    func ensureHealthyConnectionOnWake() async {}
     func send(action: String) async throws {
         try await send(action: action, params: [:])
     }

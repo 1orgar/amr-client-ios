@@ -1,16 +1,100 @@
 <div align="center">
-  <img src="https://raw.githubusercontent.com/1orgar/amr-client-ios/main/docs/images/amr-client-ios-social-preview.png" alt="AMR Client iOS & iPadOS 1.0.0" width="100%">
+  <img src="https://raw.githubusercontent.com/1orgar/amr-client-ios/main/docs/images/amr-client-ios-social-preview.png" alt="AMR Client iOS & iPadOS 1.0.4" width="100%">
 </div>
 
-# AMR Client for iOS & iPadOS 1.0.0
+# AMR Client for iOS, iPadOS & watchOS 1.0.4
 
-> *Native SwiftUI & Liquid Glass mobile companion for [Audio & Music Remote (`1orgar/amr`)](https://github.com/1orgar/amr).*
+> *Native SwiftUI & Liquid Glass companion for [Audio & Music Remote (`1orgar/amr`)](https://github.com/1orgar/amr) on iPhone, iPad, and Apple Watch.*
 
-**v1.0.0** is the inaugural public release of **AMR Client** (`AMRClientApp`), engineered from the ground up in **Swift 6.0 Strict Concurrency** for **iOS 26.0+ and iPadOS 26.0+** with **zero external dependencies**. Synchronized with [**`1orgar/amr v3.0.0 ("Wagner")`**](https://github.com/1orgar/amr/releases/tag/v3.0.0), it brings full desktop-grade control of your Mac audio server to iPhone and iPad with Pure OLED contrast, Liquid Glass navigation and Lock Screen controls, 10 vector Animated Plaques, live Signal Path telemetry, StandBy TV Mode, Digital Booklets, Home Screen & Control Center Widgets, and Siri Shortcuts.
+**v1.0.4** (Build `13`) introduces the brand-new **native Apple Watch companion app** (`watchOS 26.0+`) alongside full parity with **AMR Mac 3.1.0 ("Schumann")**: 120Hz Drag-and-Drop queue reordering, Stop After Current Track, external amplifier power/warm-up/TCP diagnostics & `±1%` fine volume controls, `SDM-Link v1` Direct ALSA DMA & UPnP Native DSD512 telemetry, custom Mac-configured per-DAC Signal Path stage display, unified Apple Music & Library Artist pages, Roon-style interactive Digital Booklet credits, remote Mac OTA server update notifications & 1-tap installation, and full EN/RU localization across **iOS 26.0+, iPadOS 26.0+, and watchOS 26.0+**.
 
 🌐 **Website:** [https://amraudio.app](https://amraudio.app) · 🖥 **Mac Server:** [`1orgar/amr`](https://github.com/1orgar/amr)
 
 ---
+
+## ✨ What's New in v1.0.4
+
+### ⌚️ 1. Native Apple Watch Companion App (`AMRWatchApp`, watchOS 26.0+)
+* **Zero-Touch iPhone Pairing (`WatchConnectivity`)**: Automatically syncs your active AMR Mac server, saved servers, and ephemeral single-use LAN invite tokens from iPhone — plus standalone Bonjour (`_amr._tcp`) discovery, manual IP entry, and built-in **Demo Mode** right on your wrist.
+* **4-Screen Wrist Control**:
+  * **Now Playing**: Dynamic ambient cover glow, lossless/DSD/SDM-Link quality pill, live scrubber, transport controls, Favorite (`★`), Mute, Late Night DRC indicator, and precision **Digital Crown** volume control (works for both Mac output and external TCP amplifiers).
+  * **Queue**: Quick Shuffle/Repeat toggles and 1-tap jump to any upcoming track.
+  * **Library**: Instant launch for personal & radio Stations and synced Playlists.
+  * **Audio Hub**: External amplifier Power/Standby & TCP reconnect, `−2 / Mute / +2` stepping, Late Night DRC, Voice Ducking (`−80%`), Stop After Track, Signal Path summary, and live DSP preset switching.
+
+### 🎛 2. 120Hz Drag-and-Drop Queue, Bulk Enqueue & Stop After Current Track
+* **Live Queue Reordering (`AMRReorderableUpcomingStack` + `queue_move`)**: Grab the `≡` handle or long-press any upcoming track in both the main Queue and StandBy/TV Mode for instant 120Hz live displacement with optimistic revision tracking and zero snap-back.
+* **Stop After Current Track (`set_stop_after_current`)**: Arm or cancel from the Queue header, StandBy Queue, Track Actions sheet, Apple Watch, or the amber pill directly in Now Playing.
+* **Full Queue History & Bulk Actions**: Full chronological playback history without collapse limits, clickable artist links, and bulk **Play Next** / **Add to Queue** pills on Album and Playlist headers.
+
+### ⚡️ 3. External Amplifier Lifecycle, Warm-Up & `±1%` Micro-Step Volume
+* **Power, Warm-Up & TCP Recovery (`set_amp_power`, `reconnect_amp`, `step_volume`)**: Toggle amplifier Power/Standby from Now Playing, StandBy/TV, Signal Path, and Apple Watch; monitor live relay warm-up countdowns in Now Playing & Mini-Player; adjust volume in precise `±1%` steps (with automatic `set_volume` fallback on AMR 3.0.x servers); and recover dropped TCP links from the Home offline banner or Signal Path amp card.
+
+### 🔊 4. Signal Path Telemetry, `SDM-Link v1` Direct ALSA DMA, UPnP Native DSD512 & R2R NOS
+* **Per-DAC Signal Path Topology & Controlled Preamp Roles**: Renders physical stages (`before_dac`, `after_dac`, `after_amp`) with live stream sample/DSD rates, DAC display/input overrides, and configurable Controlled TCP Attenuator roles (`Preamplifier`, `Integrated Amplifier`, `AV Processor`, `Headphone Amplifier`, `Power Amplifier` + custom model & input label) configured in AMR Mac System Settings.
+* **`SDM-Link v1` (`UDP-ISO` / `TCP`) & UPnP Native DSD512**: Unlocks Native 1-bit DSD64–DSD512 (`DSD_U32_BE`/`DSD_U32_LE`, `.dff`/`.dsf`), DoP (`DOP_S32_LE`), and HQ NOS PCM (`S32_LE`) across `SDM-Link v1` Direct ALSA DMA endpoints (with live ALSA buffer, `XRUN`, and `ARQ` retransmit telemetry) and Native-DSD UPnP renderers, alongside purple 64-bit DSP conversion badge coloring, adaptive Trellis branch/governor readouts, R2R 20-bit/24-bit NOS (`LNS15` / `NS9` + `ZOH sinc⁻¹`), Dolby Atmos downmix warnings with **Stereo Master Enforcement**, unselected USB DAC hints, and **AMR Hi-Res Driver** status banners.
+
+### 🎨 5. Unified Artist Pages & Roon-Style Interactive Digital Booklets
+* **Catalog & Library Artist Detail (`get_artist_detail`)**: Browse Top Songs, Albums & Releases, full Apple Music discography expansion, and one-tap Artist Radio from Now Playing, Queue, Albums, Search, and Track Actions (with automatic `get_library_artist_detail` fallback for AMR 3.0.x servers).
+* **Interactive Booklet Credits Matrix (`BookletSheetView`)**: Aggregated 4-group Studio Credits Matrix (also shown beneath scanned PDFs) with clickable person, studio, label, and sample chips plus playable track titles.
+
+### ⬆️ 6. Remote AMR Mac Server Update Notifications & 1-Tap Installation
+* **Live Update Alerts (`software_update_status`)**: Emerald indicator dot on the AMR brand pill/logo, Home screen update notification plaque with live download/verification/restart progress bar, and full **Server Update** controls inside **System & Device** (`check_for_updates`, `install_software_update`) gated by Library & DAC permissions with seamless reconnect across server restarts.
+
+### 🛡 7. Full Codebase Audit, Concurrency Hardening & 90%+ Test Coverage
+* **Security & Stability**: Hardened QR/Cloud Relay fragment parsing, cross-origin HTTP redirect & POST auth header isolation, Swift 6 lock-protected 60 FPS RTA rendering, serialized `AVAudioSession` interruption/reset recovery, `PrivacyInfo.xcprivacy` file-timestamp API declaration (`C617.1`), localized watchOS Local Network prompt, and **85 Swift Testing unit tests** across 9 suites (**90.35%** line coverage of `AMRKit`, zero compiler warnings).
+
+---
+
+## ✨ Highlights from v1.0.2
+
+### 📡 1. Cold-Launch Connection Verification & Session Grace Window (`AMRSessionStore` + `ReconnectOverlayView`)
+* **Connect-First Cold Start & Seamless Warm Wake**:
+  * Verifies live Mac server reachability on cold launch before presenting `MainShellView` (avoiding premature cached-UI flashes when offline while keeping a `140ms` LaunchScreen-matched handshake mask for instant home-LAN startup), and preserves a bounded `~2.5s` silent reconnect window during active sessions across screen sleep/wake.
+  * Presents `ReconnectOverlayView` (*Connecting…* → *Connection Unavailable* / *Нет связи с сервером*) when your Mac server is offline or out of Wi‑Fi range, freezes the local PLL playback scrubber (`ScrubberClockEngine`), and provides non-flashing **Retry Now** and **Switch Mac** actions.
+  * Updates `AMRBrandPillButton` to display emerald only during live `.connected` sessions (`amberWarn` during silent reconnect or Demo Mode).
+
+### 🔒 2. Native `Music.app`-Grade Lock Screen, Hardware Volume & Battery-Aware Networking (`AMRRemoteMediaController` + `AMRWebSocketClient`)
+* **Real-Time Lock Screen Session Continuity & Side `+/-` Volume**:
+  * Drives `MPNowPlayingInfoCenter` and `MPRemoteCommandCenter` directly from `AMRSessionStore` (`onSystemMediaSyncRequested`) backed by a demand-driven `.playback` keepalive session and track-end boundary watchdog—delivering instant locked-screen track transitions, interactive Lock Screen timeline scrubbing, full-screen Lock Screen album art, Favorite (`★`) toggling, and side `+/-` hardware volume stepping both in-app and on the Lock Screen (with automatic `MPVolumeView` edge unpinning and Bluetooth route-spike suppression).
+  * Automatically deactivates the session and clears Lock Screen controls when stopped, paused beyond standby, or unreachable away from home.
+* **Fast Cellular Handoff & Stable Idle Socket**:
+  * Enforces a dedicated `4s` WebSocket handshake timer while preserving generous `300s` idle read timeouts, and extends background reconnect backoff up to `15s` away from home.
+
+---
+
+## ✨ Highlights from v1.0.1
+
+### 🎵 1. Floating Mini-Player, Dedicated Now Playing Sheet & Split-View Proportions
+* **Dedicated Expandable Now Playing Sheet (`NowPlayingSheetView` + `AMRAppleMusicMiniPlayerBar`)**:
+  * Moves Now Playing out of the bottom tab bar on iPhone into an interactive full-screen sheet anchored above a persistent Liquid Glass mini-player bar (with live progress hairline) and a dedicated 5-tab navigation bar (`Home`, `Playlists`, `Library`, `Queue`, `Search`).
+  * **Smart Playback Landing**: Automatically opens the Now Playing sheet when launching or resuming while music is playing (and opens `Home` when idle), as well as when starting playback.
+* **Refined iPadOS Split-View & Player Geometry (`NowPlayingPaneView`)**:
+  * Widened the left player column on landscape iPad to match the desktop/PWA console ratio without empty gaps.
+  * Symmetrically balanced transport controls and volume slider spacing (including output modes without volume control), locked iPhone cover art dimensions when toggling the volume slider, and added smooth CoreAnimation marquee scrolling for long track titles.
+  * Streamlined compact landscape StandBy badges and transport controls on iPhone while preserving navigation stacks across device rotations.
+
+### ⚡️ 2. Instant Lock Screen Fast-Path, Native Live Activity & Seamless Wake
+* **Stateless HTTP Fast-Path (`5–12 ms`)**:
+  * Lock Screen Live Activity, Dynamic Island, Control Center, Home Screen Widget, and Siri Shortcut commands (`Play/Pause`, `Next`, `Previous`, `Voice Ducking`) now dispatch directly over `/api/media` HTTP on wake instead of waiting for sleeping TCP/WebSocket handshakes.
+* **Zero-Banner Reconnection & Outbound Command Buffering (`AMRWebSocketClient`)**:
+  * Immediate socket health probing on screen wake (`ensureHealthyConnectionOnWake`), outbound command queueing, and instant player status hydration eliminate intrusive reconnect banners.
+* **System-Translucent Live Activity & Clean Lifecycle (`AMRLiveActivityWidget` + `AMRAppDelegate`)**:
+  * Updated the Lock Screen Live Activity platter to native system translucent glass styling (removing unwanted green/black tinting), fixed Lock Screen controls persisting across sleep/wake cycles, and added a background grace window (`beginBackgroundTask`) so swiping the app closed cleanly dismisses Live Activities and `MPNowPlayingInfoCenter`.
+
+### 🎛 3. 60–120 FPS RTA & Signal Path Optimization, WLED DDP & Keychain Persistence
+* **Smooth Signal Path Scrolling & Isolated Canvas Rendering (`SpectralRTAView`, `SignalPathSheetView`)**:
+  * Migrated the 32-band RTA spectrum analyzer and `vDSP` FFT verifier to isolated `TimelineView` + `Canvas` hosts with quantized telemetry updates, eliminating scroll hitches in Signal Path, landscape iPhone StandBy, and iPad StandBy TV Mode; fixed the `Phase Correlation` meter bar fill and removed false `TRUE HI-RES` badges when idle or playing standard-rate audio.
+* **Synchronized WLED DDP Modes (`WLEDModeMenuButton`)**:
+  * Matched WLED Ambilight presets 1:1 with AMR Server on Mac (`Audio Spectrum`, `Beat & Pulse`, `Warm Lounge`, `Cover Ambilight`, `Off`), stabilized menu scrolling without mid-list resets, and removed Mac-only server configuration toggles from the mobile Signal Path inspector.
+* **Keychain Pairing Persistence Across Reinstalls (`KeychainIdentityStore`)**:
+  * Persists per-host pairing secrets and host profile backups in Keychain with automatic `deviceId` rotation recovery so reinstalling the app reconnects without requiring manual device deletion on the Mac server.
+* **Crisp Artwork, Booklets & Navigation Fixes**:
+  * Fixed full-resolution artwork sizing on compact cards (`ArtworkImageView`), `1800px` `.fit` Digital Booklet rendering without duplicate editorial notes, StandBy Tile Configurator album selection (`recent` / `selected` / `none`), and `See All` / `Go to Album` navigation transitions.
+
+---
+
+## 🏛 Foundation Highlights (from v1.0.0)
 
 ## 🖤 1. Pure OLED, Motion Artwork, Vector Plaques & Liquid Glass (`iPhone` & `iPadOS Split-View`)
 * **Zero-Bezel `#000000` OLED Canvas (`OLEDTheme`) & Seamless Motion Artwork**:
@@ -49,9 +133,9 @@
 * **Bonjour, QR Invite, Guest QR Sharing, Cloud Sync & Keychain Isolation**:
   * Discovers Macs over local Wi-Fi or camera QR scanning (`QRInviteParser`), triggers manual **Cloud Settings Sync**, generates **Guest Access QR** invites (`ShareLink`) right from *System & Device*, and isolates host secrets in `KeychainIdentityStore`.
 * **Native iOS Ecosystem Integration (`AMRWidgets` + `AppIntents`)**:
-  * **Liquid Glass Lock Screen & Dynamic Island Live Activity**: Translucent ambient-tinted glass platter with live-ticking progress & countdown timers, centered `Lossless` / `Hi-Res` badge, sharp album cover, and borderless `Favorite`, `Previous`, `Play/Pause`, and `Next` controls.
-  * **Control Center, Action Button & Home Screen Widgets**: Includes 3 `ControlWidget`s (`Play / Pause`, `My Station`, `Late Night DRC`) plus `SystemSmall` & `SystemMedium` **AMR Quick Remote** Home Screen widgets.
-  * **Siri & Shortcuts (`AMRAppShortcutsProvider`)**: Ready-to-use voice phrases and Shortcuts automations, **English (`en`) primary localization** + Russian (`ru`) with instant in-app switching, offline **Demo Mode**, and **39 automated Swift Testing unit tests** across 5 suites in `AMRKitTests`.
+  * **Music.app-Grade Lock Screen & Dynamic Island Player (`MPNowPlayingInfoCenter`)**: Full-screen Lock Screen album art, interactive timeline scrubbing, Favorite (`★`), Previous/Play-Pause/Next, and side `+/-` hardware volume stepping.
+  * **Control Center, Action Button & Home Screen Widgets**: Includes 3 `ControlWidget`s (`Play / Pause`, `My Station`, `Late Night DRC`) plus `SystemSmall` & `SystemMedium` **AMR Quick Remote** Home Screen widgets (fully localized in EN & RU).
+  * **Siri & Shortcuts (`AMRAppShortcutsProvider`)**: Ready-to-use localized EN/RU voice phrases and Shortcuts automations, automatic **Russian (`ru`) / English (`en`)** system language detection, offline **Demo Mode**, and **51 automated Swift Testing unit tests** across 5 suites in `AMRKitTests`.
 
 ---
 
@@ -66,4 +150,4 @@ cd amr-client-ios
 ```
 
 - Run `./build_app.sh devices` to inspect connected iPhones/iPads, then `./build_app.sh run` to sign and deploy directly to your device (updating `DEVELOPMENT_TEAM` in `project.yml` with your Apple Team ID if building with a different developer account).
-- Companion Mac server required for live playback: [**Audio & Music Remote (`1orgar/amr` v3.0.0+)**](https://github.com/1orgar/amr/releases/latest).
+- Companion Mac server required for live playback: [**Audio & Music Remote (`1orgar/amr` v3.1.0+)**](https://github.com/1orgar/amr/releases/latest).

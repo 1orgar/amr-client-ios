@@ -151,6 +151,7 @@ public struct AICuratorSettings: Codable, Sendable, Equatable {
 /// Generated mix / session from `ai_curate` or `ai_curate_from_track`.
 public struct AICurateResult: Codable, Sendable, Equatable {
     public var status: String?
+    public var message: String?
     public var prompt: String
     public var title: String
     public var subtitle: String
@@ -165,6 +166,7 @@ public struct AICurateResult: Codable, Sendable, Equatable {
 
     public init(
         status: String? = nil,
+        message: String? = nil,
         prompt: String,
         title: String,
         subtitle: String = "",
@@ -178,6 +180,7 @@ public struct AICurateResult: Codable, Sendable, Equatable {
         autoPlay: Bool = false
     ) {
         self.status = status
+        self.message = message
         self.prompt = prompt
         self.title = title
         self.subtitle = subtitle
@@ -193,6 +196,7 @@ public struct AICurateResult: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case status
+        case message
         case prompt
         case title
         case subtitle
@@ -209,6 +213,7 @@ public struct AICurateResult: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.status = try container.decodeIfPresent(String.self, forKey: .status)
+        self.message = try container.decodeIfPresent(String.self, forKey: .message)
         self.prompt = try container.decodeIfPresent(String.self, forKey: .prompt) ?? ""
         self.title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
         self.subtitle = try container.decodeIfPresent(String.self, forKey: .subtitle) ?? ""
@@ -226,6 +231,7 @@ public struct AICurateResult: Codable, Sendable, Equatable {
 /// Generated musical transition path returned by `build_sonic_bridge`.
 public struct SonicBridgeResult: Codable, Sendable, Equatable {
     public var status: String?
+    public var message: String?
     public var mode: String?
     public var fromQuery: String
     public var toQuery: String
@@ -245,6 +251,7 @@ public struct SonicBridgeResult: Codable, Sendable, Equatable {
 
     public init(
         status: String? = nil,
+        message: String? = nil,
         mode: String? = nil,
         fromQuery: String,
         toQuery: String,
@@ -263,6 +270,7 @@ public struct SonicBridgeResult: Codable, Sendable, Equatable {
         autoPlay: Bool = false
     ) {
         self.status = status
+        self.message = message
         self.mode = mode
         self.fromQuery = fromQuery
         self.toQuery = toQuery
@@ -283,6 +291,7 @@ public struct SonicBridgeResult: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case status
+        case message
         case mode
         case fromQuery = "from_query"
         case toQuery = "to_query"
@@ -304,6 +313,7 @@ public struct SonicBridgeResult: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.status = try container.decodeIfPresent(String.self, forKey: .status)
+        self.message = try container.decodeIfPresent(String.self, forKey: .message)
         self.mode = try container.decodeIfPresent(String.self, forKey: .mode)
         self.fromQuery = try container.decodeIfPresent(String.self, forKey: .fromQuery) ?? ""
         self.toQuery = try container.decodeIfPresent(String.self, forKey: .toQuery) ?? ""

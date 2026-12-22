@@ -16,7 +16,8 @@ public actor ArtworkCacheManager {
     private let diskDirectoryURL: URL
     private let urlSession: URLSession
     private var inFlightTasks: [String: Task<ResolvedArtwork, Error>] = [:]
-    private var writesSinceSizeCheck: Int = 0
+    private var cacheGeneration: UInt64 = 0
+    private var writesSinceSizeCheck: Int = 39
     private let maxDiskCacheBytes: Int = 128 * 1024 * 1024
 
     public init(diskDirectoryURL: URL? = nil) {
@@ -42,9 +43,14 @@ public actor ArtworkCacheManager {
         let assetMap: [(String, String)] = [
             ("personal", "CoverPersonal"),
             ("my_station", "CoverPersonal"),
+            ("favorites", "CoverPersonal"),
             ("discovery", "CoverDiscovery"),
+            ("new_music", "CoverDiscovery"),
+            ("friends", "CoverDiscovery"),
             ("apple_music_1", "CoverAppleMusic1"),
             ("am1", "CoverAppleMusic1"),
+            ("heavy", "CoverHits"),
+            ("get_up", "CoverHits"),
             ("hits", "CoverHits"),
             ("country", "CoverCountry"),
             ("chill", "CoverChill"),
@@ -68,6 +74,13 @@ public actor ArtworkCacheManager {
         return "CoverPersonal"
     }
 
+    private static func isSVGPayload(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return false }
+        let prefixSlice = data.prefix(256)
+        guard let head = String(data: prefixSlice, encoding: .utf8)?.lowercased() else { return false }
+        return head.contains("<svg")
+    }
+
     public func resolveArtwork(
         for pathOrURL: String,
         transport: (any AMRTransportProtocol)? = nil
@@ -82,10 +95,21 @@ public actor ArtworkCacheManager {
         }
 
         if let inlineData = Self.decodeDataURI(trimmed) {
+            if Self.isSVGPayload(inlineData) {
+                return Self.bundledStationFallback(for: trimmed)
+            }
             return .imageData(inlineData)
         }
 
-        let key = Self.cacheKey(for: trimmed)
+        let isRemoteAbsolute = trimmed.hasPrefix("https://") || trimmed.hasPrefix("http://")
+        let keySource: String
+        if isRemoteAbsolute {
+            keySource = trimmed
+        } else {
+            let hostScope = await transport?.activeProfile?.id ?? "local"
+            keySource = "\(hostScope)|\(trimmed)"
+        }
+        let key = Self.cacheKey(for: keySource)
         if let memData = memoryCache.object(forKey: key as NSString) {
             return .imageData(memData as Data)
         }
@@ -99,9 +123,10 @@ public actor ArtworkCacheManager {
             return try await existingTask.value
         }
 
+        let generation = cacheGeneration
         let task = Task<ResolvedArtwork, Error> {
             let data: Data
-            if trimmed.hasPrefix("https://") || trimmed.hasPrefix("http://") {
+            if isRemoteAbsolute {
                 if let url = Self.makeSafeURL(from: trimmed) {
                     let (downloaded, response) = try await urlSession.data(from: url)
                     if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
@@ -118,6 +143,12 @@ public actor ArtworkCacheManager {
                 data = try await transport.fetchHTTPData(pathAndQuery: trimmed)
             }
 
+            // `CGImageSource` / `UIImage` do not rasterize raw SVG XML (e.g. `CoverHeavyRotation.svg`);
+            // map SVG station responses cleanly to a bundled raster station cover.
+            if Self.isSVGPayload(data) {
+                return Self.bundledStationFallback(for: trimmed)
+            }
+
             return .imageData(data)
         }
 
@@ -125,14 +156,30 @@ public actor ArtworkCacheManager {
         defer { inFlightTasks.removeValue(forKey: key) }
 
         let resolved = try await task.value
-        if case .imageData(let bytes) = resolved, !bytes.isEmpty {
+        if generation == cacheGeneration, case .imageData(let bytes) = resolved, !bytes.isEmpty {
             memoryCache.setObject(bytes as NSData, forKey: key as NSString, cost: bytes.count)
             writeToDisk(bytes, key: key)
         }
         return resolved
     }
 
+    private static func bundledStationFallback(for path: String) -> ResolvedArtwork {
+        let low = path.lowercased()
+        if low.contains("heavy") || low.contains("повторе") {
+            return .bundledAsset("CoverHits")
+        }
+        if low.contains("discovery") || low.contains("открыт") {
+            return .bundledAsset("CoverDiscovery")
+        }
+        return .bundledAsset("CoverPersonal")
+    }
+
     public func clearCache() {
+        cacheGeneration &+= 1
+        for task in inFlightTasks.values {
+            task.cancel()
+        }
+        inFlightTasks.removeAll()
         memoryCache.removeAllObjects()
         try? FileManager.default.removeItem(at: diskDirectoryURL)
     }
@@ -157,21 +204,24 @@ public actor ArtworkCacheManager {
     private func trimDiskDirectoryIfOversized() {
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: diskDirectoryURL,
-            includingPropertiesForKeys: [.fileSizeKey],
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles]
         ) else {
             return
         }
 
-        var entries: [(url: URL, size: Int)] = []
+        var entries: [(url: URL, size: Int, modified: Date)] = []
         var totalBytes = 0
         for file in files {
-            let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            entries.append((file, size))
+            let vals = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = vals?.fileSize ?? 0
+            let mod = vals?.contentModificationDate ?? .distantPast
+            entries.append((file, size, mod))
             totalBytes += size
         }
 
         guard totalBytes > maxDiskCacheBytes else { return }
+        entries.sort { $0.modified < $1.modified }
         let targetBytes = maxDiskCacheBytes / 2
         for entry in entries {
             try? FileManager.default.removeItem(at: entry.url)

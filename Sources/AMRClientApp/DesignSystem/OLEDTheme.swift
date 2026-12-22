@@ -1,3 +1,4 @@
+import AMRKit
 import SwiftUI
 
 /// Strict pure-OLED dark studio design tokens aligned with AMRMac Desktop/Web.
@@ -117,17 +118,55 @@ private struct AMRTabBarScrollClearanceModifier: ViewModifier {
     let extra: CGFloat
 
     func body(content: Content) -> some View {
+        let margin = bottomDockInset > 0 ? bottomDockInset + extra : 0
         content
-            .contentMargins(
-                .bottom,
-                bottomDockInset > 0 ? bottomDockInset + extra : 0,
-                for: .scrollContent
-            )
+            .contentMargins(.bottom, margin, for: .scrollContent)
+            .contentMargins(.bottom, margin, for: .scrollIndicators)
+    }
+}
+
+private struct AMRModalToastOverlayModifier: ViewModifier {
+    @Bindable var session: AMRSessionStore
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.amrBottomDockInset, 0)
+            .overlay(alignment: .top) {
+                if let message = session.toastMessage ?? session.bannerError {
+                    let isError = session.bannerError != nil && session.toastMessage == nil
+                    HStack(spacing: 8) {
+                        Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(isError ? OLEDTheme.amberWarn : OLEDTheme.emerald)
+                        Text(message)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(OLEDTheme.primaryText)
+                            .lineLimit(2)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(OLEDTheme.surfaceElevated.opacity(0.96), in: Capsule())
+                    .overlay(Capsule().stroke(OLEDTheme.borderBright, lineWidth: 1))
+                    .shadow(color: .black.opacity(0.5), radius: 12, y: 4)
+                    .padding(.top, 10)
+                    .padding(.horizontal, 16)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .zIndex(999)
+                    .task(id: message) {
+                        try? await Task.sleep(for: .seconds(2.6))
+                        guard !Task.isCancelled else { return }
+                        if session.toastMessage == message { session.toastMessage = nil }
+                        if session.bannerError == message { session.bannerError = nil }
+                    }
+                }
+            }
+            .animation(.easeInOut(duration: 0.22), value: session.toastMessage ?? session.bannerError)
     }
 }
 
 /// Compact OLED slider with a small circular thumb (replacing oversized system glass capsules).
 public struct AMRSlimSlider: View {
+    @Environment(\.amrIsTabVisible) private var isTabVisible
     @Binding public var value: Double
     public let range: ClosedRange<Double>
     public var fillTint: Color
@@ -136,8 +175,10 @@ public struct AMRSlimSlider: View {
     public var activeThumbDiameter: CGFloat
     public var isIndeterminateLoading: Bool
     public var onEditingChanged: (Bool) -> Void
+    public var onEditingCancelled: (() -> Void)?
 
     @State private var isDragging = false
+    @GestureState private var isTouchActive = false
 
     public init(
         value: Binding<Double>,
@@ -147,7 +188,8 @@ public struct AMRSlimSlider: View {
         thumbDiameter: CGFloat = 12.6,
         activeThumbDiameter: CGFloat = 16.8,
         isIndeterminateLoading: Bool = false,
-        onEditingChanged: @escaping (Bool) -> Void = { _ in }
+        onEditingChanged: @escaping (Bool) -> Void = { _ in },
+        onEditingCancelled: (() -> Void)? = nil
     ) {
         self._value = value
         self.range = range
@@ -157,6 +199,7 @@ public struct AMRSlimSlider: View {
         self.activeThumbDiameter = activeThumbDiameter
         self.isIndeterminateLoading = isIndeterminateLoading
         self.onEditingChanged = onEditingChanged
+        self.onEditingCancelled = onEditingCancelled
     }
 
     private var normalizedFraction: CGFloat {
@@ -181,7 +224,7 @@ public struct AMRSlimSlider: View {
                     .frame(height: trackHeight)
                     .overlay {
                         if isIndeterminateLoading {
-                            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+                            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isTabVisible)) { ctx in
                                 let phase = ctx.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.2) / 1.2
                                 let barW = width * 0.42
                                 let offsetX = -barW * 1.1 + (width + barW * 1.6) * CGFloat(phase)
@@ -212,8 +255,11 @@ public struct AMRSlimSlider: View {
             .frame(height: 34)
             .contentShape(Rectangle())
             .animation(.easeOut(duration: 0.14), value: isDragging)
-            .gesture(
-                DragGesture(minimumDistance: 0)
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 3)
+                    .updating($isTouchActive) { _, active, _ in
+                        active = true
+                    }
                     .onChanged { gesture in
                         if !isDragging {
                             isDragging = true
@@ -231,6 +277,26 @@ public struct AMRSlimSlider: View {
                         onEditingChanged(false)
                     }
             )
+            .onChange(of: isTouchActive) { _, active in
+                if !active && isDragging {
+                    isDragging = false
+                    if let onEditingCancelled {
+                        onEditingCancelled()
+                    } else {
+                        onEditingChanged(false)
+                    }
+                }
+            }
+            .onDisappear {
+                if isDragging {
+                    isDragging = false
+                    if let onEditingCancelled {
+                        onEditingCancelled()
+                    } else {
+                        onEditingChanged(false)
+                    }
+                }
+            }
         }
         .frame(height: 34)
         .accessibilityElement(children: .ignore)
@@ -263,5 +329,10 @@ public extension View {
     /// Reserves bottom scroll content inset equal to the floating bottom tab dock height when active.
     func amrTabBarScrollClearance(extra: CGFloat = 12) -> some View {
         modifier(AMRTabBarScrollClearanceModifier(extra: extra))
+    }
+
+    /// Resets bottom tab-bar scroll inset inside modal sheets and displays top toast/error banners above the sheet.
+    func amrModalToastOverlay(session: AMRSessionStore) -> some View {
+        modifier(AMRModalToastOverlayModifier(session: session))
     }
 }

@@ -35,6 +35,7 @@ public final class AMRPlaybackIntentDispatcher {
     public static let shared = AMRPlaybackIntentDispatcher()
 
     private weak var sessionStore: AMRSessionStore?
+    public var onAfterCommandExecuted: (@MainActor (AMRSessionStore) async -> Void)?
 
     private init() {}
 
@@ -44,30 +45,23 @@ public final class AMRPlaybackIntentDispatcher {
 
     public func execute(_ command: AMRPlaybackIntentCommand) async {
         guard let sessionStore else { return }
-        switch command {
-        case .playPause:
-            await sessionStore.togglePlayPause()
-        case .nextTrack:
-            await sessionStore.nextTrack()
-        case .previousTrack:
-            await sessionStore.previousTrack()
-        case .toggleFavorite:
-            await sessionStore.toggleFavorite()
-        case .playPersonalStation:
-            await sessionStore.playMyPersonalStation()
-        case .toggleLateNightDRC:
-            await sessionStore.toggleLateNightDRCQuick()
-        case .toggleVoiceDucking:
-            await sessionStore.toggleVoiceDucking()
-        }
+        await sessionStore.executeBackgroundIntentCommand(command)
+        await onAfterCommandExecuted?(sessionStore)
     }
 }
 
-/// Interactive `LiveActivityIntent` allowing 1-tap controls on Lock Screen, Dynamic Island, Control Center & Siri.
-public struct AMRPlaybackCommandIntent: LiveActivityIntent {
+#if os(watchOS)
+public typealias AMRPlatformPlaybackIntent = AppIntent
+#else
+public typealias AMRPlatformPlaybackIntent = LiveActivityIntent
+#endif
+
+/// Interactive `LiveActivityIntent` / `AppIntent` allowing 1-tap controls on Lock Screen,
+/// Dynamic Island, Control Center, Apple Watch & Siri.
+public struct AMRPlaybackCommandIntent: AMRPlatformPlaybackIntent {
     public static var title: LocalizedStringResource { "Control AMR Playback" }
     public static var description: IntentDescription {
-        IntentDescription("Controls playback, personal station, or DSP modes on your connected Mac running Audio & Music Remote.")
+        IntentDescription("Controls playback, personal station, or DSP modes on your connected AMR audio server.")
     }
     public static var openAppWhenRun: Bool { false }
 
@@ -90,10 +84,10 @@ public struct AMRPlaybackCommandIntent: LiveActivityIntent {
 }
 
 /// Dedicated zero-parameter Siri / Shortcuts / Control Center intents for 1-tap assignment to Action Button & Control Center.
-public struct AMRPlayMyStationIntent: LiveActivityIntent {
+public struct AMRPlayMyStationIntent: AMRPlatformPlaybackIntent {
     public static var title: LocalizedStringResource { "Play My Station on AMR" }
     public static var description: IntentDescription {
-        IntentDescription("Starts your personal Apple Music station on the connected Mac.")
+        IntentDescription("Starts your personal radio station on the connected AMR audio server.")
     }
     public static var openAppWhenRun: Bool { false }
 
@@ -106,10 +100,10 @@ public struct AMRPlayMyStationIntent: LiveActivityIntent {
     }
 }
 
-public struct AMRTogglePlayPauseIntent: LiveActivityIntent {
+public struct AMRTogglePlayPauseIntent: AMRPlatformPlaybackIntent {
     public static var title: LocalizedStringResource { "Play or Pause AMR" }
     public static var description: IntentDescription {
-        IntentDescription("Toggles bit-perfect playback on the connected Mac.")
+        IntentDescription("Toggles bit-perfect playback on the connected AMR audio server.")
     }
     public static var openAppWhenRun: Bool { false }
 
@@ -122,7 +116,7 @@ public struct AMRTogglePlayPauseIntent: LiveActivityIntent {
     }
 }
 
-public struct AMRNextTrackIntent: LiveActivityIntent {
+public struct AMRNextTrackIntent: AMRPlatformPlaybackIntent {
     public static var title: LocalizedStringResource { "Skip to Next Track on AMR" }
     public static var description: IntentDescription {
         IntentDescription("Skips to the next track in your AMR queue.")
@@ -138,10 +132,10 @@ public struct AMRNextTrackIntent: LiveActivityIntent {
     }
 }
 
-public struct AMRToggleLateNightIntent: LiveActivityIntent {
+public struct AMRToggleLateNightIntent: AMRPlatformPlaybackIntent {
     public static var title: LocalizedStringResource { "Toggle AMR Late Night Mode" }
     public static var description: IntentDescription {
-        IntentDescription("Toggles Late Night Dynamic Range Compression (DRC) on your Mac.")
+        IntentDescription("Toggles Late Night Dynamic Range Compression (DRC) on your connected AMR audio server.")
     }
     public static var openAppWhenRun: Bool { false }
 

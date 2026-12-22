@@ -41,16 +41,17 @@ struct DemoSessionStoreTests {
         #expect(!store.playlists.isEmpty)
         #expect(!store.albums.isEmpty)
         #expect(!store.stations.isEmpty)
-        #expect(store.audioDevices?.devices.count == 2)
+        #expect(store.audioDevices?.devices.count == 3)
+        #expect(store.audioDevices?.devices.contains(where: \.isSDMLink) == true)
 
         // Volume must clamp to ampMaxVolume (85 in DemoAMRTransport)
         await store.setVolume(120)
         #expect(store.playerStatus.effectiveVolume == 85)
 
         // Switching DSP preset updates DSPSettingsState
-        await store.selectDSPPreset(name: "Reference 24/352.8 (Linear Phase)")
+        await store.selectDSPPreset(name: "builtin_dsd256_sacd")
         try await Task.sleep(for: .milliseconds(50))
-        #expect(store.dspSettings?.activePresetName == "Reference 24/352.8 (Linear Phase)")
+        #expect(store.dspSettings?.activePresetId == "builtin_dsd256_sacd")
         #expect(store.playerStatus.isBitPerfect == false)
 
         // Switching back to Bit-Perfect Passthrough & toggling Mastering/DRC

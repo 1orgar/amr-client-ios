@@ -18,6 +18,7 @@ public final class AMRSessionStore {
     public let bonjourService: BonjourDiscoveryService
 
     private let transportFactory: TransportFactory
+    private let reconnectGraceDuration: Duration
 
     // MARK: - Connection & Identity State
 
@@ -30,8 +31,12 @@ public final class AMRSessionStore {
     public let deviceType: AMRClientDeviceType
     public var preferLockScreenControls: Bool = true
     public var preferHardwareVolumeControls: Bool = false
-    public var uiLanguageRevision: Int = 0
     public private(set) var isInitialStartupComplete: Bool = false
+    public private(set) var hasEstablishedSessionForActiveHost: Bool = false
+    public private(set) var isInitialConnectPending: Bool = false
+    public private(set) var isColdLaunchHandshakeMaskActive: Bool = false
+    public private(set) var isReconnectGraceActive: Bool = false
+    public private(set) var isManualReconnectPending: Bool = false
 
     // MARK: - Live Playback & Catalog State
 
@@ -46,6 +51,7 @@ public final class AMRSessionStore {
     public private(set) var currentTrackBooklet: BookletInfo?
     public private(set) var currentMotionArtworkURL: URL?
     public private(set) var currentMotionArtworkHeaders: [String: String] = [:]
+    public private(set) var isSceneForeground: Bool = true
     public var scrubberClock: ScrubberClockEngine = ScrubberClockEngine()
     public private(set) var queue: PlaybackQueueInfo = PlaybackQueueInfo()
     public private(set) var playlists: [PlaylistInfo] = []
@@ -64,6 +70,11 @@ public final class AMRSessionStore {
     // MARK: - DSP, Acoustic & Hardware Telemetry
 
     public private(set) var dspSettings: DSPSettingsState?
+    public private(set) var signalPathTopology: SignalPathTopologyConfig = SignalPathTopologyConfig()
+    public private(set) var signalPathTopologyLoaded: Bool = false
+    public private(set) var stopAfterCurrent: Bool = false
+    public private(set) var isAmpManualReconnectPending: Bool = false
+    public private(set) var isAmpOfflineBannerVisible: Bool = false
     public private(set) var roomAcousticState: RoomAcousticState?
     public private(set) var lateNightDRC: LateNightDRCState?
     public private(set) var masteringRestoration: MasteringRestorationState?
@@ -73,16 +84,42 @@ public final class AMRSessionStore {
     public private(set) var wledSettings: WLEDSettings?
     public private(set) var aiCuratorSettings: AICuratorSettings?
     public private(set) var rtaLevels: [Double] = Array(repeating: 0.05, count: 32)
+    public private(set) var liveSpectralAnalysis: SpectralAnalysisInfo?
     public private(set) var accountStatus: AccountHealthStatus?
     public private(set) var userTokenStatus: UserTokenStatus?
     public private(set) var cloudSyncStatus: CloudSyncStatus?
     public private(set) var serverInfo: ServerInfoResponse?
+    public private(set) var softwareUpdateStatus: ServerSoftwareUpdateStatus?
+    public private(set) var isServerRestartingForUpdate: Bool = false
     public private(set) var shareAccessQR: ShareAccessQRPayload?
 
     // MARK: - Alerts / Transients
 
     public var bannerError: String?
     public var toastMessage: String?
+    public var pendingDeepLinkTarget: String?
+    public private(set) var hasReceivedInitialPlayerStatus: Bool = false
+    public private(set) var hasUserInitiatedPlaybackInCurrentSession: Bool = false
+    public private(set) var playerPresentationRequestToken: Int = 0
+    public private(set) var foregroundLandingCheckToken: Int = 0
+    public var onSystemMediaSyncRequested: (@MainActor (AMRSessionStore) -> Void)?
+    private var isSystemMediaSyncScheduled: Bool = false
+    private var trackBoundaryWatchdogTask: Task<Void, Never>?
+    private var transientStopRecoveryTask: Task<Void, Never>?
+
+    public func requestNowPlayingPresentation() {
+        playerPresentationRequestToken &+= 1
+    }
+
+    private func notifySystemMediaChanged() {
+        guard onSystemMediaSyncRequested != nil, !isSystemMediaSyncScheduled else { return }
+        isSystemMediaSyncScheduled = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.isSystemMediaSyncScheduled = false
+            self.onSystemMediaSyncRequested?(self)
+        }
+    }
 
     private static let defaultAmbientRGB: [[Int]] = [
         [46, 36, 86],
@@ -96,7 +133,13 @@ public final class AMRSessionStore {
     private var hydrationTask: Task<Void, Never>?
     private var paletteTask: Task<Void, Never>?
     private var lastRequestedPaletteURL: String?
+    private var lastRequestedPaletteTrackSig: String?
     private var lastServerVisionURL: String?
+    private var lastServerVisionTrackSig: String?
+    private var lastTrackChangeAt: ContinuousClock.Instant?
+    private var pendingPauseUntil: ContinuousClock.Instant?
+    private var rtaSpectralResetCounter: Int = 0
+    private var foregroundSpectralPollTask: Task<Void, Never>?
     private var bookletCheckTask: Task<Void, Never>?
     private var lastBookletCheckKey: String?
     private var bookletCache: [String: BookletInfo] = [:]
@@ -106,12 +149,46 @@ public final class AMRSessionStore {
     private var repeatSequence: Int = 1
     private var activeRTAConsumers: Set<UUID> = []
     private var rtaPollingTask: Task<Void, Never>?
+    private var rtaPollingToken = UUID()
     private var volumeThrottleTask: Task<Void, Never>?
     private var lastVolumeSendAt: ContinuousClock.Instant?
     private var pendingThrottledVolume: Int?
-    private var preSoftMuteVolume: Int = 50
+    private var preSoftMuteVolume: Int = 25
+    private var hasReceivedAmpStatusFromServer: Bool = false
+    private var pendingAmpPowerUntil: ContinuousClock.Instant?
+    private var pendingStopAfterUntil: ContinuousClock.Instant?
+    private var ampManualReconnectTask: Task<Void, Never>?
+    private var ampOfflineGraceTask: Task<Void, Never>?
+    private var queueMutationSeq: Int = 0
+    private var pendingQueueMutations: Int = 0
+    private var lastQueueMutationSentAt: ContinuousClock.Instant?
+    private var isQueueDragActive: Bool = false
+    private var deferredQueueDuringDrag: PlaybackQueueInfo?
     private var lastFullHydrationHostId: String?
     private var lastFullHydrationAt: Date?
+    private var didRotateIdentityForCurrentConnect: Bool = false
+    private var lastConnectInviteToken: String?
+    private var pendingForegroundLandingCheck: Bool = false
+    private var bootstrapInFlightTask: Task<Void, Never>?
+    private var initialConnectTask: Task<Void, Never>?
+    private var coldLaunchMaskTask: Task<Void, Never>?
+    private var reconnectGraceTask: Task<Void, Never>?
+    private var manualRetryIndicatorTask: Task<Void, Never>?
+    private var serverUpdateRestartGraceTask: Task<Void, Never>?
+    private var preRestartServerVersion: String?
+    private var lastNotifiedServerUpdateVersion: String?
+    private var hasCompletedInitialSoftwareUpdateHydration: Bool = false
+    private var lastForegroundWakeAt: ContinuousClock.Instant?
+    private var connectionGeneration: UInt64 = 0
+
+    private struct OptimisticPlaybackLaunch {
+        let startedAt: ContinuousClock.Instant
+        let previousStatus: PlayerStatus
+        let targetName: String
+        let isRadio: Bool
+    }
+    private var activeOptimisticLaunch: OptimisticPlaybackLaunch?
+    private var optimisticLaunchTask: Task<Void, Never>?
 
     public init(
         deviceName: String = "iPhone",
@@ -121,6 +198,7 @@ public final class AMRSessionStore {
         libraryCacheStore: LibraryCacheStore = LibraryCacheStore(),
         artworkCacheManager: ArtworkCacheManager = .shared,
         bonjourService: BonjourDiscoveryService? = nil,
+        reconnectGraceDuration: Duration = .milliseconds(2500),
         transportFactory: @escaping TransportFactory = { isDemo in
             isDemo ? DemoAMRTransport() : AMRWebSocketClient()
         }
@@ -132,6 +210,7 @@ public final class AMRSessionStore {
         self.libraryCacheStore = libraryCacheStore
         self.artworkCacheManager = artworkCacheManager
         self.bonjourService = bonjourService ?? BonjourDiscoveryService()
+        self.reconnectGraceDuration = reconnectGraceDuration
         self.transportFactory = transportFactory
     }
 
@@ -140,6 +219,143 @@ public final class AMRSessionStore {
     public var isDemoMode: Bool {
         if case .demo = connectionState { return true }
         return activeTransport?.isDemo == true
+    }
+
+    /// True only while a live server session (`.connected` / `.demo`) is active,
+    /// or during the bounded ~2.5s silent wake/reconnect grace window of an already-connected session
+    /// (extended automatically while the Mac server restarts after an OTA update).
+    public var canDisplayConnectedShell: Bool {
+        if isDemoMode { return true }
+        if case .connected = connectionState { return true }
+        guard activeHostProfile != nil,
+              deviceAuth?.removed != true,
+              hasEstablishedSessionForActiveHost,
+              (isReconnectGraceActive || isServerRestartingForUpdate) else {
+            return false
+        }
+        return true
+    }
+
+    public var effectiveServerVersion: String {
+        let candidates: [String?] = [
+            softwareUpdateStatus?.currentVersion,
+            serverInfo?.version,
+            activeHostProfile?.serverVersion
+        ]
+        for raw in candidates {
+            if let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return "3.1.0"
+    }
+
+    public var hasAvailableServerUpdate: Bool {
+        if isDemoMode { return false }
+        if let sw = softwareUpdateStatus {
+            return sw.updateAvailable
+        }
+        return serverInfo?.updateAvailable == true
+    }
+
+    public var shouldShowServerUpdateIndicator: Bool {
+        guard !isDemoMode else { return false }
+        if isServerRestartingForUpdate { return true }
+        if let sw = softwareUpdateStatus, sw.phase.isInstallingOrRestarting {
+            return true
+        }
+        return hasAvailableServerUpdate
+    }
+
+    public var canRemoteInstallServerUpdate: Bool {
+        guard !isDemoMode, hasAvailableServerUpdate else { return false }
+        let canModifyLibrary = deviceAuth?.allowLibraryModification ?? true
+        let canSelectDAC = deviceAuth?.allowDACSelection ?? true
+        let canInstallServer = softwareUpdateStatus?.canInstallRemotely ?? true
+        return canModifyLibrary && canSelectDAC && canInstallServer
+    }
+
+    /// True when a saved host profile is targeted, Demo Mode is off, and the initial connection attempt
+    /// or silent reconnect grace window has expired without reaching the server.
+    public var isServerUnreachable: Bool {
+        guard activeHostProfile != nil, !isDemoMode else { return false }
+        switch connectionState {
+        case .connected, .demo, .awaitingApproval:
+            return false
+        case .connecting, .authenticating, .reconnecting, .failed, .disconnected:
+            return !canDisplayConnectedShell && !isInitialConnectPending
+        }
+    }
+
+    private func beginInitialConnectWindow() {
+        initialConnectTask?.cancel()
+        isInitialConnectPending = true
+        let window = reconnectGraceDuration
+        initialConnectTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: window)
+            guard !Task.isCancelled, let self else { return }
+            self.isInitialConnectPending = false
+            self.notifySystemMediaChanged()
+        }
+    }
+
+    private func clearInitialConnectWindow() {
+        initialConnectTask?.cancel()
+        initialConnectTask = nil
+        isInitialConnectPending = false
+        coldLaunchMaskTask?.cancel()
+        coldLaunchMaskTask = nil
+        isColdLaunchHandshakeMaskActive = false
+    }
+
+    private func beginColdLaunchHandshakeMask() {
+        coldLaunchMaskTask?.cancel()
+        isColdLaunchHandshakeMaskActive = true
+        coldLaunchMaskTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(750))
+            guard !Task.isCancelled, let self else { return }
+            self.isColdLaunchHandshakeMaskActive = false
+        }
+    }
+
+    private func beginReconnectGraceWindow(duration: Duration? = nil) {
+        reconnectGraceTask?.cancel()
+        isReconnectGraceActive = true
+        let window = duration ?? reconnectGraceDuration
+        reconnectGraceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: window)
+            guard !Task.isCancelled, let self else { return }
+            self.expireReconnectGraceNow()
+        }
+    }
+
+    private func clearReconnectGraceOnConnected() {
+        clearInitialConnectWindow()
+        reconnectGraceTask?.cancel()
+        reconnectGraceTask = nil
+        isReconnectGraceActive = false
+        manualRetryIndicatorTask?.cancel()
+        manualRetryIndicatorTask = nil
+        isManualReconnectPending = false
+    }
+
+    private func expireReconnectGraceNow() {
+        reconnectGraceTask?.cancel()
+        reconnectGraceTask = nil
+        isReconnectGraceActive = false
+        defer { notifySystemMediaChanged() }
+        if case .connected = connectionState { return }
+        if isDemoMode { return }
+        if playerStatus.isPlaying {
+            let frozenPos = scrubberClock.position()
+            playerStatus.position = frozenPos
+            playerStatus.playerState = "paused"
+            scrubberClock.synchronize(
+                position: frozenPos,
+                duration: playerStatus.duration,
+                isPlaying: false
+            )
+        }
     }
 
     public var shouldShowWelcome: Bool {
@@ -166,6 +382,28 @@ public final class AMRSessionStore {
     // MARK: - Startup & Host Connection
 
     public func bootstrapOnLaunch() async {
+        if isInitialStartupComplete { return }
+        if let inFlight = bootstrapInFlightTask {
+            await inFlight.value
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performBootstrapOnLaunch()
+        }
+        bootstrapInFlightTask = task
+        await task.value
+        bootstrapInFlightTask = nil
+    }
+
+    private func performBootstrapOnLaunch() async {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--demo") {
+            await startDemoMode()
+            return
+        }
+        #endif
+        UserDefaults.standard.removeObject(forKey: "amr.preferred_language.v1")
         do {
             self.deviceId = try await identityStore.deviceId()
             if let customName = try await identityStore.customDeviceName(), !customName.isEmpty {
@@ -177,10 +415,21 @@ public final class AMRSessionStore {
 
         self.preferLockScreenControls = await hostProfileStore.preferLockScreenControls()
         self.preferHardwareVolumeControls = await hostProfileStore.preferHardwareVolumeControls()
-        self.savedProfiles = await hostProfileStore.loadProfiles()
+        var loadedProfiles = await hostProfileStore.loadProfiles()
+        if loadedProfiles.isEmpty,
+           let backup = try? await identityStore.loadHostProfilesBackup(),
+           !backup.profiles.isEmpty {
+            for profile in backup.profiles.reversed() {
+                _ = await hostProfileStore.upsert(profile)
+            }
+            await hostProfileStore.setLastActiveHostId(backup.lastActiveHostId)
+            loadedProfiles = await hostProfileStore.loadProfiles()
+        }
+        self.savedProfiles = loadedProfiles
 
         // First launch: no active host saved -> stay cleanly on Welcome screen (do NOT auto-start Bonjour).
         if let lastHost = await hostProfileStore.activeProfile() {
+            beginColdLaunchHandshakeMask()
             await connect(to: lastHost, inviteToken: nil)
         }
 
@@ -188,26 +437,64 @@ public final class AMRSessionStore {
     }
 
     public func connect(to profile: HostProfile, inviteToken: String? = nil) async {
+        await performConnect(to: profile, inviteToken: inviteToken, isIdentityRotationRetry: false)
+    }
+
+    private func performConnect(
+        to profile: HostProfile,
+        inviteToken: String?,
+        isIdentityRotationRetry: Bool
+    ) async {
+        connectionGeneration &+= 1
+        let gen = connectionGeneration
+
         bonjourService.stopBrowsing()
         bannerError = nil
+        if !isIdentityRotationRetry {
+            didRotateIdentityForCurrentConnect = false
+        }
+        lastConnectInviteToken = inviteToken
 
         if deviceId.isEmpty {
-            self.deviceId = (try? await identityStore.deviceId()) ?? UUID().uuidString.lowercased()
+            let resolvedId = (try? await identityStore.deviceId()) ?? UUID().uuidString.lowercased()
+            guard connectionGeneration == gen else { return }
+            self.deviceId = resolvedId
         }
 
         var updated = profile
         updated.lastConnectedAt = Date()
         let persisted = await hostProfileStore.upsert(updated)
+        guard connectionGeneration == gen else { return }
         await hostProfileStore.setLastActiveHostId(persisted.id)
+        guard connectionGeneration == gen else { return }
         self.savedProfiles = await hostProfileStore.loadProfiles()
+        guard connectionGeneration == gen else { return }
+        try? await identityStore.saveHostProfilesBackup(self.savedProfiles, lastActiveHostId: persisted.id)
+        guard connectionGeneration == gen else { return }
+        let isSwitchingHosts = activeHostProfile?.id != persisted.id
         self.activeHostProfile = persisted
         self.deviceAuth = nil
 
-        if let cached = await libraryCacheStore.loadSnapshot(for: persisted.id) {
-            applyCachedSnapshot(cached)
+        await teardownTransport()
+        guard connectionGeneration == gen else { return }
+        if isSwitchingHosts {
+            playerStatus = PlayerStatus()
+            scrubberClock.reset()
+            clearTransientCatalogState()
         }
 
-        let storedSecret = try? await identityStore.deviceSecret(for: persisted.id)
+        let cachedSnapshot = await libraryCacheStore.loadSnapshot(for: persisted.id)
+        guard connectionGeneration == gen else { return }
+        if let cachedSnapshot {
+            applyCachedSnapshot(cachedSnapshot)
+        }
+
+        let storedSecret = try? await identityStore.resolveDeviceSecret(for: persisted)
+        guard connectionGeneration == gen else { return }
+        self.hasEstablishedSessionForActiveHost = (storedSecret != nil || cachedSnapshot != nil)
+        expireReconnectGraceNow()
+        beginInitialConnectWindow()
+
         let registration = AMRClientRegistrationInfo(
             deviceId: deviceId,
             deviceName: deviceName,
@@ -216,8 +503,6 @@ public final class AMRSessionStore {
             inviteToken: inviteToken,
             deviceSecret: storedSecret
         )
-
-        await teardownTransport()
 
         let transport = transportFactory(false)
         self.activeTransport = transport
@@ -254,12 +539,18 @@ public final class AMRSessionStore {
     }
 
     public func startDemoMode() async {
+        connectionGeneration &+= 1
+        let gen = connectionGeneration
+        self.isInitialStartupComplete = true
         bonjourService.stopBrowsing()
         bannerError = nil
         await teardownTransport()
+        guard connectionGeneration == gen else { return }
 
         if deviceId.isEmpty {
-            self.deviceId = (try? await identityStore.deviceId()) ?? UUID().uuidString.lowercased()
+            let resolvedId = (try? await identityStore.deviceId()) ?? UUID().uuidString.lowercased()
+            guard connectionGeneration == gen else { return }
+            self.deviceId = resolvedId
         }
 
         let demoProfile = HostProfile(
@@ -269,10 +560,12 @@ public final class AMRSessionStore {
             port: 8080,
             resolvedIP: "127.0.0.1",
             mDNSHostname: "studio-mac-pro.local",
-            serverVersion: "3.0.1-demo"
+            serverVersion: "3.1.0-demo"
         )
         self.activeHostProfile = demoProfile
         self.deviceAuth = nil
+        self.hasEstablishedSessionForActiveHost = true
+        clearReconnectGraceOnConnected()
         clearTransientCatalogState()
 
         let registration = AMRClientRegistrationInfo(
@@ -294,18 +587,48 @@ public final class AMRSessionStore {
     }
 
     public func disconnectAndReturnToWelcome() async {
+        connectionGeneration &+= 1
+        let gen = connectionGeneration
+        let wasDemo = isDemoMode
         await teardownTransport()
+        guard connectionGeneration == gen else { return }
         await hostProfileStore.setLastActiveHostId(nil)
+        guard connectionGeneration == gen else { return }
+        if !wasDemo {
+            let profiles = await hostProfileStore.loadProfiles()
+            guard connectionGeneration == gen else { return }
+            self.savedProfiles = profiles
+            try? await identityStore.saveHostProfilesBackup(profiles, lastActiveHostId: nil)
+            guard connectionGeneration == gen else { return }
+        }
         activeHostProfile = nil
         deviceAuth = nil
+        hasEstablishedSessionForActiveHost = false
+        clearReconnectGraceOnConnected()
         connectionState = .disconnected
         scrubberClock.reset()
         playerStatus = PlayerStatus()
         clearTransientCatalogState()
+        notifySystemMediaChanged()
     }
 
     public func reconnectNow() async {
-        await activeTransport?.reconnectNow()
+        guard !isDemoMode else { return }
+        manualRetryIndicatorTask?.cancel()
+        isManualReconnectPending = true
+        let window = reconnectGraceDuration
+        manualRetryIndicatorTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: window)
+            guard !Task.isCancelled, let self else { return }
+            self.isManualReconnectPending = false
+        }
+        if let activeTransport {
+            await activeTransport.reconnectNow()
+        } else if let host = activeHostProfile {
+            await connect(to: host, inviteToken: nil)
+            clearInitialConnectWindow()
+            expireReconnectGraceNow()
+        }
     }
 
     public func forgetHost(_ profile: HostProfile) async {
@@ -313,23 +636,305 @@ public final class AMRSessionStore {
             await disconnectAndReturnToWelcome()
         }
         await hostProfileStore.remove(id: profile.id)
-        try? await identityStore.removeDeviceSecret(for: profile.id)
+        try? await identityStore.removeDeviceSecrets(for: profile)
         try? await libraryCacheStore.clearSnapshot(for: profile.id)
         savedProfiles = await hostProfileStore.loadProfiles()
+        let nextActiveId = await hostProfileStore.lastActiveHostId()
+        try? await identityStore.saveHostProfilesBackup(savedProfiles, lastActiveHostId: nextActiveId)
+    }
+
+    public func setSceneForeground(_ foreground: Bool) {
+        guard isSceneForeground != foreground else { return }
+        isSceneForeground = foreground
+        reevaluateRTAPolling()
+        reevaluateForegroundSpectralPolling()
+        if !foreground {
+            motionCheckTask?.cancel()
+            motionCheckTask = nil
+            currentMotionArtworkURL = nil
+            currentMotionArtworkHeaders = [:]
+            lastMotionCheckKey = ""
+        } else {
+            let artURL = playerStatus.track?.resolvedArtworkPath ?? ""
+            let trackSig = playerStatus.track?.canonicalTrackSignature ?? ""
+            let isSameTrackAlreadyRequested = !trackSig.isEmpty && trackSig == lastRequestedPaletteTrackSig
+            if !isSameTrackAlreadyRequested && artURL != lastRequestedPaletteURL {
+                scheduleAIArtworkPaletteRefresh(artworkURL: artURL, trackId: playerStatus.track?.numericId, trackSignature: trackSig)
+            }
+            let bKey = Self.makeBookletLookupKey(
+                albumId: playerStatus.track?.extractedCatalogAlbumId,
+                album: playerStatus.track?.album,
+                artist: playerStatus.track?.artist
+            )
+            if bKey != lastBookletCheckKey {
+                scheduleBookletAvailabilityCheck(for: playerStatus.track, lookupKey: bKey)
+            }
+            let mKey = Self.makeMotionLookupKey(for: playerStatus.track)
+            if mKey != lastMotionCheckKey {
+                scheduleMotionArtworkCheck(for: playerStatus.track, lookupKey: mKey)
+            }
+        }
     }
 
     public func handleScenePhaseActive() async {
+        setSceneForeground(true)
         guard let activeTransport else { return }
-        switch connectionState {
-        case .reconnecting:
-            await activeTransport.reconnectNow()
-        case .connected, .awaitingApproval:
-            if let envelope = try? await activeTransport.request(action: "get_status", params: [:]),
-               let freshStatus = try? envelope.decode(PlayerStatus.self) {
-                applyPlayerStatus(freshStatus, trackChanged: false)
+        lastForegroundWakeAt = .now
+        pendingForegroundLandingCheck = true
+        if isDemoMode {
+            pendingForegroundLandingCheck = false
+            foregroundLandingCheckToken &+= 1
+            return
+        }
+
+        if case .awaitingApproval = connectionState {
+            do {
+                _ = try await activeTransport.request(action: "get_device_status", params: [:], timeout: .milliseconds(2500))
+            } catch {
+                await activeTransport.reconnectNow()
             }
-        default:
-            break
+            return
+        }
+
+        guard deviceAuth?.removed != true else { return }
+
+        // 1. Probe or immediately reconnect half-open / sleeping WebSocket with zero backoff delay
+        await activeTransport.ensureHealthyConnectionOnWake()
+
+        // 2. Fetch live PlayerStatus immediately via ready WebSocket or stateless HTTP fast-path (< 15 ms)
+        if await activeTransport.isImmediatelyReadyForCommands {
+            do {
+                let envelope = try await activeTransport.request(action: "get_status", params: [:], timeout: .milliseconds(1500))
+                if let freshStatus = try? envelope.decode(PlayerStatus.self) {
+                    applyPlayerStatus(freshStatus, trackChanged: false)
+                    hasReceivedInitialPlayerStatus = true
+                    if pendingForegroundLandingCheck {
+                        pendingForegroundLandingCheck = false
+                        foregroundLandingCheckToken &+= 1
+                    }
+                    return
+                }
+            } catch {
+                await activeTransport.reconnectNow()
+            }
+        }
+
+        if let host = activeHostProfile {
+            let secret = try? await identityStore.resolveDeviceSecret(for: host)
+            if let freshHTTPStatus = try? await AMRHTTPClient.shared.fetchPlayerStatus(
+                profile: host,
+                deviceId: deviceId,
+                deviceSecret: secret
+            ) {
+                applyPlayerStatus(freshHTTPStatus, trackChanged: false)
+                hasReceivedInitialPlayerStatus = true
+                if pendingForegroundLandingCheck {
+                    pendingForegroundLandingCheck = false
+                    foregroundLandingCheckToken &+= 1
+                }
+            }
+        }
+    }
+
+    private func loadPersistedHostAndIdentityIfNeeded() async {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--demo") {
+            return
+        }
+        #endif
+        if deviceId.isEmpty {
+            self.deviceId = (try? await identityStore.deviceId()) ?? UUID().uuidString.lowercased()
+            if let customName = try? await identityStore.customDeviceName(), !customName.isEmpty {
+                self.deviceName = customName
+            }
+        }
+        if activeHostProfile == nil && !isDemoMode {
+            self.preferLockScreenControls = await hostProfileStore.preferLockScreenControls()
+            self.preferHardwareVolumeControls = await hostProfileStore.preferHardwareVolumeControls()
+            var loadedProfiles = await hostProfileStore.loadProfiles()
+            if loadedProfiles.isEmpty,
+               let backup = try? await identityStore.loadHostProfilesBackup(),
+               !backup.profiles.isEmpty {
+                for profile in backup.profiles.reversed() {
+                    _ = await hostProfileStore.upsert(profile)
+                }
+                await hostProfileStore.setLastActiveHostId(backup.lastActiveHostId)
+                loadedProfiles = await hostProfileStore.loadProfiles()
+            }
+            self.savedProfiles = loadedProfiles
+            if let lastHost = await hostProfileStore.activeProfile() {
+                self.activeHostProfile = lastHost
+                let secret = try? await identityStore.resolveDeviceSecret(for: lastHost)
+                self.hasEstablishedSessionForActiveHost = (secret != nil)
+            }
+        }
+    }
+
+    private func wakeTransportNonBlocking() {
+        Task { @MainActor [weak self] in
+            guard let self, !self.isDemoMode, self.deviceAuth?.removed != true else { return }
+            if let activeTransport = self.activeTransport {
+                await activeTransport.ensureHealthyConnectionOnWake()
+            } else if let host = self.activeHostProfile {
+                await self.connect(to: host, inviteToken: nil)
+                self.isInitialStartupComplete = true
+            }
+        }
+    }
+
+    /// Executes Lock Screen Live Activity, Dynamic Island, Control Center, and Siri Shortcut commands
+    /// over stateless HTTP `/api/media` (`5–12 ms`) when waking from sleep so dead TCP WebSockets never cause lag.
+    public func executeBackgroundIntentCommand(_ command: AMRPlaybackIntentCommand) async {
+        await loadPersistedHostAndIdentityIfNeeded()
+
+        if isDemoMode {
+            switch command {
+            case .playPause: await togglePlayPause()
+            case .nextTrack: await nextTrack()
+            case .previousTrack: await previousTrack()
+            case .toggleFavorite: await toggleFavorite()
+            case .playPersonalStation: await playMyPersonalStation()
+            case .toggleLateNightDRC: await toggleLateNightDRCQuick()
+            case .toggleVoiceDucking: await toggleVoiceDucking()
+            }
+            return
+        }
+
+        if let host = activeHostProfile {
+            let secret = try? await identityStore.resolveDeviceSecret(for: host)
+            let devId = deviceId
+
+            let fastHTTPTarget: (endpoint: String, params: [String: AnyCodable], isTrackSkip: Bool)? = {
+                switch command {
+                case .playPause:
+                    let resolvedEndpoint: String = {
+                        guard playerStatus.track != nil else { return "play_pause" }
+                        return playerStatus.isPlaying ? "pause" : "play"
+                    }()
+                    return (resolvedEndpoint, [:], false)
+                case .nextTrack:
+                    return ("next", [:], true)
+                case .previousTrack:
+                    return ("previous", [:], true)
+                case .toggleVoiceDucking:
+                    let nextDuck = !isDuckingActive
+                    return ("set_ducking", ["enabled": .bool(nextDuck), "reduction": .double(80.0)], false)
+                case .toggleFavorite, .playPersonalStation, .toggleLateNightDRC:
+                    return nil
+                }
+            }()
+
+            if let target = fastHTTPTarget {
+                let priorPlayerState = playerStatus.playerState
+                let priorPos = playerStatus.position
+                let priorDucking = isDuckingActive
+
+                if command == .playPause, playerStatus.track != nil {
+                    let wasPlayingBeforeTap = playerStatus.isPlaying
+                    if wasPlayingBeforeTap {
+                        clearOptimisticPlaybackLaunch()
+                        pendingPauseUntil = ContinuousClock.now + .seconds(2)
+                        playerStatus.isBuffering = false
+                        playerStatus.isStagingBuffer = false
+                        playerStatus.loadingStage = nil
+                    } else {
+                        pendingPauseUntil = nil
+                    }
+                    let livePos = scrubberClock.position()
+                    playerStatus.position = livePos
+                    playerStatus.playerState = wasPlayingBeforeTap ? "paused" : "playing"
+                    scrubberClock.synchronize(
+                        position: livePos,
+                        duration: playerStatus.duration,
+                        isPlaying: playerStatus.isPlaying
+                    )
+                } else if command == .toggleVoiceDucking {
+                    isDuckingActive.toggle()
+                }
+
+                wakeTransportNonBlocking()
+
+                if (try? await AMRHTTPClient.shared.postMediaCommand(
+                    profile: host,
+                    endpoint: target.endpoint,
+                    params: target.params,
+                    deviceId: devId,
+                    deviceSecret: secret
+                )) != nil {
+                    beginReconnectGraceWindow()
+                    try? await Task.sleep(for: .milliseconds(target.isTrackSkip ? 260 : 250))
+                    guard !self.isDemoMode, self.activeHostProfile?.id == host.id else { return }
+                    if let fresh = try? await AMRHTTPClient.shared.fetchPlayerStatus(
+                        profile: host,
+                        deviceId: devId,
+                        deviceSecret: secret
+                    ) {
+                        guard !self.isDemoMode, self.activeHostProfile?.id == host.id else { return }
+                        applyPlayerStatus(fresh, trackChanged: target.isTrackSkip)
+                    }
+                    return
+                }
+
+                // Revert optimistic state if stateless HTTP failed so an unreachable server never fakes playback
+                pendingPauseUntil = nil
+                playerStatus.playerState = priorPlayerState
+                playerStatus.position = priorPos
+                scrubberClock.synchronize(
+                    position: priorPos,
+                    duration: playerStatus.duration,
+                    isPlaying: playerStatus.isPlaying
+                )
+                isDuckingActive = priorDucking
+            }
+        }
+
+        await ensureReadyForBackgroundIntent()
+        if !isDemoMode {
+            if case .connected = connectionState {
+                // Connected over WebSocket — proceed to dispatch command
+            } else {
+                expireReconnectGraceNow()
+                return
+            }
+        }
+        switch command {
+        case .playPause:
+            await togglePlayPause()
+        case .nextTrack:
+            await nextTrack()
+        case .previousTrack:
+            await previousTrack()
+        case .toggleFavorite:
+            await toggleFavorite(awaitAck: true)
+        case .playPersonalStation:
+            await playMyPersonalStation(awaitAck: true)
+        case .toggleLateNightDRC:
+            await toggleLateNightDRCQuick(awaitAck: true)
+        case .toggleVoiceDucking:
+            await toggleVoiceDucking()
+        }
+    }
+
+    /// Ensures the transport is bootstrapped and connected when woken in the background by a Lock Screen,
+    /// Control Center, Home Screen Widget, or Siri Shortcut intent.
+    public func ensureReadyForBackgroundIntent() async {
+        if !isInitialStartupComplete && activeTransport == nil {
+            await bootstrapOnLaunch()
+        } else if let activeTransport {
+            await activeTransport.ensureHealthyConnectionOnWake()
+        } else if let host = activeHostProfile {
+            await connect(to: host, inviteToken: nil)
+        }
+        // Wait up to ~4.5s on cold Wi-Fi wake so ARP + TCP + WebSocket upgrade + `register_device` can complete.
+        for _ in 0..<90 {
+            switch connectionState {
+            case .connected, .demo:
+                return
+            case .connecting, .authenticating, .reconnecting:
+                try? await Task.sleep(for: .milliseconds(50))
+            default:
+                return
+            }
         }
     }
 
@@ -340,7 +945,7 @@ public final class AMRSessionStore {
         try? await identityStore.setCustomDeviceName(trimmed)
 
         if let activeTransport, let host = activeHostProfile {
-            let secret = try? await identityStore.deviceSecret(for: host.id)
+            let secret = try? await identityStore.resolveDeviceSecret(for: host)
             let updatedReg = AMRClientRegistrationInfo(
                 deviceId: deviceId,
                 deviceName: trimmed,
@@ -363,9 +968,10 @@ public final class AMRSessionStore {
 
     public func updateLockScreenControls(_ enabled: Bool) async {
         preferLockScreenControls = enabled
+        notifySystemMediaChanged()
         await hostProfileStore.setPreferLockScreenControls(enabled)
         guard let activeTransport, let host = activeHostProfile else { return }
-        let secret = try? await identityStore.deviceSecret(for: host.id)
+        let secret = try? await identityStore.resolveDeviceSecret(for: host)
         let updatedReg = AMRClientRegistrationInfo(
             deviceId: deviceId,
             deviceName: deviceName,
@@ -393,12 +999,8 @@ public final class AMRSessionStore {
 
     public func updateHardwareVolumeControls(_ enabled: Bool) async {
         preferHardwareVolumeControls = enabled
+        notifySystemMediaChanged()
         await hostProfileStore.setPreferHardwareVolumeControls(enabled)
-    }
-
-    public func setLanguagePreference(_ preference: AMRLanguagePreference) {
-        AMRLocalization.languagePreference = preference
-        uiLanguageRevision &+= 1
     }
 
     // MARK: - Cloud Catalog (Apple Music) Authorization
@@ -457,10 +1059,10 @@ public final class AMRSessionStore {
             enum CodingKeys: String, CodingKey { case inviteToken = "invite_token" }
         }
         let invite = try env.decode(RedirectResponse.self).inviteToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        var components = URLComponents()
-        components.scheme = host.isTLS ? "https" : "http"
-        components.host = host.effectiveHost
-        components.port = host.port
+        guard let baseURL = host.httpBaseURL,
+              var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            throw AMRTransportError.invalidURL
+        }
         components.path = "/"
         if !invite.isEmpty {
             components.queryItems = [URLQueryItem(name: "invite", value: invite)]
@@ -507,14 +1109,33 @@ public final class AMRSessionStore {
     // MARK: - Transport Event Loop & Post-Auth Hydration
 
     private func teardownTransport() async {
+        clearOptimisticPlaybackLaunch()
+        ampManualReconnectTask?.cancel()
+        ampManualReconnectTask = nil
+        ampOfflineGraceTask?.cancel()
+        ampOfflineGraceTask = nil
+        isAmpOfflineBannerVisible = false
+        manualRetryIndicatorTask?.cancel()
+        manualRetryIndicatorTask = nil
+        isManualReconnectPending = false
+        trackBoundaryWatchdogTask?.cancel()
+        trackBoundaryWatchdogTask = nil
+        transientStopRecoveryTask?.cancel()
+        transientStopRecoveryTask = nil
         rtaPollingTask?.cancel()
         rtaPollingTask = nil
+        foregroundSpectralPollTask?.cancel()
+        foregroundSpectralPollTask = nil
         hydrationTask?.cancel()
         hydrationTask = nil
         paletteTask?.cancel()
         paletteTask = nil
         lastRequestedPaletteURL = nil
+        lastRequestedPaletteTrackSig = nil
         lastServerVisionURL = nil
+        lastServerVisionTrackSig = nil
+        lastTrackChangeAt = nil
+        pendingPauseUntil = nil
         bookletCheckTask?.cancel()
         bookletCheckTask = nil
         lastBookletCheckKey = nil
@@ -553,15 +1174,72 @@ public final class AMRSessionStore {
         case .connectionStateChanged(let newState):
             let previous = self.connectionState
             self.connectionState = newState
+            if case .connected = newState {
+                self.hasEstablishedSessionForActiveHost = true
+                self.bannerError = nil
+                clearReconnectGraceOnConnected()
+            } else if case .demo = newState {
+                clearReconnectGraceOnConnected()
+            } else if case .awaitingApproval = newState {
+                self.hasEstablishedSessionForActiveHost = false
+                clearInitialConnectWindow()
+                manualRetryIndicatorTask?.cancel()
+                manualRetryIndicatorTask = nil
+                isManualReconnectPending = false
+                expireReconnectGraceNow()
+            } else if self.deviceAuth?.removed == true {
+                clearInitialConnectWindow()
+                manualRetryIndicatorTask?.cancel()
+                manualRetryIndicatorTask = nil
+                isManualReconnectPending = false
+                expireReconnectGraceNow()
+            } else if case .connected = previous,
+                      self.activeHostProfile != nil,
+                      self.hasEstablishedSessionForActiveHost {
+                if self.isServerRestartingForUpdate {
+                    if var sw = self.softwareUpdateStatus {
+                        sw.phase = .restarting
+                        sw.progress = 1.0
+                        sw.isBusy = true
+                        self.softwareUpdateStatus = sw
+                    }
+                    beginReconnectGraceWindow(duration: .seconds(45))
+                } else {
+                    let remainingWindow: Duration
+                    if let wakeAt = lastForegroundWakeAt {
+                        let elapsed = ContinuousClock.now - wakeAt
+                        if elapsed < reconnectGraceDuration {
+                            remainingWindow = max(.milliseconds(400), reconnectGraceDuration - elapsed)
+                        } else {
+                            remainingWindow = reconnectGraceDuration
+                        }
+                    } else {
+                        remainingWindow = reconnectGraceDuration
+                    }
+                    beginReconnectGraceWindow(duration: remainingWindow)
+                }
+            }
             reevaluateRTAPolling()
+            notifySystemMediaChanged()
             if case .connected = newState, previous != newState {
                 startHydrationTask()
             }
 
         case .deviceAuthUpdated(let auth):
             self.deviceAuth = auth
-            if !isDemoMode, let hostId = activeHostProfile?.id, let secret = auth.deviceSecret, !secret.isEmpty {
-                try? await identityStore.setDeviceSecret(secret, for: hostId)
+            notifySystemMediaChanged()
+            if auth.removed == true {
+                self.hasEstablishedSessionForActiveHost = false
+                clearInitialConnectWindow()
+                manualRetryIndicatorTask?.cancel()
+                manualRetryIndicatorTask = nil
+                isManualReconnectPending = false
+                expireReconnectGraceNow()
+            } else if auth.authorized {
+                self.hasEstablishedSessionForActiveHost = true
+            }
+            if !isDemoMode, let host = activeHostProfile, let secret = auth.deviceSecret, !secret.isEmpty {
+                try? await identityStore.setDeviceSecret(secret, for: host)
             }
             if auth.authorized, !isDemoMode, preferLockScreenControls, !auth.lockScreenControls, deviceType == .mobile {
                 self.deviceAuth?.lockScreenControls = true
@@ -581,6 +1259,16 @@ public final class AMRSessionStore {
                 }
             }
 
+        case .deviceRegistrationSpoofRejected(let auth):
+            self.deviceAuth = auth
+            if !isDemoMode, let host = activeHostProfile, !didRotateIdentityForCurrentConnect {
+                didRotateIdentityForCurrentConnect = true
+                let preservedInvite = lastConnectInviteToken
+                try? await identityStore.removeDeviceSecrets(for: host)
+                self.deviceId = (try? await identityStore.rotateDeviceId()) ?? UUID().uuidString.lowercased()
+                await performConnect(to: host, inviteToken: preservedInvite, isIdentityRotationRetry: true)
+            }
+
         case .statusUpdated(let status):
             applyPlayerStatus(status, trackChanged: false)
 
@@ -588,7 +1276,7 @@ public final class AMRSessionStore {
             applyPlayerStatus(status, trackChanged: true)
 
         case .queueUpdated(let updatedQueue):
-            self.queue = updatedQueue
+            applyQueueSnapshot(updatedQueue)
 
         case .libraryUpdated:
             await refreshLibrarySections()
@@ -618,29 +1306,53 @@ public final class AMRSessionStore {
             self.masteringRestoration = mastering
 
         case .wledUpdated(let wled):
-            self.wledSettings = wled
+            if self.wledSettings != wled {
+                self.wledSettings = wled
+            }
 
         case .audioDevicesUpdated(let devices):
-            self.audioDevices = devices
+            // `audio_devices_changed` from CoreAudio observer emits local CoreAudio devices only (`currentDevice == nil`, no DLNA/SDM-Link).
+            // Never wipe active `currentDevice` or network renderers; fetch a complete snapshot instead.
+            if devices.currentDevice == nil, let existing = self.audioDevices, existing.currentDevice != nil || existing.devices.contains(where: \.isDLNA) {
+                Task { [weak self] in
+                    guard let self, let transport = self.activeTransport else { return }
+                    if let env = try? await transport.request(action: "get_audio_devices", params: [:], timeout: .seconds(5)),
+                       let full = try? env.decode(AudioDevicesResponse.self) {
+                        self.applyFullAudioDevicesSnapshot(full)
+                    }
+                }
+            } else {
+                applyFullAudioDevicesSnapshot(devices)
+            }
+
+        case .signalPathTopologyUpdated(let topology):
+            self.signalPathTopology = topology
+            self.signalPathTopologyLoaded = true
 
         case .aiCuratorUpdated(let settings):
             self.aiCuratorSettings = settings
 
         case .artworkPaletteUpdated(let palette):
             if !palette.ambientRGB.isEmpty {
-                if let art = playerStatus.track?.artworkUrl.trimmingCharacters(in: .whitespacesAndNewlines), !art.isEmpty {
-                    self.lastServerVisionURL = art
+                let curArt = playerStatus.track?.resolvedArtworkPath ?? ""
+                if !curArt.isEmpty {
+                    self.lastServerVisionURL = curArt
+                }
+                let curSig = playerStatus.track?.canonicalTrackSignature ?? ""
+                if !curSig.isEmpty {
+                    self.lastServerVisionTrackSig = curSig
                 }
                 self.ambientRGB = palette.ambientRGB
             }
 
         case .spectralRTA(let levels):
-            if rtaLevels != levels {
-                self.rtaLevels = levels
+            let q = Self.quantizeRTABands(levels)
+            if rtaLevels != q {
+                self.rtaLevels = q
             }
 
         case .spectralAnalysis(let analysis):
-            self.playerStatus.spectralAnalysis = analysis
+            applySpectralAnalysisUpdate(analysis)
 
         case .cloudSyncUpdated(let sync):
             self.cloudSyncStatus = sync
@@ -657,69 +1369,520 @@ public final class AMRSessionStore {
         case .shareAccessQRUpdated(let qr):
             self.shareAccessQR = qr
 
+        case .softwareUpdateStatusUpdated(let swStatus):
+            applySoftwareUpdateStatus(swStatus, isManualCheck: false, isLivePush: true)
+
+        case .stopAfterCurrentUpdated(let enabled):
+            pendingStopAfterUntil = nil
+            stopAfterCurrent = enabled
+            playerStatus.stopAfterCurrent = enabled
+            queue.stopAfterCurrent = enabled
+
+        case .ampVolumeUpdated(let vol, let muted):
+            if let vol {
+                if playerStatus.isExternalAmpActive {
+                    playerStatus.ampVolume = max(0, min(playerStatus.effectiveMaxVolume, vol))
+                } else {
+                    playerStatus.volume = max(0, min(100, vol))
+                }
+            }
+            if let muted {
+                playerStatus.ampMuted = muted
+            }
+
+        case .ampPowerUpdated(let poweredOn):
+            pendingAmpPowerUntil = nil
+            playerStatus.ampPoweredOn = poweredOn
+            if !poweredOn {
+                playerStatus.ampWarmingUp = false
+                playerStatus.ampWarmupRemainingSec = 0
+            }
+
+        case .normalizationPolicyUpdated(let sc, let lowVol):
+            if let sc { playerStatus.ampSoundCheckEnabled = sc }
+            if let lowVol { playerStatus.ampLowVolSmartNormEnabled = lowVol }
+
+        case .operationCancelled:
+            clearOptimisticPlaybackLaunch(revertIfStillPending: true)
+            if playerStatus.ampWarmingUp == true {
+                playerStatus.ampWarmingUp = false
+                playerStatus.ampWarmupRemainingSec = 0
+            }
+
         case .serverToast(let title, let message):
             self.toastMessage = title.map { "\($0): \(message)" } ?? message
+
+        case .serverError(let action, let message):
+            clearOptimisticPlaybackLaunch(revertIfStillPending: true)
+            if playerStatus.ampWarmingUp == true {
+                playerStatus.ampWarmingUp = false
+                playerStatus.ampWarmupRemainingSec = 0
+            }
+            if pendingQueueMutations > 0 && action.hasPrefix("queue_") {
+                pendingQueueMutations = 0
+                Task { [weak self] in await self?.refreshQueueSnapshot() }
+            }
+            let silentErrorActions: Set<String> = [
+                "get_signal_path_topology",
+                "signal_path_topology",
+                "get_software_update_status",
+                "software_update_status",
+                "get_spectral_rta",
+                "spectral_rta",
+                "get_spectral_analysis",
+                "spectral_analysis",
+                "get_tv_library_config",
+                "tv_library_config",
+                "get_booklet_info",
+                "get_lyrics",
+                "get_artwork",
+                "get_developer_token",
+                "prepare_apple_auth_redirect",
+                "device_auth_status",
+                "register_device",
+                "client_log"
+            ]
+            if !silentErrorActions.contains(action) {
+                self.bannerError = message
+            }
 
         case .searchResults, .aiCurateResult, .sonicBridgeResult, .unknown:
             break
         }
     }
 
-    private func applyPlayerStatus(_ incoming: PlayerStatus, trackChanged: Bool) {
-        let wasPlaying = playerStatus.isPlaying
-        let didTrackChange = trackChanged
-            || (incoming.track?.id != playerStatus.track?.id)
-            || (incoming.track?.name != playerStatus.track?.name)
-        playerStatus = incoming
-        scrubberClock.synchronize(
-            position: incoming.position,
-            duration: incoming.duration,
-            isPlaying: incoming.isPlaying,
-            trackChanged: didTrackChange
+    private func beginOptimisticPlaybackPending(
+        id: String,
+        title: String,
+        subtitle: String,
+        album: String = "",
+        artworkUrl: String = "",
+        duration: Double = 0,
+        isRadio: Bool = false
+    ) {
+        hasUserInitiatedPlaybackInCurrentSession = true
+        guard !isDemoMode else { return }
+
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else { return }
+        let cleanSub = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSub: String = {
+            if !cleanSub.isEmpty { return cleanSub }
+            return isRadio
+                ? AMRLocalization.string("player.starting_station", en: "Starting station…", ru: "Запуск станции…")
+                : AMRLocalization.string("player.loading_stream", en: "Loading…", ru: "Загрузка…")
+        }()
+
+        let baselineStatus = activeOptimisticLaunch?.previousStatus ?? playerStatus
+        optimisticLaunchTask?.cancel()
+        activeOptimisticLaunch = OptimisticPlaybackLaunch(
+            startedAt: .now,
+            previousStatus: baselineStatus,
+            targetName: cleanTitle,
+            isRadio: isRadio
         )
-        if wasPlaying != incoming.isPlaying {
-            reevaluateRTAPolling()
+
+        var nextStatus = playerStatus
+        nextStatus.playerState = "playing"
+        nextStatus.position = 0
+        nextStatus.duration = max(0, duration)
+        nextStatus.isRadio = isRadio
+        nextStatus.isBuffering = true
+        nextStatus.isStagingBuffer = true
+        nextStatus.loadingStage = isRadio ? "station" : "loading"
+        nextStatus.track = TrackInfo(
+            id: id.isEmpty ? cleanTitle : id,
+            name: cleanTitle,
+            artist: resolvedSub,
+            album: album,
+            duration: max(0, duration),
+            artworkUrl: artworkUrl
+        )
+        playerStatus = nextStatus
+        scrubberClock.synchronize(
+            position: 0,
+            duration: max(0, duration),
+            isPlaying: false,
+            trackChanged: true
+        )
+        notifySystemMediaChanged()
+
+        let extraWarmupMs: Int = (playerStatus.isExternalAmpActive && (playerStatus.ampPoweredOn == false || playerStatus.ampWarmingUp == true))
+            ? (((playerStatus.ampPowerOnDelaySec ?? 5) + 8) * 1000)
+            : 0
+        let totalTimeoutMs = 5500 + extraWarmupMs
+
+        optimisticLaunchTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(totalTimeoutMs))
+            guard !Task.isCancelled, let self, self.activeOptimisticLaunch != nil else { return }
+            self.clearOptimisticPlaybackLaunch(revertIfStillPending: true)
+            self.notifySystemMediaChanged()
+        }
+    }
+
+    private func clearOptimisticPlaybackLaunch(revertIfStillPending: Bool = false) {
+        let pending = activeOptimisticLaunch
+        optimisticLaunchTask?.cancel()
+        optimisticLaunchTask = nil
+        activeOptimisticLaunch = nil
+        if revertIfStillPending, let pending {
+            playerStatus = pending.previousStatus
+            scrubberClock.synchronize(
+                position: pending.previousStatus.position,
+                duration: pending.previousStatus.duration,
+                isPlaying: pending.previousStatus.isPlaying,
+                trackChanged: true
+            )
+            notifySystemMediaChanged()
+        }
+    }
+
+    private func applyPlayerStatus(_ incoming: PlayerStatus, trackChanged: Bool) {
+        if let launch = activeOptimisticLaunch {
+            let elapsed = ContinuousClock.now - launch.startedAt
+            let serverIsStaging = (incoming.isBuffering ?? false) || (incoming.isStagingBuffer ?? false)
+            let incName = incoming.track?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let prevName = launch.previousStatus.track?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let serverStartedNewStream = incoming.isPlaying && !incName.isEmpty && (
+                launch.previousStatus.track == nil
+                || !launch.previousStatus.isPlaying
+                || incName.caseInsensitiveCompare(prevName) != .orderedSame
+                || (incoming.track?.id ?? "") != (launch.previousStatus.track?.id ?? "")
+                || incName.caseInsensitiveCompare(launch.targetName) == .orderedSame
+                || (launch.previousStatus.position > 3.5 && incoming.position < 2.0)
+            )
+
+            let launchGraceMs: Int = (playerStatus.isExternalAmpActive && (playerStatus.ampPoweredOn == false || playerStatus.ampWarmingUp == true || incoming.ampWarmingUp == true))
+                ? (((incoming.ampPowerOnDelaySec ?? playerStatus.ampPowerOnDelaySec ?? 5) + 8) * 1000)
+                : 4500
+            let launchGrace = Duration.milliseconds(launchGraceMs)
+
+            if serverStartedNewStream {
+                clearOptimisticPlaybackLaunch()
+            } else if serverIsStaging || incoming.ampWarmingUp == true {
+                if !incName.isEmpty && incName.caseInsensitiveCompare(prevName) != .orderedSame {
+                    clearOptimisticPlaybackLaunch()
+                } else if elapsed < launchGrace {
+                    if lastVolumeSendAt == nil || (ContinuousClock.now - (lastVolumeSendAt ?? .now)) >= .milliseconds(850) {
+                        playerStatus.volume = incoming.volume
+                        playerStatus.ampVolume = incoming.ampVolume
+                        playerStatus.ampMuted = incoming.ampMuted
+                    }
+                    if incoming.ampWarmingUp == true {
+                        playerStatus.ampWarmingUp = true
+                        playerStatus.ampWarmupRemainingSec = incoming.ampWarmupRemainingSec
+                    }
+                    return
+                } else {
+                    clearOptimisticPlaybackLaunch()
+                }
+            } else if elapsed < launchGrace {
+                if lastVolumeSendAt == nil || (ContinuousClock.now - (lastVolumeSendAt ?? .now)) >= .milliseconds(850) {
+                    playerStatus.volume = incoming.volume
+                    playerStatus.ampVolume = incoming.ampVolume
+                    playerStatus.ampMuted = incoming.ampMuted
+                }
+                return
+            } else {
+                clearOptimisticPlaybackLaunch()
+            }
         }
 
-        let artURL = incoming.track?.artworkUrl.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if artURL != lastRequestedPaletteURL {
-            scheduleAIArtworkPaletteRefresh(artworkURL: artURL, trackId: incoming.track?.numericId)
+        let now = ContinuousClock.now
+        let wasPlaying = playerStatus.isPlaying
+        let wasDlnaActive = playerStatus.isDlnaActive == true
+        let isPendingPause = pendingPauseUntil.map { now < $0 } ?? false
+
+        var merged = incoming
+        // Protect user-initiated pause from transient in-flight `playing` status packets
+        if isPendingPause && merged.isPlaying && !trackChanged {
+            merged.playerState = "paused"
+        }
+
+        // Suppress transient `stopped + track: nil` pulses during DAC clock-grid switch (< 2.5s after track start)
+        let incomingTrackEmpty = (merged.track == nil) || (merged.track?.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true)
+        let recentlySwitchedTrack = lastTrackChangeAt.map { (now - $0) < .milliseconds(2500) } ?? false
+        if !isDemoMode,
+           wasPlaying,
+           !isPendingPause,
+           recentlySwitchedTrack,
+           scrubberClock.position() < 2.5,
+           merged.playerState.lowercased() == "stopped",
+           incomingTrackEmpty,
+           let preservedTrack = playerStatus.track {
+            merged.playerState = "playing"
+            merged.track = preservedTrack
+            if merged.duration <= 0 {
+                merged.duration = playerStatus.duration
+            }
+        }
+
+        // Keep playing visual state intact while External Amp is warming up relay
+        if merged.ampWarmingUp == true && wasPlaying && !isPendingPause && merged.playerState.lowercased() == "stopped" {
+            merged.playerState = "playing"
+        }
+
+        let didTrackChange: Bool = {
+            if trackChanged { return true }
+            switch (playerStatus.track, merged.track) {
+            case (nil, nil):
+                return false
+            case (.some(let oldT), .some(let newT)):
+                return !oldT.matchesTrack(newT)
+            default:
+                return true
+            }
+        }()
+        if didTrackChange {
+            lastTrackChangeAt = now
+            rtaSpectralResetCounter &+= 1
+        }
+
+        let wasInitialized = hasReceivedInitialPlayerStatus
+        if let lastVolAt = lastVolumeSendAt, (now - lastVolAt) < .milliseconds(850) {
+            merged.volume = playerStatus.volume
+            merged.ampVolume = playerStatus.ampVolume
+            merged.ampMuted = playerStatus.ampMuted
+        }
+        if let pendingPowerUntil = pendingAmpPowerUntil, now < pendingPowerUntil {
+            merged.ampPoweredOn = playerStatus.ampPoweredOn
+        }
+        if let pendingStopUntil = pendingStopAfterUntil, now < pendingStopUntil {
+            merged.stopAfterCurrent = stopAfterCurrent
+        } else if let serverStopAfter = merged.stopAfterCurrent {
+            stopAfterCurrent = serverStopAfter
+        }
+        if merged.ampConnected != nil || merged.ampVolumeControlEnabled == false {
+            hasReceivedAmpStatusFromServer = true
+        }
+        updateAmpOfflineBannerState(for: merged)
+
+        // Sync DSP transport flags & reset DSD512 -> Passthrough when leaving a network DSD renderer for a local DAC
+        if let incomingDlna = merged.isDlnaActive, incomingDlna != wasDlnaActive {
+            syncDSPStateForNetworkTransition(wasDlnaActive: wasDlnaActive, isNowDlnaActive: incomingDlna)
+        }
+
+        if didTrackChange {
+            if let incomingSpec = merged.spectralAnalysis, incomingSpec.isCached && !incomingSpec.verdict.isEmpty {
+                let quantized = Self.quantizeSpectral(incomingSpec)
+                liveSpectralAnalysis = quantized
+                merged.spectralAnalysis = quantized
+            } else {
+                let prevEnabled = (merged.spectralAnalysis?.isEnabled ?? playerStatus.spectralAnalysis?.isEnabled ?? liveSpectralAnalysis?.isEnabled) ?? false
+                let resetSpec = SpectralAnalysisInfo(
+                    isEnabled: prevEnabled,
+                    isCached: false,
+                    verdict: prevEnabled ? "analyzing" : "disabled",
+                    analyzedFramesCount: 0
+                )
+                liveSpectralAnalysis = prevEnabled ? resetSpec : nil
+                merged.spectralAnalysis = prevEnabled ? resetSpec : nil
+            }
+        } else if let incomingSpec = merged.spectralAnalysis {
+            let quantized = Self.quantizeSpectral(incomingSpec)
+            if liveSpectralAnalysis != quantized {
+                liveSpectralAnalysis = quantized
+            }
+            if !Self.hasStaticSpectralChange(playerStatus.spectralAnalysis, quantized) {
+                merged.spectralAnalysis = playerStatus.spectralAnalysis
+            } else {
+                merged.spectralAnalysis = quantized
+            }
+        }
+
+        let isStagedOrBuffering = (merged.isBuffering ?? false)
+            || (merged.isStagingBuffer ?? false)
+            || (merged.isStreamStalled ?? false)
+            || merged.isAmpWarmingUp
+        var nextClock = scrubberClock
+        nextClock.synchronize(
+            position: merged.position,
+            duration: merged.duration,
+            isPlaying: merged.isPlaying && !isStagedOrBuffering,
+            trackChanged: didTrackChange
+        )
+        let didClockResync = nextClock != scrubberClock
+        if didClockResync {
+            scrubberClock = nextClock
+        }
+
+        let previousStatus = playerStatus
+        let isHeartbeatPositionOnly = wasInitialized
+            && !didTrackChange
+            && merged.isPlaying
+            && merged.isPlaying == wasPlaying
+            && abs(merged.position - previousStatus.position) < 14.0
+            && merged.isEquivalentExcludingVolatileTelemetry(to: previousStatus)
+
+        if !isHeartbeatPositionOnly {
+            playerStatus = merged
+        }
+        let didNowPlayingMetadataChange = !wasInitialized
+            || didTrackChange
+            || didClockResync
+            || !merged.isNowPlayingMetadataEquivalent(to: previousStatus)
+        if didNowPlayingMetadataChange {
+            notifySystemMediaChanged()
+        }
+        if merged.isPlaying {
+            transientStopRecoveryTask?.cancel()
+            transientStopRecoveryTask = nil
+        } else if wasPlaying && !isDemoMode {
+            let mergedTrackEmpty = (merged.track?.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
+            if merged.playerState.lowercased() == "stopped" || mergedTrackEmpty {
+                scheduleTransientStopRecoveryPolls(previousId: previousStatus.track?.id ?? "")
+            }
+        }
+        scheduleTrackBoundaryWatchdogIfNeeded()
+        if isDuckingActive != merged.isDucked {
+            isDuckingActive = merged.isDucked
+        }
+        if !hasReceivedInitialPlayerStatus {
+            hasReceivedInitialPlayerStatus = true
+        }
+        if pendingForegroundLandingCheck {
+            pendingForegroundLandingCheck = false
+            foregroundLandingCheckToken &+= 1
+        }
+        if wasPlaying != merged.isPlaying {
+            reevaluateRTAPolling()
+        }
+        if wasPlaying != merged.isPlaying || didTrackChange {
+            reevaluateForegroundSpectralPolling()
+        }
+
+        // Avoid waking Apple Vision Neural Engine, WLED UDP, and Booklet RPCs while suspended/locked in background;
+        // `setSceneForeground(true)` catches up immediately when the user opens the app.
+        guard isSceneForeground else { return }
+
+        let artURL = merged.track?.resolvedArtworkPath ?? ""
+        let trackSig = merged.track?.canonicalTrackSignature ?? ""
+        let alreadyRequestedSameTrack = !trackSig.isEmpty && trackSig == lastRequestedPaletteTrackSig
+        if !alreadyRequestedSameTrack && artURL != lastRequestedPaletteURL {
+            scheduleAIArtworkPaletteRefresh(artworkURL: artURL, trackId: merged.track?.numericId, trackSignature: trackSig)
         }
 
         let bKey = Self.makeBookletLookupKey(
-            albumId: incoming.track?.extractedCatalogAlbumId,
-            album: incoming.track?.album,
-            artist: incoming.track?.artist
+            albumId: merged.track?.extractedCatalogAlbumId,
+            album: merged.track?.album,
+            artist: merged.track?.artist
         )
         if bKey != lastBookletCheckKey {
-            scheduleBookletAvailabilityCheck(for: incoming.track, lookupKey: bKey)
+            scheduleBookletAvailabilityCheck(for: merged.track, lookupKey: bKey)
         }
 
-        let mKey = Self.makeMotionLookupKey(for: incoming.track)
+        let mKey = Self.makeMotionLookupKey(for: merged.track)
         if mKey != lastMotionCheckKey {
-            scheduleMotionArtworkCheck(for: incoming.track, lookupKey: mKey)
+            scheduleMotionArtworkCheck(for: merged.track, lookupKey: mKey)
+        }
+    }
+
+    private func scheduleTrackBoundaryWatchdogIfNeeded() {
+        trackBoundaryWatchdogTask?.cancel()
+        trackBoundaryWatchdogTask = nil
+        guard !isDemoMode,
+              playerStatus.isPlaying,
+              playerStatus.duration > 1.5,
+              let track = playerStatus.track else {
+            return
+        }
+        let expectedId = track.id
+        let expectedName = track.name
+        guard !expectedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+
+        let livePos = min(max(0, scrubberClock.position()), playerStatus.duration)
+        let remaining = max(0.5, playerStatus.duration - livePos)
+        let firstWaitMs = Int(((remaining + 0.75) * 1000).rounded())
+
+        trackBoundaryWatchdogTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(firstWaitMs))
+            guard !Task.isCancelled, let self else { return }
+            await self.pollTrackBoundaryIfStillOnSameTrack(expectedId: expectedId, expectedName: expectedName)
+            try? await Task.sleep(for: .milliseconds(1600))
+            guard !Task.isCancelled else { return }
+            await self.pollTrackBoundaryIfStillOnSameTrack(expectedId: expectedId, expectedName: expectedName)
+        }
+    }
+
+    private func pollTrackBoundaryIfStillOnSameTrack(expectedId: String, expectedName: String) async {
+        guard !isDemoMode else { return }
+        let cur = playerStatus.track
+        let isStillSameOrStopped = (cur == nil)
+            || (cur?.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true)
+            || playerStatus.playerState.lowercased() == "stopped"
+            || (cur?.id == expectedId && cur?.name == expectedName)
+        guard isStillSameOrStopped else { return }
+        await pollFreshServerPlayerStatus(previousTrackId: expectedId, previousTrackName: expectedName)
+    }
+
+    private func scheduleTransientStopRecoveryPolls(previousId: String) {
+        transientStopRecoveryTask?.cancel()
+        transientStopRecoveryTask = Task { @MainActor [weak self] in
+            for delayMs in [550, 950, 1500] {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard !Task.isCancelled, let self, !self.isDemoMode else { return }
+                if self.playerStatus.isPlaying,
+                   (self.playerStatus.track?.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) {
+                    return
+                }
+                await self.pollFreshServerPlayerStatus(previousTrackId: previousId, previousTrackName: "")
+            }
+        }
+    }
+
+    private func pollFreshServerPlayerStatus(previousTrackId: String, previousTrackName: String) async {
+        if let activeTransport {
+            await activeTransport.ensureHealthyConnectionOnWake()
+            if await activeTransport.isImmediatelyReadyForCommands,
+               let env = try? await activeTransport.request(action: "get_status", params: [:], timeout: .milliseconds(1400)),
+               let fresh = try? env.decode(PlayerStatus.self) {
+                let changed = fresh.track?.id != previousTrackId || (!previousTrackName.isEmpty && fresh.track?.name != previousTrackName)
+                applyPlayerStatus(fresh, trackChanged: changed)
+                return
+            }
+        }
+        if let host = activeHostProfile {
+            let secret = try? await identityStore.resolveDeviceSecret(for: host)
+            if let freshHTTP = try? await AMRHTTPClient.shared.fetchPlayerStatus(
+                profile: host,
+                deviceId: deviceId,
+                deviceSecret: secret
+            ) {
+                let changed = freshHTTP.track?.id != previousTrackId || (!previousTrackName.isEmpty && freshHTTP.track?.name != previousTrackName)
+                applyPlayerStatus(freshHTTP, trackChanged: changed)
+            }
         }
     }
 
     public func extractLocalVisionPaletteIfNeeded(from cgImage: CGImage, artworkPath: String) async {
         let trimmed = artworkPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, lastServerVisionURL != trimmed else { return }
+        let currentSig = playerStatus.track?.canonicalTrackSignature ?? ""
+        guard !trimmed.isEmpty,
+              lastServerVisionURL != trimmed,
+              (currentSig.isEmpty || lastServerVisionTrackSig != currentSig) else { return }
 
         let colors = await AIArtworkPaletteExtractor.shared.extractAmbientRGB(from: cgImage, cacheKey: "local:\(trimmed)")
         guard !colors.isEmpty else { return }
 
-        let currentURL = playerStatus.track?.artworkUrl.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if currentURL == trimmed && lastServerVisionURL != trimmed {
+        let latestURL = playerStatus.track?.resolvedArtworkPath ?? ""
+        let latestSig = playerStatus.track?.canonicalTrackSignature ?? ""
+        let matchesTrack = (!currentSig.isEmpty && latestSig == currentSig) || latestURL == trimmed
+        let serverAlreadyApplied = lastServerVisionURL == trimmed || (!latestSig.isEmpty && lastServerVisionTrackSig == latestSig)
+        if matchesTrack && !serverAlreadyApplied {
             self.ambientRGB = colors
         }
     }
 
-    private func scheduleAIArtworkPaletteRefresh(artworkURL: String, trackId: Int?) {
+    private func scheduleAIArtworkPaletteRefresh(artworkURL: String, trackId: Int?, trackSignature: String = "") {
         paletteTask?.cancel()
         lastRequestedPaletteURL = artworkURL
+        if !trackSignature.isEmpty {
+            lastRequestedPaletteTrackSig = trackSignature
+        }
 
         guard !artworkURL.isEmpty else {
             lastServerVisionURL = nil
+            lastServerVisionTrackSig = nil
             ambientRGB = Self.defaultAmbientRGB
             return
         }
@@ -728,7 +1891,7 @@ public final class AMRSessionStore {
             guard let self else { return }
 
             // 1. Primary AI Vision Saliency via Mac Apple Neural Engine (`get_artwork_palette`)
-            if !self.isDemoMode, let transport = self.activeTransport {
+            if !self.isDemoMode, self.isAICuratorEnabled, let transport = self.activeTransport {
                 var params: [String: AnyCodable] = ["url": .string(artworkURL)]
                 if let trackId, trackId > 0 {
                     params["track_id"] = .int(trackId)
@@ -737,9 +1900,14 @@ public final class AMRSessionStore {
                    !Task.isCancelled,
                    let palette = try? env.decode(ArtworkPalette.self),
                    !palette.ambientRGB.isEmpty {
-                    let currentURL = self.playerStatus.track?.artworkUrl.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    if currentURL == artworkURL {
-                        self.lastServerVisionURL = artworkURL
+                    let currentURL = self.playerStatus.track?.resolvedArtworkPath ?? ""
+                    let currentSig = self.playerStatus.track?.canonicalTrackSignature ?? ""
+                    let stillSameTrack = (!trackSignature.isEmpty && currentSig == trackSignature) || currentURL == artworkURL
+                    if stillSameTrack {
+                        self.lastServerVisionURL = currentURL.isEmpty ? artworkURL : currentURL
+                        if !currentSig.isEmpty {
+                            self.lastServerVisionTrackSig = currentSig
+                        }
                         self.ambientRGB = palette.ambientRGB
                     }
                     return
@@ -754,8 +1922,12 @@ public final class AMRSessionStore {
                !Task.isCancelled {
                 let aiColors = await AIArtworkPaletteExtractor.shared.extractAmbientRGB(from: data, cacheKey: artworkURL)
                 if !Task.isCancelled && !aiColors.isEmpty {
-                    let currentURL = self.playerStatus.track?.artworkUrl.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    if currentURL == artworkURL && self.lastServerVisionURL != artworkURL {
+                    let currentURL = self.playerStatus.track?.resolvedArtworkPath ?? ""
+                    let currentSig = self.playerStatus.track?.canonicalTrackSignature ?? ""
+                    let stillSameTrack = (!trackSignature.isEmpty && currentSig == trackSignature) || currentURL == artworkURL
+                    let serverAlreadyApplied = self.lastServerVisionURL == artworkURL
+                        || (!currentSig.isEmpty && self.lastServerVisionTrackSig == currentSig)
+                    if stillSameTrack && !serverAlreadyApplied {
                         self.ambientRGB = aiColors
                     }
                 }
@@ -778,6 +1950,7 @@ public final class AMRSessionStore {
             activeRTAConsumers.remove(id)
         }
         reevaluateRTAPolling()
+        reevaluateForegroundSpectralPolling()
     }
 
     private func reevaluateRTAPolling() {
@@ -789,87 +1962,351 @@ public final class AMRSessionStore {
             isConnectedOrDemo = false
         }
 
-        let shouldPoll = !activeRTAConsumers.isEmpty && isConnectedOrDemo && playerStatus.isPlaying
+        let shouldPoll = isSceneForeground && !activeRTAConsumers.isEmpty && isConnectedOrDemo && playerStatus.isPlaying
         if !shouldPoll {
+            rtaPollingToken = UUID()
             rtaPollingTask?.cancel()
             rtaPollingTask = nil
             return
         }
 
         guard rtaPollingTask == nil else { return }
+        let currentToken = UUID()
+        rtaPollingToken = currentToken
         rtaPollingTask = Task { [weak self] in
             var tick = 0
+            var seenResetCounter = self?.rtaSpectralResetCounter ?? 0
             while !Task.isCancelled {
                 guard let self,
+                      self.rtaPollingToken == currentToken,
+                      self.isSceneForeground,
                       !self.activeRTAConsumers.isEmpty,
                       self.playerStatus.isPlaying,
                       let transport = self.activeTransport else {
                     break
                 }
-                if let env = try? await transport.request(action: "get_spectral_rta", params: [:], timeout: .seconds(2)),
-                   !Task.isCancelled,
-                   let bands = Self.decodeRTABands(from: env.dataJSON),
-                   !bands.isEmpty,
-                   self.rtaLevels != bands {
-                    self.rtaLevels = bands
+                if self.rtaSpectralResetCounter != seenResetCounter {
+                    seenResetCounter = self.rtaSpectralResetCounter
+                    tick = 0
+                }
+                if let env = try? await transport.request(action: "get_spectral_rta", params: [:], timeout: .milliseconds(1200)),
+                   !Task.isCancelled {
+                    let parsed = Self.parseRTAPacketOffMain(from: env.dataJSON)
+                    if let bands = parsed.bands, !bands.isEmpty, self.rtaLevels != bands {
+                        self.rtaLevels = bands
+                    }
+                    self.applyCompactRTATelemetry(parsed.telemetry)
                 }
 
-                let currentSpec = self.playerStatus.spectralAnalysis
+                let currentSpec = self.liveSpectralAnalysis ?? self.playerStatus.spectralAnalysis
                 let needsFastAnalysis = currentSpec == nil
                     || currentSpec?.verdict == "analyzing"
                     || currentSpec?.ttDrScore == nil
                 let shouldFetchAnalysis = (tick == 0)
-                    || (needsFastAnalysis && tick % 3 == 0)
-                    || (tick % 12 == 0)
+                    || (needsFastAnalysis && tick % 5 == 0)
+                    || (tick % 20 == 0)
                 if shouldFetchAnalysis,
                    let specEnv = try? await transport.request(action: "get_spectral_analysis", params: [:], timeout: .seconds(3)),
                    !Task.isCancelled,
-                   let decodedSpec = try? specEnv.decode(SpectralAnalysisInfo.self),
-                   self.playerStatus.spectralAnalysis != decodedSpec {
-                    self.playerStatus.spectralAnalysis = decodedSpec
+                   let decodedSpec = try? specEnv.decode(SpectralAnalysisInfo.self) {
+                    self.applySpectralAnalysisUpdate(decodedSpec)
                 }
 
                 tick &+= 1
-                try? await Task.sleep(for: .milliseconds(88))
+                try? await Task.sleep(for: .milliseconds(72))
             }
-            self?.rtaPollingTask = nil
+            if let self, self.rtaPollingToken == currentToken {
+                self.rtaPollingTask = nil
+            }
         }
     }
 
-    private static func decodeRTABands(from data: Data) -> [Double]? {
-        if let direct = try? JSONDecoder().decode([Double].self, from: data) {
-            return direct
+    /// Lightweight foreground spectral verdict / DR poller matching PWA `11-spectral-polling-devices-and-auth.js`.
+    /// Populates the Now Playing DR badge and quality verification color without requiring Signal Path to be open.
+    private func reevaluateForegroundSpectralPolling() {
+        foregroundSpectralPollTask?.cancel()
+        foregroundSpectralPollTask = nil
+
+        let isConnectedOrDemo: Bool
+        switch connectionState {
+        case .connected, .demo:
+            isConnectedOrDemo = true
+        default:
+            isConnectedOrDemo = false
         }
-        if let obj = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] {
-            for key in ["bands", "levels", "magnitudes", "rta"] {
-                if let numbers = obj[key] as? [NSNumber] {
-                    return numbers.map(\.doubleValue)
+        guard isSceneForeground,
+              isConnectedOrDemo,
+              playerStatus.isPlaying,
+              activeRTAConsumers.isEmpty,
+              !isDemoMode else {
+            return
+        }
+
+        let currentSpec = liveSpectralAnalysis ?? playerStatus.spectralAnalysis
+        let needsVerdict = (currentSpec?.isEnabled != false)
+            && (currentSpec == nil || currentSpec?.verdict == "analyzing" || currentSpec?.ttDrScore == nil)
+        let needsSoundCheckGain = (playerStatus.ampSoundCheckEnabled == true && playerStatus.ampSoundCheckGainDb == nil)
+        guard needsVerdict || needsSoundCheckGain else { return }
+
+        foregroundSpectralPollTask = Task { [weak self] in
+            for tick in 0..<24 {
+                guard !Task.isCancelled, let self else { return }
+                guard self.isSceneForeground,
+                      self.playerStatus.isPlaying,
+                      self.activeRTAConsumers.isEmpty,
+                      let transport = self.activeTransport else {
+                    return
+                }
+                if tick > 0 {
+                    try? await Task.sleep(for: .milliseconds(450))
+                    guard !Task.isCancelled else { return }
+                }
+                if let specEnv = try? await transport.request(action: "get_spectral_analysis", params: [:], timeout: .seconds(2)),
+                   !Task.isCancelled,
+                   let decoded = try? specEnv.decode(SpectralAnalysisInfo.self) {
+                    self.applySpectralAnalysisUpdate(decoded)
+                    let doneVerdict = !decoded.isEnabled || (decoded.verdict != "analyzing" && decoded.ttDrScore != nil)
+                    let doneSoundCheck = !(self.playerStatus.ampSoundCheckEnabled == true && self.playerStatus.ampSoundCheckGainDb == nil)
+                    if doneVerdict && doneSoundCheck {
+                        return
+                    }
                 }
             }
         }
-        return nil
+    }
+
+    private func applyFullAudioDevicesSnapshot(_ devices: AudioDevicesResponse) {
+        let prevDevice = self.audioDevices?.currentDevice ?? self.audioDevices?.devices.first(where: \.isDefault)
+        let nextDevice = devices.currentDevice ?? devices.devices.first(where: \.isDefault)
+        let wasDlna = (prevDevice?.isDLNA == true) || (playerStatus.isDlnaActive == true)
+        let isNowDlna = nextDevice?.isDLNA == true
+
+        self.audioDevices = devices
+        if wasDlna != isNowDlna || nextDevice?.uid != prevDevice?.uid || isNowDlna {
+            syncDSPStateForNetworkTransition(wasDlnaActive: wasDlna, isNowDlnaActive: isNowDlna, targetDevice: nextDevice)
+        }
+        if nextDevice?.uid != prevDevice?.uid {
+            Task { [weak self] in
+                await self?.loadSignalPathTopology(force: true)
+            }
+        }
+    }
+
+    private func syncDSPStateForNetworkTransition(
+        wasDlnaActive: Bool,
+        isNowDlnaActive: Bool,
+        targetDevice: AudioOutputDevice? = nil
+    ) {
+        if !isNowDlnaActive {
+            playerStatus.isUpnpNativeDsd = false
+        }
+        guard var dsp = dspSettings else { return }
+        dsp.isDlnaActive = isNowDlnaActive
+        if isNowDlnaActive, let dev = targetDevice {
+            dsp.isUpnpNativeDsd = dev.isTrueNativeDSD
+            dsp.isSdmLink = dev.isSDMLink
+        } else if !isNowDlnaActive {
+            dsp.isUpnpNativeDsd = false
+            dsp.isSdmLink = false
+        }
+        if wasDlnaActive && !isNowDlnaActive {
+            let activeMode = dsp.configuredMode.isEmpty ? dsp.mode : dsp.configuredMode
+            let activeDsdRate = dsp.dsdRate
+            if activeMode == "sdm_dop" && activeDsdRate >= 512 {
+                dsp.mode = "passthrough"
+                dsp.configuredMode = "passthrough"
+                dsp.activePresetId = "builtin_passthrough"
+                dsp.configuredPresetId = "builtin_passthrough"
+                dsp.isRunning = false
+                dsp.outputSampleRate = 0
+                dsp.dopCarrierRate = 0
+                playerStatus.dspMode = "passthrough"
+                playerStatus.dspConfiguredMode = "passthrough"
+                playerStatus.dspBadge = nil
+                playerStatus.dspOutputSampleRate = nil
+            }
+        }
+        dspSettings = dsp
+    }
+
+    private struct CompactRTATelemetry: Sendable {
+        var momentaryLufs: Double?
+        var shortTermLufs: Double?
+        var integratedLufs: Double?
+        var truePeakDbtp: Double?
+        var ispClipCount: Int?
+        var phaseCorrelation: Double?
+        var stereoWidthPercent: Double?
+        var channelBalanceDb: Double?
+        var ttDrScore: Int?
+    }
+
+    nonisolated private static func quantizeRTABands(_ raw: [Double]) -> [Double] {
+        raw.map { (($0 * 1000.0).rounded()) / 1000.0 }
+    }
+
+    nonisolated private static func roundStep(_ value: Double?, step: Double) -> Double? {
+        guard let value, value.isFinite else { return nil }
+        return (value / step).rounded() * step
+    }
+
+    nonisolated private static func quantizeSpectral(_ info: SpectralAnalysisInfo) -> SpectralAnalysisInfo {
+        var q = info
+        q.analyzedFramesCount = 0
+        q.rtaBands = quantizeRTABands(info.rtaBands)
+        q.cutoffFrequencyHz = (info.cutoffFrequencyHz / 10.0).rounded() * 10.0
+        q.ultrasonicEnergyDb = (info.ultrasonicEnergyDb * 10.0).rounded() / 10.0
+        q.highBandEnergyDb = (info.highBandEnergyDb * 10.0).rounded() / 10.0
+        q.dynamicRangeCrestDb = (info.dynamicRangeCrestDb * 10.0).rounded() / 10.0
+        q.momentaryLufs = roundStep(info.momentaryLufs, step: 0.1)
+        q.shortTermLufs = roundStep(info.shortTermLufs, step: 0.1)
+        q.integratedLufs = roundStep(info.integratedLufs, step: 0.1)
+        q.loudnessRangeLu = roundStep(info.loudnessRangeLu, step: 0.1)
+        q.truePeakDbtp = roundStep(info.truePeakDbtp, step: 0.1)
+        q.phaseCorrelation = ((info.phaseCorrelation * 100.0).rounded()) / 100.0
+        q.stereoWidthPercent = info.stereoWidthPercent.rounded()
+        q.channelBalanceDb = ((info.channelBalanceDb * 10.0).rounded()) / 10.0
+        return q
+    }
+
+    nonisolated private static func hasStaticSpectralChange(_ lhs: SpectralAnalysisInfo?, _ rhs: SpectralAnalysisInfo?) -> Bool {
+        guard let lhs, let rhs else { return (lhs == nil) != (rhs == nil) }
+        return lhs.isEnabled != rhs.isEnabled
+            || lhs.verdict != rhs.verdict
+            || lhs.verdictTitle != rhs.verdictTitle
+            || lhs.verdictDescription != rhs.verdictDescription
+            || lhs.isAuthentic != rhs.isAuthentic
+            || lhs.sampleRate != rhs.sampleRate
+            || lhs.effectiveBitDepth != rhs.effectiveBitDepth
+            || lhs.isZeroPadded != rhs.isZeroPadded
+            || lhs.ttDrScore != rhs.ttDrScore
+            || abs(lhs.cutoffFrequencyHz - rhs.cutoffFrequencyHz) >= 20.0
+            || abs(lhs.ultrasonicEnergyDb - rhs.ultrasonicEnergyDb) >= 0.2
+    }
+
+    private func applySpectralAnalysisUpdate(_ incoming: SpectralAnalysisInfo) {
+        let quantized = Self.quantizeSpectral(incoming)
+        if liveSpectralAnalysis != quantized {
+            liveSpectralAnalysis = quantized
+        }
+        if Self.hasStaticSpectralChange(playerStatus.spectralAnalysis, quantized) {
+            playerStatus.spectralAnalysis = quantized
+        }
+    }
+
+    nonisolated private static func parseRTAPacketOffMain(from data: Data) -> (bands: [Double]?, telemetry: CompactRTATelemetry?) {
+        if let direct = try? JSONDecoder().decode([Double].self, from: data) {
+            return (quantizeRTABands(direct), nil)
+        }
+        guard let obj = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any] else {
+            return (nil, nil)
+        }
+        var parsedBands: [Double]?
+        for key in ["rta_bands", "bands", "levels", "magnitudes", "rta"] {
+            if let numbers = obj[key] as? [NSNumber] {
+                parsedBands = quantizeRTABands(numbers.map(\.doubleValue))
+                break
+            }
+        }
+        let tel = CompactRTATelemetry(
+            momentaryLufs: (obj["momentary_lufs"] as? NSNumber)?.doubleValue,
+            shortTermLufs: (obj["short_term_lufs"] as? NSNumber)?.doubleValue,
+            integratedLufs: (obj["integrated_lufs"] as? NSNumber)?.doubleValue,
+            truePeakDbtp: (obj["true_peak_dbtp"] as? NSNumber)?.doubleValue,
+            ispClipCount: (obj["isp_clip_count"] as? NSNumber)?.intValue,
+            phaseCorrelation: (obj["phase_correlation"] as? NSNumber)?.doubleValue,
+            stereoWidthPercent: (obj["stereo_width_percent"] as? NSNumber)?.doubleValue,
+            channelBalanceDb: (obj["channel_balance_db"] as? NSNumber)?.doubleValue,
+            ttDrScore: (obj["tt_dr_score"] as? NSNumber)?.intValue
+        )
+        return (parsedBands, tel)
+    }
+
+    private func applyCompactRTATelemetry(_ tel: CompactRTATelemetry?) {
+        guard let tel, var spec = liveSpectralAnalysis ?? playerStatus.spectralAnalysis else {
+            return
+        }
+        if let v = tel.momentaryLufs { spec.momentaryLufs = v }
+        if let v = tel.shortTermLufs { spec.shortTermLufs = v }
+        if let v = tel.integratedLufs { spec.integratedLufs = v }
+        if let v = tel.truePeakDbtp { spec.truePeakDbtp = v }
+        if let v = tel.ispClipCount { spec.ispClipCount = v }
+        if let v = tel.phaseCorrelation { spec.phaseCorrelation = v }
+        if let v = tel.stereoWidthPercent { spec.stereoWidthPercent = v }
+        if let v = tel.channelBalanceDb { spec.channelBalanceDb = v }
+        if let v = tel.ttDrScore { spec.ttDrScore = v }
+        applySpectralAnalysisUpdate(spec)
     }
 
     private func startHydrationTask() {
         hydrationTask?.cancel()
         let hostId = activeHostProfile?.id
         let hasInMemoryCatalog = !playlists.isEmpty || !albums.isEmpty || !songs.isEmpty
-        let recentlyHydratedSameHost: Bool = {
-            guard let hostId,
-                  hostId == lastFullHydrationHostId,
-                  let lastAt = lastFullHydrationAt else {
+        let isSameHostWithCatalog = (hostId != nil && hostId == lastFullHydrationHostId && hasInMemoryCatalog)
+        let isCatalogFresh: Bool = {
+            guard isSameHostWithCatalog, let lastAt = lastFullHydrationAt else {
                 return false
             }
-            return Date().timeIntervalSince(lastAt) < 300 && hasInMemoryCatalog
+            return Date().timeIntervalSince(lastAt) < 3600
         }()
 
         hydrationTask = Task { [weak self] in
-            await self?.hydrateCatalogAndTelemetry(forceFullCatalog: !recentlyHydratedSameHost)
+            await self?.hydrateCatalogAndTelemetry(
+                forceFullCatalog: !isCatalogFresh,
+                lightweightReconnect: isCatalogFresh
+            )
         }
     }
 
-    public func hydrateCatalogAndTelemetry(forceFullCatalog: Bool = true) async {
+    public func hydrateCatalogAndTelemetry(
+        forceFullCatalog: Bool = true,
+        lightweightReconnect: Bool = false
+    ) async {
         guard let transport = activeTransport else { return }
+        let expectedHostId = activeHostProfile?.id
+
+        // Fast-path for sleep/wake & Wi-Fi reconnects on an already-hydrated host:
+        // `AMRMac` `register_device` already pushes `player_state_changed`, `dsp_settings`,
+        // `ai_curator_settings`, `tv_library_config`, and `queue`, so only refresh volatile state!
+        if lightweightReconnect && !forceFullCatalog {
+            let needsPostUpdateInfo = isServerRestartingForUpdate
+            async let statusEnv = try? transport.request(action: "get_status")
+            async let wledEnv = try? transport.request(action: "get_wled_settings")
+            async let devicesEnv = try? transport.request(action: "get_audio_devices")
+            async let swUpdateEnv = try? transport.request(action: "get_software_update_status")
+            async let infoEnv: AMRRPCEnvelope? = needsPostUpdateInfo
+                ? (try? await transport.request(action: "get_info"))
+                : nil
+
+            let resolvedStatus = await statusEnv
+            let resolvedWled = await wledEnv
+            let resolvedDevices = await devicesEnv
+            let resolvedInfo = await infoEnv
+            let resolvedSw = await swUpdateEnv
+            guard !Task.isCancelled, self.activeTransport === transport, self.activeHostProfile?.id == expectedHostId else { return }
+
+            if let s = try? resolvedStatus?.decode(PlayerStatus.self) {
+                applyPlayerStatus(s, trackChanged: false)
+            }
+            hasReceivedInitialPlayerStatus = true
+            if pendingForegroundLandingCheck {
+                pendingForegroundLandingCheck = false
+                foregroundLandingCheckToken &+= 1
+            }
+            if let wl = try? resolvedWled?.decode(WLEDSettings.self), self.wledSettings != wl {
+                self.wledSettings = wl
+            }
+            if let dev = try? resolvedDevices?.decode(AudioDevicesResponse.self) {
+                self.applyFullAudioDevicesSnapshot(dev)
+            }
+            if let inf = try? resolvedInfo?.decode(ServerInfoResponse.self) {
+                applyHydratedServerInfo(inf)
+            }
+            if let sw = try? resolvedSw?.decode(ServerSoftwareUpdateStatus.self) {
+                applySoftwareUpdateStatus(sw, isManualCheck: false, isLivePush: false)
+            }
+            return
+        }
 
         async let statusEnv = try? transport.request(action: "get_status")
         async let queueEnv = try? transport.request(action: "get_queue")
@@ -885,55 +2322,84 @@ public final class AMRSessionStore {
         async let syncEnv = try? transport.request(action: "get_cloud_sync_status")
         async let tvConfigEnv = try? transport.request(action: "get_tv_library_config")
         async let infoEnv = try? transport.request(action: "get_info")
+        async let swUpdateEnv = try? transport.request(action: "get_software_update_status")
         async let dlnaEnv = try? transport.request(action: "get_dlna_discovery_status")
         async let dmrEnv = try? transport.request(action: "get_local_dmr_status")
 
-        if let s = try? await statusEnv?.decode(PlayerStatus.self) {
+        let resolvedStatus = await statusEnv
+        let resolvedQueue = await queueEnv
+        let resolvedDsp = await dspEnv
+        let resolvedDevices = await devicesEnv
+        let resolvedRoom = await roomEnv
+        let resolvedDrc = await drcEnv
+        let resolvedMastering = await masteringEnv
+        let resolvedWled = await wledEnv
+        let resolvedAi = await aiEnv
+        let resolvedAccount = await accountEnv
+        let resolvedUserToken = await userTokenEnv
+        let resolvedSync = await syncEnv
+        let resolvedTvConfig = await tvConfigEnv
+        let resolvedInfo = await infoEnv
+        let resolvedSwUpdate = await swUpdateEnv
+        let resolvedDlna = await dlnaEnv
+        let resolvedDmr = await dmrEnv
+        guard !Task.isCancelled, self.activeTransport === transport, self.activeHostProfile?.id == expectedHostId else { return }
+
+        if let s = try? resolvedStatus?.decode(PlayerStatus.self) {
             applyPlayerStatus(s, trackChanged: false)
         }
-        if let q = try? await queueEnv?.decode(PlaybackQueueInfo.self) {
+        hasReceivedInitialPlayerStatus = true
+        if pendingForegroundLandingCheck {
+            pendingForegroundLandingCheck = false
+            foregroundLandingCheckToken &+= 1
+        }
+        if let q = try? resolvedQueue?.decode(PlaybackQueueInfo.self) {
             self.queue = q
         }
-        if let dsp = try? await dspEnv?.decode(DSPSettingsState.self) {
+        if let dsp = try? resolvedDsp?.decode(DSPSettingsState.self) {
             self.dspSettings = dsp
         }
-        if let dev = try? await devicesEnv?.decode(AudioDevicesResponse.self) {
-            self.audioDevices = dev
+        if let dev = try? resolvedDevices?.decode(AudioDevicesResponse.self) {
+            self.applyFullAudioDevicesSnapshot(dev)
         }
-        if let rm = try? await roomEnv?.decode(RoomAcousticState.self) {
+        if let rm = try? resolvedRoom?.decode(RoomAcousticState.self) {
             self.roomAcousticState = rm
         }
-        if let drc = try? await drcEnv?.decode(LateNightDRCState.self) {
+        if let drc = try? resolvedDrc?.decode(LateNightDRCState.self) {
             self.lateNightDRC = drc
         }
-        if let mas = try? await masteringEnv?.decode(MasteringRestorationState.self) {
+        if let mas = try? resolvedMastering?.decode(MasteringRestorationState.self) {
             self.masteringRestoration = mas
         }
-        if let wl = try? await wledEnv?.decode(WLEDSettings.self) {
+        if let wl = try? resolvedWled?.decode(WLEDSettings.self) {
             self.wledSettings = wl
         }
-        if let ai = try? await aiEnv?.decode(AICuratorSettings.self) {
+        if let ai = try? resolvedAi?.decode(AICuratorSettings.self) {
             self.aiCuratorSettings = ai
         }
-        if let acc = try? await accountEnv?.decode(AccountHealthStatus.self) {
+        if let acc = try? resolvedAccount?.decode(AccountHealthStatus.self) {
             self.accountStatus = acc
         }
-        if let ut = try? await userTokenEnv?.decode(UserTokenStatus.self) {
+        if let ut = try? resolvedUserToken?.decode(UserTokenStatus.self) {
             self.userTokenStatus = ut
         }
-        if let sy = try? await syncEnv?.decode(CloudSyncStatus.self) {
+        if let sy = try? resolvedSync?.decode(CloudSyncStatus.self) {
             self.cloudSyncStatus = sy
         }
-        if let tv = try? await tvConfigEnv?.decode(TVLibraryConfiguration.self) {
+        if let tv = try? resolvedTvConfig?.decode(TVLibraryConfiguration.self) {
             self.tvLibraryConfig = tv
         }
-        if let inf = try? await infoEnv?.decode(ServerInfoResponse.self) {
-            self.serverInfo = inf
+        if let inf = try? resolvedInfo?.decode(ServerInfoResponse.self) {
+            applyHydratedServerInfo(inf)
         }
-        if let dlna = try? await dlnaEnv?.decode(DLNADiscoveryStatus.self) {
+        if let sw = try? resolvedSwUpdate?.decode(ServerSoftwareUpdateStatus.self) {
+            applySoftwareUpdateStatus(sw, isManualCheck: false, isLivePush: false)
+        }
+        hasCompletedInitialSoftwareUpdateHydration = true
+        if let dlna = try? resolvedDlna?.decode(DLNADiscoveryStatus.self) {
             self.dlnaDiscoveryStatus = dlna
         }
-        if let dmr = try? await dmrEnv?.decode(LocalDMRStatus.self) {
+        if let dmr = try? resolvedDmr?.decode(LocalDMRStatus.self) {
             self.localDMRStatus = dmr
         }
 
@@ -947,40 +2413,60 @@ public final class AMRSessionStore {
         async let stationsEnv = try? transport.request(action: "get_stations")
         async let exploreEnv = try? transport.request(action: "get_explore")
 
-        if let pl = try? await playlistsEnv?.decode(PlaylistsResponse.self) {
+        let decodedPlaylists = try? await playlistsEnv?.decodeOffMainThread(PlaylistsResponse.self)
+        let decodedArtists = try? await artistsEnv?.decodeOffMainThread(ArtistsResponse.self)
+        let decodedAlbums = try? await albumsEnv?.decodeOffMainThread(AlbumsResponse.self)
+        let decodedSongs = try? await songsEnv?.decodeOffMainThread(SongsResponse.self)
+        let decodedRecent = try? await recentEnv?.decodeOffMainThread(LibraryRecentResponse.self)
+        let decodedStations = try? await stationsEnv?.decodeOffMainThread(StationsResponse.self)
+        let decodedExplore = try? await exploreEnv?.decodeOffMainThread(ExploreFeedResponse.self)
+        guard !Task.isCancelled, self.activeTransport === transport, self.activeHostProfile?.id == expectedHostId else { return }
+
+        var anyCatalogSectionDecoded = false
+        if let pl = decodedPlaylists {
             self.playlists = pl.playlists
+            anyCatalogSectionDecoded = true
         }
-        if let ar = try? await artistsEnv?.decode(ArtistsResponse.self) {
+        if let ar = decodedArtists {
             self.artists = ar.artists
+            anyCatalogSectionDecoded = true
         }
-        if let al = try? await albumsEnv?.decode(AlbumsResponse.self) {
+        if let al = decodedAlbums {
             self.albums = al.albums
+            anyCatalogSectionDecoded = true
         }
-        if let sg = try? await songsEnv?.decode(SongsResponse.self) {
+        if let sg = decodedSongs {
             self.songs = sg.songs
+            anyCatalogSectionDecoded = true
         }
-        if let rc = try? await recentEnv?.decode(LibraryRecentResponse.self) {
+        if let rc = decodedRecent {
             self.recentTracks = rc.songs
             self.recentAlbums = rc.albums
+            anyCatalogSectionDecoded = true
         }
-        if let st = try? await stationsEnv?.decode(StationsResponse.self) {
+        if let st = decodedStations {
             self.stations = st.stations
+            anyCatalogSectionDecoded = true
         }
-        if let ex = try? await exploreEnv?.decode(ExploreFeedResponse.self) {
+        if let ex = decodedExplore {
             self.exploreFeed = ex
+            anyCatalogSectionDecoded = true
         }
 
-        if let hostId = activeHostProfile?.id {
-            lastFullHydrationHostId = hostId
-            lastFullHydrationAt = Date()
+        if anyCatalogSectionDecoded {
+            if let hostId = activeHostProfile?.id {
+                lastFullHydrationHostId = hostId
+                lastFullHydrationAt = Date()
+            }
+            await persistLibrarySnapshotIfConnected()
         }
-        await persistLibrarySnapshotIfConnected()
     }
 
     public func refreshPlaylists(force: Bool = false) async {
         guard let transport = activeTransport else { return }
         let params: [String: AnyCodable] = force ? ["refresh": .bool(true)] : [:]
-        if let pl = try? await transport.request(action: "get_playlists", params: params).decode(PlaylistsResponse.self) {
+        if let env = try? await transport.request(action: "get_playlists", params: params),
+           let pl = try? await env.decodeOffMainThread(PlaylistsResponse.self) {
             self.playlists = pl.playlists
             await persistLibrarySnapshotIfConnected()
         }
@@ -994,10 +2480,10 @@ public final class AMRSessionStore {
         async let songsEnv = try? transport.request(action: "get_songs", params: params)
         async let recentEnv = try? transport.request(action: "get_library_recent", params: params)
 
-        if let ar = try? await artistsEnv?.decode(ArtistsResponse.self) { self.artists = ar.artists }
-        if let al = try? await albumsEnv?.decode(AlbumsResponse.self) { self.albums = al.albums }
-        if let sg = try? await songsEnv?.decode(SongsResponse.self) { self.songs = sg.songs }
-        if let rc = try? await recentEnv?.decode(LibraryRecentResponse.self) {
+        if let ar = try? await artistsEnv?.decodeOffMainThread(ArtistsResponse.self) { self.artists = ar.artists }
+        if let al = try? await albumsEnv?.decodeOffMainThread(AlbumsResponse.self) { self.albums = al.albums }
+        if let sg = try? await songsEnv?.decodeOffMainThread(SongsResponse.self) { self.songs = sg.songs }
+        if let rc = try? await recentEnv?.decodeOffMainThread(LibraryRecentResponse.self) {
             self.recentTracks = rc.songs
             self.recentAlbums = rc.albums
         }
@@ -1033,6 +2519,7 @@ public final class AMRSessionStore {
     private func clearTransientCatalogState() {
         queue = PlaybackQueueInfo()
         playlists = []
+        playlistTracksByKey.removeAll()
         artists = []
         albums = []
         songs = []
@@ -1045,12 +2532,30 @@ public final class AMRSessionStore {
         lateNightDRC = nil
         masteringRestoration = nil
         audioDevices = nil
+        signalPathTopology = SignalPathTopologyConfig()
+        signalPathTopologyLoaded = false
+        stopAfterCurrent = false
+        pendingStopAfterUntil = nil
+        pendingAmpPowerUntil = nil
+        hasReceivedAmpStatusFromServer = false
+        ampManualReconnectTask?.cancel()
+        ampManualReconnectTask = nil
+        ampOfflineGraceTask?.cancel()
+        ampOfflineGraceTask = nil
+        isAmpOfflineBannerVisible = false
+        isAmpManualReconnectPending = false
+        isQueueDragActive = false
+        deferredQueueDuringDrag = nil
         wledSettings = nil
         aiCuratorSettings = nil
         accountStatus = nil
         userTokenStatus = nil
         cloudSyncStatus = nil
         serverInfo = nil
+        softwareUpdateStatus = nil
+        endServerUpdateRestartGraceWindow()
+        lastNotifiedServerUpdateVersion = nil
+        hasCompletedInitialSoftwareUpdateHydration = false
         shareAccessQR = nil
         catalogCharts = []
         isDuckingActive = false
@@ -1058,8 +2563,13 @@ public final class AMRSessionStore {
         dlnaDiscoveryStatus = DLNADiscoveryStatus()
         localDMRStatus = LocalDMRStatus()
         rtaLevels = Array(repeating: 0.05, count: 32)
+        liveSpectralAnalysis = nil
         lastFullHydrationHostId = nil
         lastFullHydrationAt = nil
+        hasReceivedInitialPlayerStatus = false
+        hasUserInitiatedPlaybackInCurrentSession = false
+        clearOptimisticPlaybackLaunch()
+        pendingForegroundLandingCheck = false
         lastRequestedPaletteURL = nil
         lastServerVisionURL = nil
         ambientRGB = Self.defaultAmbientRGB
@@ -1082,23 +2592,84 @@ public final class AMRSessionStore {
     // MARK: - Playback & Remote Control Actions
 
     public func togglePlayPause() async {
-        await sendBestEffort(action: "play_pause")
+        if isDemoMode {
+            await sendTransportMediaFastPath(endpoint: "play_pause")
+            return
+        }
+        if playerStatus.track != nil {
+            let shouldPause = playerStatus.isPlaying
+            if shouldPause {
+                pendingPauseUntil = ContinuousClock.now + .milliseconds(1800)
+                clearOptimisticPlaybackLaunch()
+                playerStatus.isBuffering = false
+                playerStatus.isStagingBuffer = false
+                playerStatus.loadingStage = nil
+            } else {
+                pendingPauseUntil = nil
+            }
+            let livePos = scrubberClock.position()
+            playerStatus.position = livePos
+            playerStatus.playerState = shouldPause ? "paused" : "playing"
+            scrubberClock.synchronize(
+                position: livePos,
+                duration: playerStatus.duration,
+                isPlaying: playerStatus.isPlaying
+            )
+            scheduleTrackBoundaryWatchdogIfNeeded()
+            notifySystemMediaChanged()
+            await sendTransportMediaFastPath(endpoint: shouldPause ? "pause" : "play")
+            return
+        }
+        await sendTransportMediaFastPath(endpoint: "play_pause")
     }
 
     public func play() async {
-        await sendBestEffort(action: "play")
+        pendingPauseUntil = nil
+        if !isDemoMode, playerStatus.track != nil {
+            let livePos = scrubberClock.position()
+            playerStatus.position = livePos
+            playerStatus.playerState = "playing"
+            scrubberClock.synchronize(
+                position: livePos,
+                duration: playerStatus.duration,
+                isPlaying: true
+            )
+            scheduleTrackBoundaryWatchdogIfNeeded()
+            notifySystemMediaChanged()
+        }
+        await sendTransportMediaFastPath(endpoint: "play")
     }
 
     public func pause() async {
-        await sendBestEffort(action: "pause")
+        pendingPauseUntil = ContinuousClock.now + .milliseconds(1800)
+        clearOptimisticPlaybackLaunch()
+        trackBoundaryWatchdogTask?.cancel()
+        trackBoundaryWatchdogTask = nil
+        transientStopRecoveryTask?.cancel()
+        transientStopRecoveryTask = nil
+        if !isDemoMode, playerStatus.track != nil {
+            playerStatus.isBuffering = false
+            playerStatus.isStagingBuffer = false
+            playerStatus.loadingStage = nil
+            let livePos = scrubberClock.position()
+            playerStatus.position = livePos
+            playerStatus.playerState = "paused"
+            scrubberClock.synchronize(
+                position: livePos,
+                duration: playerStatus.duration,
+                isPlaying: false
+            )
+            notifySystemMediaChanged()
+        }
+        await sendTransportMediaFastPath(endpoint: "pause")
     }
 
     public func nextTrack() async {
-        await sendBestEffort(action: "next")
+        await sendTransportMediaFastPath(endpoint: "next")
     }
 
     public func previousTrack() async {
-        await sendBestEffort(action: "previous")
+        await sendTransportMediaFastPath(endpoint: "previous")
     }
 
     public func beginScrub() {
@@ -1109,13 +2680,158 @@ public final class AMRSessionStore {
         scrubberClock.updateScrubbing(to: seconds)
     }
 
+    public func cancelScrub() {
+        scrubberClock.cancelScrubbing()
+    }
+
     public func commitScrub(to seconds: Double) async {
         scrubberClock.commitScrubbing(at: seconds)
+        playerStatus.position = seconds
+        scheduleTrackBoundaryWatchdogIfNeeded()
+        notifySystemMediaChanged()
         await sendBestEffort(action: "seek", params: ["position": .double(seconds)])
     }
 
+    public var isExternalAmpVolumeInteractive: Bool {
+        guard playerStatus.isExternalAmpActive else { return playerStatus.isVolumeControlAvailable }
+        return hasReceivedAmpStatusFromServer && playerStatus.isExternalAmpVolumeInteractive
+    }
+
+    /// True when the currently selected output device uses the `SDM-Link v1` Direct ALSA DMA transport (`UDP-ISO` / `TCP`).
+    public var isActiveOutputSDMLink: Bool {
+        if dspSettings?.isSdmLink == true {
+            return true
+        }
+        guard let dev = audioDevices?.currentDevice, dev.isDLNA else { return false }
+        return dev.isSDMLink
+    }
+
+    /// True when the active output endpoint supports 64-bit network DSP streaming
+    /// (`SDM-Link v1` or `UPnP / DLNA` Native DSD / HQ NOS).
+    public var isNetworkDSPCapableOutput: Bool {
+        if dspSettings?.isNetworkDspCapableTransport == true || playerStatus.isUpnpNativeDsd == true || isActiveOutputSDMLink {
+            return true
+        }
+        guard let dev = audioDevices?.currentDevice, dev.isDLNA else { return false }
+        return dev.isNetworkDSPCapable
+    }
+
+    /// True only when the active network output streams true 1-bit Native DSD (`DSD_U32_BE`/`DSD_U32_LE` or `.dff`/`.dsf`),
+    /// distinguishing Native DSD from `SDM-Link` DoP (`dop_s32_le`) and PCM (`s32_le`).
+    public var isTrueNativeDSDOutput: Bool {
+        let rawWire = [
+            dspSettings?.sdmLinkWireFormat,
+            playerStatus.upnpDsdContainer,
+            dspSettings?.upnpDsdContainer,
+            audioDevices?.currentDevice?.preferredDSDContainer
+        ]
+        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .first { !$0.isEmpty }?
+        .lowercased() ?? ""
+
+        if rawWire == "dop_s32_le" || rawWire == "s32_le" || rawWire == "s24_3le" || rawWire == "s16_le" {
+            return false
+        }
+        if let dsp = dspSettings {
+            return dsp.isTrueNativeDsdTransport || (playerStatus.isUpnpNativeDsd == true)
+        }
+        if let dev = audioDevices?.currentDevice, dev.isDLNA {
+            return dev.isTrueNativeDSD || (playerStatus.isUpnpNativeDsd == true)
+        }
+        return playerStatus.isUpnpNativeDsd == true
+    }
+
+    public var needsHiResBridgeDriver: Bool {
+        if let dsp = dspSettings {
+            return dsp.needsHiResBridgeDriver && !isNetworkDSPCapableOutput
+        }
+        let configured = (playerStatus.dspConfiguredMode ?? playerStatus.dspMode ?? "passthrough").lowercased()
+        let wantsLocalDsp = configured == "sdm_dop" || configured == "hq_nos_pcm"
+        return wantsLocalDsp && !isNetworkDSPCapableOutput && (playerStatus.hiresBridgeInstalled == false)
+    }
+
+    private func updateAmpOfflineBannerState(for status: PlayerStatus) {
+        guard status.isExternalAmpActive, hasReceivedAmpStatusFromServer else {
+            ampOfflineGraceTask?.cancel()
+            ampOfflineGraceTask = nil
+            isAmpOfflineBannerVisible = false
+            return
+        }
+        if status.ampConnected == true {
+            ampOfflineGraceTask?.cancel()
+            ampOfflineGraceTask = nil
+            isAmpOfflineBannerVisible = false
+            isAmpManualReconnectPending = false
+            ampManualReconnectTask?.cancel()
+            ampManualReconnectTask = nil
+            return
+        }
+        let hasImmediateFailure = (status.ampReconnectAttempt ?? 0) >= 1
+            || !(status.ampLastError?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        if hasImmediateFailure {
+            ampOfflineGraceTask?.cancel()
+            ampOfflineGraceTask = nil
+            isAmpOfflineBannerVisible = true
+        } else if !isAmpOfflineBannerVisible && ampOfflineGraceTask == nil {
+            ampOfflineGraceTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(1300))
+                guard !Task.isCancelled, let self else { return }
+                self.ampOfflineGraceTask = nil
+                if self.playerStatus.isExternalAmpActive && self.playerStatus.ampConnected != true {
+                    self.isAmpOfflineBannerVisible = true
+                }
+            }
+        }
+    }
+
+    public func setQueueDragActive(_ active: Bool) {
+        guard isQueueDragActive != active else { return }
+        isQueueDragActive = active
+        if !active, let deferred = deferredQueueDuringDrag {
+            deferredQueueDuringDrag = nil
+            applyQueueSnapshot(deferred)
+        }
+    }
+
+    private func applyQueueSnapshot(_ incoming: PlaybackQueueInfo) {
+        if isQueueDragActive {
+            deferredQueueDuringDrag = incoming
+            return
+        }
+        let now = ContinuousClock.now
+        let hasInFlight = pendingQueueMutations > 0
+            && lastQueueMutationSentAt.map { (now - $0) < .milliseconds(2500) } ?? false
+        if incoming.revision > 0 && queue.revision > 0 {
+            if hasInFlight && incoming.revision <= queue.revision {
+                return
+            }
+            if !hasInFlight && incoming.revision < queue.revision {
+                return
+            }
+        }
+        queue = incoming
+        if let pendingStopUntil = pendingStopAfterUntil, now < pendingStopUntil {
+            queue.stopAfterCurrent = stopAfterCurrent
+        } else {
+            stopAfterCurrent = incoming.stopAfterCurrent
+            playerStatus.stopAfterCurrent = incoming.stopAfterCurrent
+        }
+    }
+
+    public func refreshQueueSnapshot() async {
+        guard let transport = activeTransport else { return }
+        if let env = try? await transport.request(action: "get_queue"),
+           let fresh = try? env.decode(PlaybackQueueInfo.self) {
+            queue = fresh
+            if pendingStopAfterUntil.map({ ContinuousClock.now >= $0 }) ?? true {
+                stopAfterCurrent = fresh.stopAfterCurrent
+                playerStatus.stopAfterCurrent = fresh.stopAfterCurrent
+            }
+        }
+    }
+
     public func setVolume(_ value: Double) async {
-        guard playerStatus.isVolumeControlAvailable else { return }
+        guard isExternalAmpVolumeInteractive else { return }
         volumeThrottleTask?.cancel()
         volumeThrottleTask = nil
         pendingThrottledVolume = nil
@@ -1123,57 +2839,330 @@ public final class AMRSessionStore {
         if clampedInt > 0 {
             preSoftMuteVolume = clampedInt
         }
-        playerStatus.volume = clampedInt
-        playerStatus.ampVolume = clampedInt
-        playerStatus.ampMuted = false
+        if playerStatus.isExternalAmpActive {
+            playerStatus.ampVolume = clampedInt
+            playerStatus.ampMuted = false
+        } else {
+            playerStatus.volume = clampedInt
+        }
         lastVolumeSendAt = ContinuousClock.now
-        await sendBestEffort(action: "set_volume", params: ["volume": .int(clampedInt)])
+        await sendTransportMediaFastPath(
+            endpoint: "set_volume",
+            params: ["volume": .int(clampedInt)]
+        )
     }
 
     /// Live-throttled (`60 ms`) volume sender invoked while dragging sliders, matching PWA behavior.
     public func setVolumeLive(_ value: Double) {
-        guard playerStatus.isVolumeControlAvailable else { return }
+        guard isExternalAmpVolumeInteractive else { return }
         let clampedInt = max(0, min(playerStatus.effectiveMaxVolume, Int(value.rounded())))
         if clampedInt > 0 {
             preSoftMuteVolume = clampedInt
         }
-        playerStatus.volume = clampedInt
-        playerStatus.ampVolume = clampedInt
-        playerStatus.ampMuted = false
+        if playerStatus.isExternalAmpActive {
+            playerStatus.ampVolume = clampedInt
+            playerStatus.ampMuted = false
+        } else {
+            playerStatus.volume = clampedInt
+        }
         pendingThrottledVolume = clampedInt
 
         let now = ContinuousClock.now
         if let lastAt = lastVolumeSendAt, (now - lastAt) < .milliseconds(60) {
             guard volumeThrottleTask == nil else { return }
             volumeThrottleTask = Task { [weak self] in
+                defer { self?.volumeThrottleTask = nil }
                 try? await Task.sleep(for: .milliseconds(60))
                 guard !Task.isCancelled, let self, let target = self.pendingThrottledVolume else { return }
                 self.pendingThrottledVolume = nil
-                self.volumeThrottleTask = nil
                 self.lastVolumeSendAt = ContinuousClock.now
-                await self.sendBestEffort(action: "set_volume", params: ["volume": .int(target)])
+                await self.sendTransportMediaFastPath(
+                    endpoint: "set_volume",
+                    params: ["volume": .int(target)]
+                )
             }
             return
         }
 
+        volumeThrottleTask?.cancel()
+        volumeThrottleTask = nil
         pendingThrottledVolume = nil
         lastVolumeSendAt = now
         Task { [weak self] in
-            await self?.sendBestEffort(action: "set_volume", params: ["volume": .int(clampedInt)])
+            await self?.sendTransportMediaFastPath(
+                endpoint: "set_volume",
+                params: ["volume": .int(clampedInt)]
+            )
         }
     }
 
     public func stepVolume(by delta: Int) async {
-        guard playerStatus.isVolumeControlAvailable else { return }
-        let next = max(0, min(playerStatus.effectiveMaxVolume, playerStatus.effectiveVolume + delta))
-        await setVolume(Double(next))
+        guard isExternalAmpVolumeInteractive else { return }
+        let clampedDelta = max(-10, min(10, delta))
+        guard clampedDelta != 0 else { return }
+        let next = max(0, min(playerStatus.effectiveMaxVolume, playerStatus.effectiveVolume + clampedDelta))
+        if next > 0 {
+            preSoftMuteVolume = next
+        }
+        if playerStatus.isExternalAmpActive {
+            playerStatus.ampVolume = next
+            if clampedDelta > 0 { playerStatus.ampMuted = false }
+        } else {
+            playerStatus.volume = next
+        }
+        lastVolumeSendAt = ContinuousClock.now
+        guard let transport = activeTransport else { return }
+        do {
+            let env = try await transport.request(
+                action: "step_volume",
+                params: ["delta": .int(clampedDelta)],
+                timeout: .seconds(5)
+            )
+            struct StepVolumeAck: Decodable {
+                let volume: Int?
+                let ampVolume: Int?
+                let ampMuted: Bool?
+                enum CodingKeys: String, CodingKey {
+                    case volume
+                    case ampVolume = "amp_volume"
+                    case ampMuted = "amp_muted"
+                }
+            }
+            if let ack = try? env.decode(StepVolumeAck.self) {
+                if let ampVol = ack.ampVolume, playerStatus.isExternalAmpActive {
+                    playerStatus.ampVolume = ampVol
+                } else if let vol = ack.volume {
+                    if playerStatus.isExternalAmpActive {
+                        playerStatus.ampVolume = vol
+                    } else {
+                        playerStatus.volume = vol
+                    }
+                }
+                if let muted = ack.ampMuted {
+                    playerStatus.ampMuted = muted
+                }
+            }
+        } catch {
+            // Backward compatibility with AMRMac servers prior to `step_volume`
+            await setVolume(Double(next))
+        }
+    }
+
+    public func toggleAmpPower(on explicitOn: Bool? = nil) async {
+        guard playerStatus.isExternalAmpActive else { return }
+        guard deviceAuth?.allowLibraryModification ?? true else {
+            bannerError = AMRLocalization.string(
+                "amp.power_denied",
+                en: "Amplifier power control is disabled for this device in Mac settings.",
+                ru: "Управление питанием усилителя отключено для этого устройства в настройках Mac."
+            )
+            return
+        }
+        let targetOn = explicitOn ?? (playerStatus.ampPoweredOn == false)
+        let cleanBrand = playerStatus.ampBrandName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        playerStatus.ampPoweredOn = targetOn
+        pendingAmpPowerUntil = ContinuousClock.now + .milliseconds(2500)
+        if cleanBrand.isEmpty {
+            toastMessage = targetOn
+                ? AMRLocalization.string("amp.power_on_generic", en: "⚡ Powering on amplifier…", ru: "⚡ Включение усилителя…")
+                : AMRLocalization.string("amp.power_off_generic", en: "⏻ Amplifier switched to Standby", ru: "⏻ Усилитель переведён в режим ожидания")
+        } else {
+            toastMessage = targetOn
+                ? AMRLocalization.format("amp.power_on_toast", en: "⚡ Powering on %@…", ru: "⚡ Включение усилителя %@…", cleanBrand)
+                : AMRLocalization.format("amp.power_off_toast", en: "⏻ %@ switched to Standby", ru: "⏻ Усилитель %@ переведён в режим ожидания", cleanBrand)
+        }
+
+        guard let transport = activeTransport else { return }
+        do {
+            let env = try await transport.request(
+                action: "set_amp_power",
+                params: ["on": .bool(targetOn)],
+                timeout: .seconds(8)
+            )
+            struct AmpPowerAck: Decodable {
+                let ampPoweredOn: Bool?
+                let poweredOn: Bool?
+                let ampVolume: Int?
+                let ampMuted: Bool?
+                enum CodingKeys: String, CodingKey {
+                    case ampPoweredOn = "amp_powered_on"
+                    case poweredOn = "powered_on"
+                    case ampVolume = "amp_volume"
+                    case ampMuted = "amp_muted"
+                }
+            }
+            if let ack = try? env.decode(AmpPowerAck.self) {
+                pendingAmpPowerUntil = nil
+                if let resolvedPower = ack.ampPoweredOn ?? ack.poweredOn {
+                    playerStatus.ampPoweredOn = resolvedPower
+                    if !resolvedPower {
+                        playerStatus.ampWarmingUp = false
+                        playerStatus.ampWarmupRemainingSec = 0
+                    }
+                }
+                if let vol = ack.ampVolume { playerStatus.ampVolume = vol }
+                if let muted = ack.ampMuted { playerStatus.ampMuted = muted }
+            }
+        } catch {
+            pendingAmpPowerUntil = nil
+            bannerError = error.localizedDescription
+        }
+    }
+
+    public func reconnectAmp() async {
+        guard playerStatus.isExternalAmpActive else { return }
+        isAmpManualReconnectPending = true
+        ampManualReconnectTask?.cancel()
+        ampManualReconnectTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1800))
+            guard !Task.isCancelled, let self else { return }
+            self.isAmpManualReconnectPending = false
+        }
+        await sendBestEffort(action: "reconnect_amp")
+    }
+
+    public func toggleStopAfterCurrent(_ explicitEnabled: Bool? = nil) async {
+        let nextEnabled = explicitEnabled ?? !stopAfterCurrent
+        stopAfterCurrent = nextEnabled
+        playerStatus.stopAfterCurrent = nextEnabled
+        queue.stopAfterCurrent = nextEnabled
+        pendingStopAfterUntil = ContinuousClock.now + .milliseconds(1800)
+        toastMessage = nextEnabled
+            ? AMRLocalization.string("queue.stop_after_armed", en: "⏸ Will stop after current track", ru: "⏸ Остановится по окончании трека")
+            : AMRLocalization.string("queue.stop_after_cancelled", en: "▶ Stop after current track cancelled", ru: "▶ Остановка после трека отменена")
+
+        queueMutationSeq += 1
+        let mutId = queueMutationSeq
+        guard let transport = activeTransport else { return }
+        do {
+            let env = try await transport.request(
+                action: "set_stop_after_current",
+                params: [
+                    "enabled": .bool(nextEnabled),
+                    "client_mutation_id": .int(mutId)
+                ],
+                timeout: .seconds(6)
+            )
+            struct StopAfterAck: Decodable {
+                let stopAfterCurrent: Bool?
+                let queueRevision: UInt64?
+                enum CodingKeys: String, CodingKey {
+                    case stopAfterCurrent = "stop_after_current"
+                    case queueRevision = "queue_revision"
+                }
+            }
+            if let ack = try? env.decode(StopAfterAck.self) {
+                if let resolved = ack.stopAfterCurrent {
+                    stopAfterCurrent = resolved
+                    playerStatus.stopAfterCurrent = resolved
+                    queue.stopAfterCurrent = resolved
+                }
+                if let rev = ack.queueRevision, rev > queue.revision {
+                    queue.revision = rev
+                }
+            }
+        } catch {
+            pendingStopAfterUntil = nil
+            stopAfterCurrent = !nextEnabled
+            playerStatus.stopAfterCurrent = stopAfterCurrent
+            queue.stopAfterCurrent = stopAfterCurrent
+            bannerError = error.localizedDescription
+        }
+    }
+
+    public func setStereoMasterEnforcement(_ enabled: Bool) async {
+        guard deviceAuth?.allowDACSelection ?? isDemoMode else {
+            bannerError = AMRLocalization.string(
+                "dac.permission_denied",
+                en: "DAC and audio signal path configuration is disabled for this device in Mac settings.",
+                ru: "Настройка ЦАП и аудиотракта отключена для этого устройства в настройках Mac."
+            )
+            return
+        }
+        playerStatus.isStereoMasterEnforced = enabled
+        guard let transport = activeTransport else { return }
+        do {
+            let env = try await transport.request(
+                action: "set_stereo_master_enforcement",
+                params: ["enabled": .bool(enabled)],
+                timeout: .seconds(6)
+            )
+            struct StereoAck: Decodable {
+                let stereoMasterEnforced: Bool?
+                enum CodingKeys: String, CodingKey {
+                    case stereoMasterEnforced = "stereo_master_enforced"
+                }
+            }
+            if let ack = try? env.decode(StereoAck.self), let applied = ack.stereoMasterEnforced {
+                playerStatus.isStereoMasterEnforced = applied
+            }
+        } catch {
+            bannerError = error.localizedDescription
+        }
+    }
+
+    public func loadSignalPathTopology(force: Bool = false) async {
+        guard force || !signalPathTopologyLoaded else { return }
+        guard let transport = activeTransport else { return }
+        if let env = try? await transport.request(action: "get_signal_path_topology", params: [:], timeout: .seconds(5)),
+           let decoded = try? env.decode(SignalPathTopologyConfig.self) {
+            signalPathTopology = decoded
+            signalPathTopologyLoaded = true
+        }
+    }
+
+    @discardableResult
+    public func saveSignalPathTopology(_ config: SignalPathTopologyConfig) async -> Bool {
+        guard deviceAuth?.allowDACSelection ?? isDemoMode else {
+            bannerError = AMRLocalization.string(
+                "dac.permission_denied",
+                en: "DAC and audio signal path configuration is disabled for this device in Mac settings.",
+                ru: "Настройка ЦАП и аудиотракта отключена для этого устройства в настройках Mac."
+            )
+            return false
+        }
+        guard let transport = activeTransport else { return false }
+        let previousTopology = signalPathTopology
+        let previousLoaded = signalPathTopologyLoaded
+        signalPathTopology = config
+        signalPathTopologyLoaded = true
+        do {
+            let env = try await transport.request(
+                action: "set_signal_path_topology",
+                params: config.toParamsDictionary(),
+                timeout: .seconds(8)
+            )
+            if let updated = try? env.decode(SignalPathTopologyConfig.self) {
+                signalPathTopology = updated
+            }
+            return true
+        } catch {
+            // Roll back optimistic mutation when AMRMac 3.1.0+ enforces Mac-only per-device topology editing
+            signalPathTopology = previousTopology
+            signalPathTopologyLoaded = previousLoaded
+            bannerError = error.localizedDescription
+            return false
+        }
+    }
+
+    public func resetSignalPathTopology() async {
+        _ = await saveSignalPathTopology(SignalPathTopologyConfig())
     }
 
     public func toggleMute() async {
-        guard playerStatus.isVolumeControlAvailable else { return }
+        guard isExternalAmpVolumeInteractive else { return }
         if playerStatus.isExternalAmpActive {
+            guard deviceAuth?.allowLibraryModification ?? true else {
+                bannerError = AMRLocalization.string(
+                    "amp.mute_denied",
+                    en: "Amplifier mute control is disabled for this device in Mac settings.",
+                    ru: "Управление усилителем отключено для этого устройства в настройках Mac."
+                )
+                return
+            }
             let nextMuted = !(playerStatus.ampMuted ?? false)
             playerStatus.ampMuted = nextMuted
+            lastVolumeSendAt = ContinuousClock.now
             await sendBestEffort(action: "toggle_amp_mute", params: ["muted": .bool(nextMuted)])
         } else {
             let current = playerStatus.effectiveVolume
@@ -1247,42 +3236,301 @@ public final class AMRSessionStore {
         }
     }
 
-    public func toggleFavorite() async {
+    public func toggleFavorite(awaitAck: Bool = false) async {
         let nextFav = !(playerStatus.track?.favorited ?? false)
+        let targetId = playerStatus.track?.id ?? ""
+        let targetName = playerStatus.track?.name ?? ""
+        let targetArtist = playerStatus.track?.artist ?? ""
         if var cur = playerStatus.track {
             cur.favorited = nextFav
             playerStatus.track = cur
+            notifySystemMediaChanged()
+        }
+        let matchesTarget: (TrackInfo) -> Bool = { item in
+            (!targetId.isEmpty && item.id == targetId)
+                || (!targetName.isEmpty
+                    && item.name.caseInsensitiveCompare(targetName) == .orderedSame
+                    && item.artist.caseInsensitiveCompare(targetArtist) == .orderedSame)
+        }
+        for idx in songs.indices where matchesTarget(songs[idx]) {
+            songs[idx].favorited = nextFav
+        }
+        for idx in recentTracks.indices where matchesTarget(recentTracks[idx]) {
+            recentTracks[idx].favorited = nextFav
+        }
+        for idx in queue.tracks.indices where matchesTarget(queue.tracks[idx]) {
+            queue.tracks[idx].favorited = nextFav
+        }
+        for idx in queue.upcomingTracks.indices where matchesTarget(queue.upcomingTracks[idx]) {
+            queue.upcomingTracks[idx].favorited = nextFav
         }
         toastMessage = nextFav
             ? AMRLocalization.string("player.fav_added", en: "★ Added to Favorites", ru: "★ Добавлено в избранное")
             : AMRLocalization.string("player.fav_removed", en: "☆ Removed from Favorites", ru: "☆ Удалено из избранного")
-        await sendBestEffort(action: "favorite", params: ["favorited": .bool(nextFav)])
+        if awaitAck, let transport = activeTransport {
+            _ = try? await transport.request(action: "favorite", params: ["favorited": .bool(nextFav)], timeout: .seconds(4))
+        } else {
+            await sendBestEffort(action: "favorite", params: ["favorited": .bool(nextFav)])
+        }
+    }
+
+    public func isCurrentTrack(_ track: TrackInfo) -> Bool {
+        guard let current = playerStatus.track else { return false }
+        return current.matchesTrack(track)
+    }
+
+    public func upcomingQueueIndex(for track: TrackInfo) -> Int? {
+        queue.upcomingTracks.firstIndex { $0.matchesTrack(track) }
+    }
+
+    private func sendOptimisticQueueMutation(
+        action: String,
+        params: [String: AnyCodable],
+        optimisticUpdate: () -> Void
+    ) async {
+        queueMutationSeq += 1
+        let mutId = queueMutationSeq
+        pendingQueueMutations += 1
+        lastQueueMutationSentAt = ContinuousClock.now
+        optimisticUpdate()
+
+        var payload = params
+        payload["client_mutation_id"] = .int(mutId)
+
+        guard let transport = activeTransport else {
+            pendingQueueMutations = max(0, pendingQueueMutations - 1)
+            return
+        }
+        do {
+            let env = try await transport.request(action: action, params: payload, timeout: .seconds(8))
+            struct QueueMutationAck: Decodable {
+                let queueRevision: UInt64?
+                let revision: UInt64?
+                enum CodingKeys: String, CodingKey {
+                    case queueRevision = "queue_revision"
+                    case revision
+                }
+            }
+            if let ack = try? env.decode(QueueMutationAck.self) {
+                let rev = ack.queueRevision ?? ack.revision ?? 0
+                if rev > queue.revision {
+                    queue.revision = rev
+                }
+            }
+            pendingQueueMutations = max(0, pendingQueueMutations - 1)
+        } catch {
+            pendingQueueMutations = max(0, pendingQueueMutations - 1)
+            bannerError = error.localizedDescription
+            await refreshQueueSnapshot()
+        }
     }
 
     public func playNextInQueue(_ track: TrackInfo) async {
-        await sendBestEffort(action: "queue_play_next", params: ["track": Self.trackPayload(track)])
+        if let existingIndex = upcomingQueueIndex(for: track) {
+            if existingIndex > 0 {
+                await moveQueueTrack(from: existingIndex, to: 0)
+            }
+            toastMessage = AMRLocalization.format("queue.playing_next_toast", en: "Playing next: “%@”", ru: "Сыграет следующим: «%@»", track.name)
+            return
+        }
         toastMessage = AMRLocalization.format("queue.playing_next_toast", en: "Playing next: “%@”", ru: "Сыграет следующим: «%@»", track.name)
+        await sendOptimisticQueueMutation(
+            action: "queue_play_next",
+            params: ["track": Self.trackPayload(track)]
+        ) {
+            queue.upcomingTracks.insert(track, at: 0)
+            queue.totalTracks += 1
+        }
     }
 
     public func addTrackToQueue(_ track: TrackInfo) async {
-        await sendBestEffort(action: "queue_add", params: ["track": Self.trackPayload(track)])
         toastMessage = AMRLocalization.format("queue.added_toast", en: "Added “%@” to Queue", ru: "«%@» добавлено в очередь", track.name)
+        await sendOptimisticQueueMutation(
+            action: "queue_add",
+            params: ["track": Self.trackPayload(track)]
+        ) {
+            queue.upcomingTracks.append(track)
+            queue.totalTracks += 1
+        }
+    }
+
+    public func playTracksNext(_ tracks: [TrackInfo], title: String? = nil) async {
+        guard !tracks.isEmpty else { return }
+        let countStr = AMRLocalization.tracksCount(tracks.count)
+        if let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanTitle.isEmpty {
+            toastMessage = AMRLocalization.format(
+                "queue.playing_next_batch",
+                en: "Playing next: %@ (%@)",
+                ru: "Включено далее: %@ (%@)",
+                cleanTitle,
+                countStr
+            )
+        } else {
+            toastMessage = AMRLocalization.format(
+                "queue.playing_next_count_only",
+                en: "Playing next: %@",
+                ru: "Включено далее: %@",
+                countStr
+            )
+        }
+        await sendOptimisticQueueMutation(
+            action: "queue_play_next",
+            params: ["tracks": .array(tracks.map(Self.trackPayload))]
+        ) {
+            queue.upcomingTracks.insert(contentsOf: tracks, at: 0)
+            queue.totalTracks += tracks.count
+        }
+    }
+
+    public func addTracksToQueue(_ tracks: [TrackInfo], title: String? = nil) async {
+        guard !tracks.isEmpty else { return }
+        let countStr = AMRLocalization.tracksCount(tracks.count)
+        if let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanTitle.isEmpty {
+            toastMessage = AMRLocalization.format(
+                "queue.added_batch",
+                en: "Added to Queue: %@ (%@)",
+                ru: "Добавлено в очередь: %@ (%@)",
+                cleanTitle,
+                countStr
+            )
+        } else {
+            toastMessage = AMRLocalization.format(
+                "queue.added_count_only",
+                en: "Added to Queue: %@",
+                ru: "Добавлено в очередь: %@",
+                countStr
+            )
+        }
+        await sendOptimisticQueueMutation(
+            action: "queue_add",
+            params: ["tracks": .array(tracks.map(Self.trackPayload))]
+        ) {
+            queue.upcomingTracks.append(contentsOf: tracks)
+            queue.totalTracks += tracks.count
+        }
+    }
+
+    /// Synchronously mutates `queue.upcomingTracks` AND claims an in-flight mutation revision slot on the exact drop frame
+    /// so `setQueueDragActive(false)` never clobbers the user's drop with a stale `deferredQueueDuringDrag` snapshot.
+    public func commitQueueMoveOptimistically(from sourceIndex: Int, to destinationIndex: Int) {
+        guard queue.upcomingTracks.indices.contains(sourceIndex),
+              queue.upcomingTracks.indices.contains(destinationIndex),
+              sourceIndex != destinationIndex else { return }
+        let moved = queue.upcomingTracks.remove(at: sourceIndex)
+        queue.upcomingTracks.insert(moved, at: destinationIndex)
+
+        queueMutationSeq += 1
+        let mutId = queueMutationSeq
+        pendingQueueMutations += 1
+        lastQueueMutationSentAt = ContinuousClock.now
+        deferredQueueDuringDrag = nil
+
+        Task { [weak self] in
+            guard let self else { return }
+            guard let transport = self.activeTransport else {
+                self.pendingQueueMutations = max(0, self.pendingQueueMutations - 1)
+                return
+            }
+            let payload: [String: AnyCodable] = [
+                "from": .int(sourceIndex),
+                "to": .int(destinationIndex),
+                "client_mutation_id": .int(mutId)
+            ]
+            do {
+                let env = try await transport.request(action: "queue_move", params: payload, timeout: .seconds(8))
+                struct QueueMutationAck: Decodable {
+                    let queueRevision: UInt64?
+                    let revision: UInt64?
+                    enum CodingKeys: String, CodingKey {
+                        case queueRevision = "queue_revision"
+                        case revision
+                    }
+                }
+                if let ack = try? env.decode(QueueMutationAck.self) {
+                    let rev = ack.queueRevision ?? ack.revision ?? 0
+                    if rev > self.queue.revision {
+                        self.queue.revision = rev
+                    }
+                }
+                self.pendingQueueMutations = max(0, self.pendingQueueMutations - 1)
+            } catch {
+                self.pendingQueueMutations = max(0, self.pendingQueueMutations - 1)
+                self.bannerError = error.localizedDescription
+                await self.refreshQueueSnapshot()
+            }
+        }
+    }
+
+    public func moveQueueTrack(from sourceIndex: Int, to destinationIndex: Int) async {
+        guard queue.upcomingTracks.indices.contains(sourceIndex),
+              queue.upcomingTracks.indices.contains(destinationIndex),
+              sourceIndex != destinationIndex else { return }
+        await sendOptimisticQueueMutation(
+            action: "queue_move",
+            params: [
+                "from": .int(sourceIndex),
+                "to": .int(destinationIndex)
+            ]
+        ) {
+            let moved = queue.upcomingTracks.remove(at: sourceIndex)
+            queue.upcomingTracks.insert(moved, at: destinationIndex)
+        }
     }
 
     public func playQueueIndex(_ index: Int) async {
+        let candidate: TrackInfo? = {
+            if queue.upcomingTracks.indices.contains(index) { return queue.upcomingTracks[index] }
+            if queue.tracks.indices.contains(index) { return queue.tracks[index] }
+            return nil
+        }()
+        if let candidate {
+            beginOptimisticPlaybackPending(
+                id: candidate.id,
+                title: candidate.name,
+                subtitle: candidate.artist,
+                album: candidate.album,
+                artworkUrl: candidate.artworkUrl,
+                duration: candidate.duration,
+                isRadio: false
+            )
+        }
         await sendBestEffort(action: "queue_play_index", params: ["index": .int(index)])
     }
 
     public func playHistoryIndex(_ index: Int) async {
+        if queue.historyTracks.indices.contains(index) {
+            let candidate = queue.historyTracks[index]
+            beginOptimisticPlaybackPending(
+                id: candidate.id,
+                title: candidate.name,
+                subtitle: candidate.artist,
+                album: candidate.album,
+                artworkUrl: candidate.artworkUrl,
+                duration: candidate.duration,
+                isRadio: false
+            )
+        }
         await sendBestEffort(action: "play_history_index", params: ["index": .int(index)])
     }
 
     public func removeQueueIndex(_ index: Int) async {
-        await sendBestEffort(action: "queue_remove", params: ["index": .int(index)])
+        guard queue.upcomingTracks.indices.contains(index) else { return }
+        await sendOptimisticQueueMutation(
+            action: "queue_remove",
+            params: ["index": .int(index)]
+        ) {
+            queue.upcomingTracks.remove(at: index)
+            queue.totalTracks = max(0, queue.totalTracks - 1)
+        }
     }
 
     public func clearQueue() async {
-        await sendBestEffort(action: "queue_clear")
+        toastMessage = AMRLocalization.string("queue.cleared", en: "Upcoming queue cleared", ru: "Очередь очищена")
+        await sendOptimisticQueueMutation(action: "queue_clear", params: [:]) {
+            let removed = queue.upcomingTracks.count
+            queue.upcomingTracks.removeAll()
+            queue.totalTracks = max(0, queue.totalTracks - removed)
+        }
     }
 
     public func saveQueueToPlaylist(name: String, tracks: [TrackInfo]) async {
@@ -1326,6 +3574,21 @@ public final class AMRSessionStore {
         if let tracks, !tracks.isEmpty {
             params["tracks"] = .array(tracks.map(Self.trackPayload))
         }
+        let initialTrack: TrackInfo? = {
+            guard let tracks, !tracks.isEmpty else { return nil }
+            if let trackId, let found = tracks.first(where: { $0.id == trackId }) { return found }
+            if let trackIndex, trackIndex > 0, tracks.indices.contains(trackIndex - 1) { return tracks[trackIndex - 1] }
+            return shuffle ? nil : tracks.first
+        }()
+        beginOptimisticPlaybackPending(
+            id: initialTrack?.id ?? playlist.id ?? playlist.name,
+            title: initialTrack?.name ?? playlist.name,
+            subtitle: initialTrack?.artist ?? playlist.curatorName ?? "",
+            album: initialTrack?.album ?? playlist.name,
+            artworkUrl: initialTrack?.artworkUrl ?? playlist.artworkUrl ?? "",
+            duration: initialTrack?.duration ?? 0,
+            isRadio: false
+        )
         await sendBestEffort(action: "play_playlist", params: params)
     }
 
@@ -1354,10 +3617,34 @@ public final class AMRSessionStore {
         if let resolvedTracks, !resolvedTracks.isEmpty {
             params["tracks"] = .array(resolvedTracks.map(Self.trackPayload))
         }
+        let initialTrack: TrackInfo? = {
+            guard let resolvedTracks, !resolvedTracks.isEmpty else { return nil }
+            if let trackIndex, trackIndex > 0, resolvedTracks.indices.contains(trackIndex - 1) {
+                return resolvedTracks[trackIndex - 1]
+            }
+            return shuffle ? nil : resolvedTracks.first
+        }()
+        beginOptimisticPlaybackPending(
+            id: initialTrack?.id ?? album.id,
+            title: initialTrack?.name ?? album.name,
+            subtitle: initialTrack?.artist ?? album.artist,
+            album: album.name,
+            artworkUrl: (initialTrack?.artworkUrl.isEmpty == false ? initialTrack?.artworkUrl : nil) ?? album.artwork,
+            duration: initialTrack?.duration ?? 0,
+            isRadio: false
+        )
         await sendBestEffort(action: "play_album", params: params)
     }
 
     public func playStation(_ station: StationInfo) async {
+        beginOptimisticPlaybackPending(
+            id: station.id,
+            title: station.name,
+            subtitle: AMRLocalization.string("player.starting_station", en: "Starting station…", ru: "Запуск станции…"),
+            artworkUrl: station.artwork,
+            duration: 0,
+            isRadio: true
+        )
         let lowerName = station.name.lowercased()
         let lowerId = station.id.lowercased()
         if station.url.isEmpty && (station.isPersonal == true || lowerId.contains("personal") || lowerId.contains("discovery") || lowerName.contains("my station") || lowerName.contains("моя станция") || lowerName.contains("discovery") || lowerName.contains("открытий")) {
@@ -1379,14 +3666,28 @@ public final class AMRSessionStore {
         ]
         if !station.url.isEmpty {
             params["url"] = .string(station.url)
+        } else if lowerId.hasPrefix("ra.") {
+            params["url"] = .string("music://music.apple.com/station/\(station.id)")
         }
         await sendBestEffort(action: "play_station", params: params)
     }
 
     public func playHeroCard(_ card: ExploreHeroCard) async {
+        let cardTitle = card.name.isEmpty ? card.title : card.name
+        let isStation = card.type.lowercased().contains("station")
+        beginOptimisticPlaybackPending(
+            id: card.id,
+            title: cardTitle,
+            subtitle: isStation
+                ? AMRLocalization.string("player.starting_station", en: "Starting station…", ru: "Запуск станции…")
+                : card.subtitle,
+            artworkUrl: card.artwork,
+            duration: 0,
+            isRadio: isStation
+        )
         var params: [String: AnyCodable] = [
             "index": .int(card.index),
-            "name": .string(card.name.isEmpty ? card.title : card.name),
+            "name": .string(cardTitle),
             "artist": .string(card.subtitle),
             "id": .string(card.id),
             "type": .string(card.type)
@@ -1400,8 +3701,20 @@ public final class AMRSessionStore {
     public func playRecommendation(_ item: RecommendationResource) async {
         let lowType = item.type.lowercased()
         if lowType.contains("station") {
+            beginOptimisticPlaybackPending(
+                id: item.id,
+                title: item.name,
+                subtitle: AMRLocalization.string("player.starting_station", en: "Starting station…", ru: "Запуск станции…"),
+                artworkUrl: item.artworkUrl ?? "",
+                duration: 0,
+                isRadio: true
+            )
             var params: [String: AnyCodable] = ["id": .string(item.id), "name": .string(item.name)]
-            if let url = item.url, !url.isEmpty { params["url"] = .string(url) }
+            if let url = item.url, !url.isEmpty {
+                params["url"] = .string(url)
+            } else if item.id.lowercased().hasPrefix("ra.") {
+                params["url"] = .string("music://music.apple.com/station/\(item.id)")
+            }
             await sendBestEffort(action: "play_station", params: params)
         } else if lowType.contains("playlist") {
             let pl = PlaylistInfo(name: item.name, artworkUrl: item.artworkUrl, id: item.id, url: item.url, curatorName: item.subtitle, isLocal: false)
@@ -1410,6 +3723,14 @@ public final class AMRSessionStore {
             let alb = AlbumInfo(id: item.id, name: item.name, artist: item.subtitle ?? "", artwork: item.artworkUrl ?? "", url: item.url)
             await playAlbum(alb)
         } else {
+            beginOptimisticPlaybackPending(
+                id: item.id,
+                title: item.name,
+                subtitle: item.subtitle ?? "",
+                artworkUrl: item.artworkUrl ?? "",
+                duration: 0,
+                isRadio: false
+            )
             var params: [String: AnyCodable] = [
                 "id": .string(item.id),
                 "name": .string(item.name),
@@ -1422,6 +3743,15 @@ public final class AMRSessionStore {
     }
 
     public func playTrack(_ track: TrackInfo) async {
+        beginOptimisticPlaybackPending(
+            id: track.id,
+            title: track.name,
+            subtitle: track.artist,
+            album: track.album,
+            artworkUrl: track.artworkUrl,
+            duration: track.duration,
+            isRadio: false
+        )
         var params: [String: AnyCodable] = [
             "id": .string(track.catalogId ?? track.id),
             "track_id": .string(track.id),
@@ -1441,30 +3771,60 @@ public final class AMRSessionStore {
     }
 
     public func selectAudioDevice(_ device: AudioOutputDevice) async {
+        let wasDlna = (playerStatus.isDlnaActive == true)
+            || (audioDevices?.currentDevice?.isDLNA == true)
+            || (dspSettings?.isDlnaActive == true)
+        let targetIsDlna = device.isDLNA
+        if var existing = audioDevices {
+            existing.currentDevice = device
+            existing.devices = existing.devices.map { item in
+                var copy = item
+                copy.isDefault = (item.uid == device.uid)
+                return copy
+            }
+            audioDevices = existing
+        }
+        playerStatus.isDlnaActive = targetIsDlna
+        if wasDlna != targetIsDlna || targetIsDlna {
+            syncDSPStateForNetworkTransition(wasDlnaActive: wasDlna, isNowDlnaActive: targetIsDlna, targetDevice: device)
+        }
         await sendBestEffort(action: "set_audio_device", params: ["uid": .string(device.uid), "id": .int(device.id)])
     }
 
     public func canSelectDSPPreset(_ preset: DSPPresetSummary) -> Bool {
         let canUserDSP = deviceAuth?.allowDSPPresetSelection ?? isDemoMode
         guard canUserDSP else { return false }
-        if (dspSettings?.isDlnaActive ?? false) || (playerStatus.isDlnaActive ?? false) {
+        let isNetDspCapable = isNetworkDSPCapableOutput
+        let isTrueNativeDsd = isTrueNativeDSDOutput
+        if !isNetDspCapable && ((dspSettings?.isBlockedNetworkDevice ?? false) || (playerStatus.isDlnaActive == true)) {
             return false
         }
         if preset.mode == "passthrough" || preset.id == "builtin_passthrough" {
             return true
         }
         guard let dsp = dspSettings else { return true }
-        guard dsp.usbDacAvailable else { return false }
+        guard dsp.usbDacAvailable || isNetDspCapable else { return false }
         if preset.mode == "sdm_dop" {
-            return dsp.supportsDsdDop && (dsp.maxDsdRate == 0 || preset.dsdRate <= dsp.maxDsdRate)
+            let maxRate = dsp.effectiveMaxDSDRate
+            let supportsDsd = dsp.supportsDsdDop || isTrueNativeDsd || (audioDevices?.currentDevice?.supportsDSDDoP == true)
+            if preset.dsdRate > 256 {
+                return supportsDsd && maxRate >= preset.dsdRate
+            }
+            return supportsDsd && (maxRate == 0 || preset.dsdRate <= maxRate)
         }
         if preset.mode == "hq_nos_pcm" {
-            return dsp.supportsNosPcm
+            return dsp.supportsNosPcm || isTrueNativeDsd || (audioDevices?.currentDevice?.supportsNOS == true)
         }
         return true
     }
 
     public func selectDSPPreset(_ preset: DSPPresetSummary) async {
+        guard canSelectDSPPreset(preset) else { return }
+        if var currentDSP = dspSettings {
+            currentDSP.configuredMode = preset.mode
+            currentDSP.configuredPresetId = preset.id
+            dspSettings = currentDSP
+        }
         await sendBestEffort(
             action: "select_dsp_preset",
             params: [
@@ -1473,6 +3833,15 @@ public final class AMRSessionStore {
                 "name": .string(preset.name)
             ]
         )
+        let isNonPassthrough = (preset.mode == "sdm_dop" || preset.mode == "hq_nos_pcm")
+        let bridgeInstalled = dspSettings?.hiresBridgeInstalled ?? playerStatus.hiresBridgeInstalled ?? true
+        if isNonPassthrough && !isNetworkDSPCapableOutput && !bridgeInstalled {
+            toastMessage = AMRLocalization.string(
+                "dsp.hires_bridge_toast",
+                en: "Install the AMR Hi-Res driver on Mac (Settings → Hybrid DSP) to enable DSD & HQ NOS.",
+                ru: "Установите драйвер AMR Hi-Res на Mac (Настройки → Hybrid DSP) для работы DSD и HQ NOS."
+            )
+        }
     }
 
     public func selectDSPPreset(name: String) async {
@@ -1572,6 +3941,7 @@ public final class AMRSessionStore {
             )
             if let wrapped = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
                let inner = wrapped["data"] ?? wrapped as Any?,
+               JSONSerialization.isValidJSONObject(inner),
                let innerData = try? JSONSerialization.data(withJSONObject: inner),
                let rm = try? JSONDecoder().decode(RoomAcousticState.self, from: innerData) {
                 self.roomAcousticState = rm
@@ -1682,15 +4052,25 @@ public final class AMRSessionStore {
 
     public func updateWLEDSettings(
         enabled: Bool? = nil,
+        ip: String? = nil,
         mode: String? = nil,
+        ledCount: Int? = nil,
         brightness: Int? = nil,
+        defaultTVMode: Bool? = nil,
         idleAutoOffSeconds: Int? = nil
     ) async {
         guard let transport = activeTransport else { return }
+        guard isDemoMode || (deviceAuth?.allowLibraryModification ?? true) else { return }
         var params: [String: AnyCodable] = [:]
         if let enabled { params["enabled"] = .bool(enabled) }
-        if let mode { params["mode"] = .string(mode) }
-        if let brightness { params["brightness"] = .double(Double(brightness)) }
+        if let ip { params["ip"] = .string(ip) }
+        if let mode { params["mode"] = .string(WLEDMode.normalize(mode)) }
+        if let ledCount { params["led_count"] = .int(min(max(ledCount, 1), 480)) }
+        if let brightness {
+            let normalized = min(1.0, max(0.05, Double(brightness) / 255.0))
+            params["brightness"] = .double(normalized)
+        }
+        if let defaultTVMode { params["default_tv_mode"] = .bool(defaultTVMode) }
         if let idleAutoOffSeconds { params["idle_auto_off_seconds"] = .int(idleAutoOffSeconds) }
         do {
             let env = try await transport.request(action: "set_wled_settings", params: params)
@@ -1766,13 +4146,42 @@ public final class AMRSessionStore {
         return try await fetchAlbumDetail(for: stub, source: source)
     }
 
-    public func fetchLibraryArtistDetail(artist: String) async throws -> ArtistLibraryDetailResponse {
+    /// Unified Artist Detail fetcher supporting both `"catalog"` (Apple Music discography + top songs)
+    /// and `"library"` views via AMRMac `get_artist_detail`, with graceful fallback to legacy `get_library_artist_detail`.
+    public func fetchArtistDetail(
+        id: String? = nil,
+        artist: String,
+        source: String = "catalog"
+    ) async throws -> ArtistDetailResponse {
         guard let transport = activeTransport else { throw AMRTransportError.notConnected }
-        let env = try await transport.request(
-            action: "get_library_artist_detail",
-            params: ["artist": .string(artist)]
-        )
-        return try env.decode(ArtistLibraryDetailResponse.self)
+        let normalizedSource = source.lowercased() == "library" ? "library" : "catalog"
+        var params: [String: AnyCodable] = [
+            "artist": .string(artist),
+            "source": .string(normalizedSource)
+        ]
+        if let id = id?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+            params["id"] = .string(id)
+        }
+        if let country = exploreFeed?.country, !country.isEmpty {
+            params["country"] = .string(country)
+        }
+        do {
+            let env = try await transport.request(action: "get_artist_detail", params: params)
+            return try env.decode(ArtistDetailResponse.self)
+        } catch {
+            if normalizedSource == "library" {
+                let env = try await transport.request(
+                    action: "get_library_artist_detail",
+                    params: ["artist": .string(artist)]
+                )
+                return try env.decode(ArtistDetailResponse.self)
+            }
+            throw error
+        }
+    }
+
+    public func fetchLibraryArtistDetail(artist: String) async throws -> ArtistLibraryDetailResponse {
+        try await fetchArtistDetail(artist: artist, source: "library")
     }
 
     private static func mergeAlbum(_ decoded: AlbumInfo, fallback: AlbumInfo) -> AlbumInfo {
@@ -1811,26 +4220,47 @@ public final class AMRSessionStore {
     }
 
     public func createRadioFromTrack(_ track: TrackInfo) async {
+        let stationTitle = AMRLocalization.format("radio.station_name", en: "Radio “%@”", ru: "Радио «%@»", track.name)
+        beginOptimisticPlaybackPending(
+            id: "radio:\(track.id)",
+            title: stationTitle,
+            subtitle: AMRLocalization.string("player.starting_station", en: "Starting station…", ru: "Запуск станции…"),
+            artworkUrl: track.artworkUrl,
+            duration: 0,
+            isRadio: true
+        )
         await sendBestEffort(
             action: "play_station",
             params: [
                 "type": .string("track"),
                 "title": .string(track.name),
                 "artist": .string(track.artist),
-                "name": .string(AMRLocalization.format("radio.station_name", en: "Radio “%@”", ru: "Радио «%@»", track.name))
+                "name": .string(stationTitle)
             ]
         )
     }
 
-    public func createRadioFromArtist(_ artist: String) async {
-        await sendBestEffort(
-            action: "play_station",
-            params: [
-                "type": .string("artist"),
-                "artist": .string(artist),
-                "name": .string(AMRLocalization.format("radio.station_name", en: "Radio “%@”", ru: "Радио «%@»", artist))
-            ]
+    public func createRadioFromArtist(_ artist: String, id: String? = nil) async {
+        let stationTitle = AMRLocalization.format("radio.station_name", en: "Radio “%@”", ru: "Радио «%@»", artist)
+        beginOptimisticPlaybackPending(
+            id: "radio:\(artist)",
+            title: stationTitle,
+            subtitle: AMRLocalization.string("player.starting_station", en: "Starting station…", ru: "Запуск станции…"),
+            duration: 0,
+            isRadio: true
         )
+        // Use AMRMac's canonical `"Станция «…»"` wire marker so `PlaybackRouter+Stations` never misclassifies
+        // an unresolved English `"Radio “…”"` label as a local Music.app playlist name.
+        var params: [String: AnyCodable] = [
+            "type": .string("artist"),
+            "artist": .string(artist),
+            "query": .string(artist),
+            "name": .string("Станция «\(artist)»")
+        ]
+        if let id = id?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+            params["id"] = .string(id)
+        }
+        await sendBestEffort(action: "play_station", params: params)
     }
 
     public func curateAIFromTrack(_ track: TrackInfo, autoPlay: Bool = true, requestId: Int = Int.random(in: 100...99999)) async throws -> AICurateResult {
@@ -1846,7 +4276,26 @@ public final class AMRSessionStore {
             ],
             timeout: .seconds(45)
         )
-        return try env.decode(AICurateResult.self)
+        let result = try env.decode(AICurateResult.self)
+        if result.status == "error" || result.status == "disabled" {
+            let errMsg = result.message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !errMsg.isEmpty {
+                bannerError = errMsg
+                throw AMRTransportError.serverError(action: "ai_curate_from_track", message: errMsg)
+            }
+        }
+        if autoPlay && !result.songs.isEmpty {
+            if !isDemoMode {
+                let qName = result.title.isEmpty ? "AI: \(track.name)" : result.title
+                await playSearchResults(
+                    tracks: result.songs,
+                    startIndex: 0,
+                    queueName: qName,
+                    curatorPrompt: result.prompt.isEmpty ? track.name : result.prompt
+                )
+            }
+        }
+        return result
     }
 
     public func addToLibrary(_ track: TrackInfo) async {
@@ -1858,6 +4307,10 @@ public final class AMRSessionStore {
         ]
         if let url = track.url, !url.isEmpty {
             params["url"] = .string(url)
+        }
+        if var current = playerStatus.track, current.matchesTrack(track) {
+            current.inLibrary = true
+            playerStatus.track = current
         }
         await sendBestEffort(action: "add_to_library", params: params)
         toastMessage = AMRLocalization.format("library.added_track", en: "Added “%@” to Library", ru: "«%@» добавлено в медиатеку", track.name)
@@ -1913,8 +4366,13 @@ public final class AMRSessionStore {
                 "artist": .string(album.artist)
             ]
         )
-        albums.removeAll { $0.id == album.id || ($0.name.caseInsensitiveCompare(album.name) == .orderedSame && $0.artist.caseInsensitiveCompare(album.artist) == .orderedSame) }
-        recentAlbums.removeAll { $0.id == album.id || ($0.name.caseInsensitiveCompare(album.name) == .orderedSame && $0.artist.caseInsensitiveCompare(album.artist) == .orderedSame) }
+        let matchesAlbum: (AlbumInfo) -> Bool = { item in
+            (!album.id.isEmpty && item.id == album.id)
+                || (item.name.caseInsensitiveCompare(album.name) == .orderedSame
+                    && item.artist.caseInsensitiveCompare(album.artist) == .orderedSame)
+        }
+        albums.removeAll(where: matchesAlbum)
+        recentAlbums.removeAll(where: matchesAlbum)
         toastMessage = AMRLocalization.format("library.removed_album", en: "Removed album “%@”", ru: "Альбом «%@» удалён из медиатеки", album.name)
         await refreshLibrarySections(force: true)
     }
@@ -1981,12 +4439,8 @@ public final class AMRSessionStore {
     }
 
     public func isTrackInLibrary(_ track: TrackInfo) -> Bool {
-        if track.isLocal == true { return true }
-        return songs.contains {
-            ($0.id == track.id && !track.id.isEmpty)
-                || ($0.name.caseInsensitiveCompare(track.name) == .orderedSame
-                    && $0.artist.caseInsensitiveCompare(track.artist) == .orderedSame)
-        }
+        if track.isLikelyInLibrary { return true }
+        return songs.contains { $0.matchesTrack(track) }
     }
 
     public func isAlbumInLibrary(_ album: AlbumInfo) -> Bool {
@@ -2002,9 +4456,10 @@ public final class AMRSessionStore {
 
     public func isPlaylistInLibrary(_ playlist: PlaylistInfo) -> Bool {
         if playlist.isLocal == true || playlist.inLibrary == true { return true }
+        let targetId = playlist.id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return playlists.contains {
             $0.name.caseInsensitiveCompare(playlist.name) == .orderedSame
-                || ($0.id != nil && $0.id == playlist.id)
+                || (!targetId.isEmpty && $0.id == targetId)
         }
     }
 
@@ -2092,7 +4547,26 @@ public final class AMRSessionStore {
             ],
             timeout: .seconds(45)
         )
-        return try env.decode(AICurateResult.self)
+        let result = try env.decode(AICurateResult.self)
+        if result.status == "error" || result.status == "disabled" {
+            let errMsg = result.message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !errMsg.isEmpty {
+                bannerError = errMsg
+                throw AMRTransportError.serverError(action: "ai_curate", message: errMsg)
+            }
+        }
+        if autoPlay && !result.songs.isEmpty {
+            if !isDemoMode {
+                let qName = result.title.isEmpty ? prompt : result.title
+                await playSearchResults(
+                    tracks: result.songs,
+                    startIndex: 0,
+                    queueName: qName,
+                    curatorPrompt: prompt
+                )
+            }
+        }
+        return result
     }
 
     public func buildSonicBridge(
@@ -2114,7 +4588,25 @@ public final class AMRSessionStore {
             ],
             timeout: .seconds(45)
         )
-        return try env.decode(SonicBridgeResult.self)
+        let result = try env.decode(SonicBridgeResult.self)
+        if result.status == "error" || result.status == "disabled" {
+            let errMsg = result.message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !errMsg.isEmpty {
+                bannerError = errMsg
+                throw AMRTransportError.serverError(action: "build_sonic_bridge", message: errMsg)
+            }
+        }
+        if autoPlay && !result.songs.isEmpty {
+            if !isDemoMode {
+                let qName = result.title.isEmpty ? "\(from) → \(to)" : result.title
+                await playSearchResults(
+                    tracks: result.songs,
+                    startIndex: 0,
+                    queueName: qName
+                )
+            }
+        }
+        return result
     }
 
     /// Plays an explicit list of search/AI/Sonic Bridge tracks matching `AMRMac` `play_search_results`.
@@ -2128,6 +4620,17 @@ public final class AMRSessionStore {
     ) async {
         guard !tracks.isEmpty else { return }
         let effectiveStart = shuffle ? (startIndex ?? -1) : max(0, startIndex ?? 0)
+        let previewIdx = (effectiveStart >= 0 && tracks.indices.contains(effectiveStart)) ? effectiveStart : 0
+        let first = tracks[previewIdx]
+        beginOptimisticPlaybackPending(
+            id: first.id,
+            title: first.name,
+            subtitle: first.artist,
+            album: first.album,
+            artworkUrl: first.artworkUrl,
+            duration: first.duration,
+            isRadio: false
+        )
         var params: [String: AnyCodable] = [
             "tracks": .array(tracks.map(Self.trackPayload)),
             "startIndex": .int(effectiveStart),
@@ -2178,12 +4681,13 @@ public final class AMRSessionStore {
                 "tracks": .array(tracks.map(Self.trackPayload))
             ]
         )
-        await refreshPlaylists()
+        await refreshPlaylists(force: true)
     }
 
     /// Toggles pinned state of an AI Curator prompt on the Mac server.
     public func togglePinAIPrompt(_ item: AIPromptItem) async {
         guard let transport = activeTransport else { return }
+        guard isDemoMode || (deviceAuth?.allowLibraryModification ?? true) else { return }
         let params: [String: AnyCodable] = [
             "prompt": .string(item.prompt),
             "label": .string(item.label),
@@ -2192,13 +4696,18 @@ public final class AMRSessionStore {
             "label_en": .string(item.labelEN ?? item.label),
             "prompt_en": .string(item.promptEN ?? item.prompt)
         ]
-        if let env = try? await transport.request(action: "toggle_ai_pin_prompt", params: params),
-           let updated = try? env.decode(AICuratorSettings.self),
-           (!updated.suggestions.isEmpty || !updated.pinned.isEmpty) {
-            self.aiCuratorSettings = updated
+        do {
+            let env = try await transport.request(action: "toggle_ai_pin_prompt", params: params)
+            if let updated = try? env.decode(AICuratorSettings.self),
+               (!updated.suggestions.isEmpty || !updated.pinned.isEmpty) {
+                self.aiCuratorSettings = updated
+                return
+            }
+        } catch {
+            bannerError = error.localizedDescription
             return
         }
-        // Fallback: toggle locally and keep server notified cleanly
+        // Fallback when server returned minimal `{status: "ok"}` ack without full settings body
         if var settings = self.aiCuratorSettings {
             let clean = item.prompt.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if let idx = settings.pinned.firstIndex(where: { $0.prompt.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == clean }) {
@@ -2295,6 +4804,13 @@ public final class AMRSessionStore {
 
     private func scheduleMotionArtworkCheck(for track: TrackInfo?, lookupKey: String) {
         motionCheckTask?.cancel()
+        guard isSceneForeground else {
+            motionCheckTask = nil
+            currentMotionArtworkURL = nil
+            currentMotionArtworkHeaders = [:]
+            lastMotionCheckKey = ""
+            return
+        }
         lastMotionCheckKey = lookupKey
 
         guard let track, !lookupKey.isEmpty, !isDemoMode else {
@@ -2359,6 +4875,12 @@ public final class AMRSessionStore {
     }
 
     private func applyResolvedMotionPath(_ rawPath: String, expectedKey: String) async {
+        guard isSceneForeground else {
+            currentMotionArtworkURL = nil
+            currentMotionArtworkHeaders = [:]
+            lastMotionCheckKey = ""
+            return
+        }
         guard !rawPath.isEmpty,
               let transport = activeTransport,
               let resolved = await transport.resolveAuthenticatedEndpoint(pathOrURL: rawPath) else {
@@ -2456,6 +4978,8 @@ public final class AMRSessionStore {
 
     private func syncWLEDPaletteIfEnabled(_ colors: [[Int]]) {
         guard !isDemoMode,
+              !isAICuratorEnabled,
+              (deviceAuth?.allowLibraryModification ?? true),
               wledSettings?.enabled == true,
               !colors.isEmpty,
               let transport = activeTransport else {
@@ -2487,12 +5011,14 @@ public final class AMRSessionStore {
     public func appendTracksToQueue(_ tracks: [TrackInfo]) async {
         guard !tracks.isEmpty else { return }
         let payload = tracks.map(Self.trackPayload)
-        await sendBestEffort(action: "append_search_results", params: ["tracks": .array(payload)])
-        toastMessage = AMRLocalization.format(
-            "queue.appended_many",
-            en: "Added %d tracks to end of queue",
-            ru: "Добавлено в конец очереди: %d",
-            tracks.count
+        await sendBestEffort(action: "queue_add", params: ["tracks": .array(payload)])
+        toastMessage = AMRLocalization.plural(
+            tracks.count,
+            enOne: "Added %d track to end of queue",
+            enOther: "Added %d tracks to end of queue",
+            ruOne: "В конец очереди добавлен %d трек",
+            ruFew: "В конец очереди добавлено %d трека",
+            ruMany: "В конец очереди добавлено %d треков"
         )
         if let qEnv = try? await activeTransport?.request(action: "get_queue"),
            let q = try? qEnv.decode(PlaybackQueueInfo.self) {
@@ -2502,11 +5028,12 @@ public final class AMRSessionStore {
 
     public func deselectDLNARenderer() async {
         guard let transport = activeTransport else { return }
+        syncDSPStateForNetworkTransition(wasDlnaActive: true, isNowDlnaActive: false)
         do {
             _ = try await transport.request(action: "deselect_dlna_renderer")
             if let devEnv = try? await transport.request(action: "get_audio_devices"),
                let devices = try? devEnv.decode(AudioDevicesResponse.self) {
-                self.audioDevices = devices
+                applyFullAudioDevicesSnapshot(devices)
             }
             if let statusEnv = try? await transport.request(action: "get_status"),
                let updatedStatus = try? statusEnv.decode(PlayerStatus.self) {
@@ -2558,12 +5085,19 @@ public final class AMRSessionStore {
 
     public func updateTVLibraryConfiguration(_ config: TVLibraryConfiguration) async {
         guard let transport = activeTransport else { return }
+        guard isDemoMode || (deviceAuth?.allowLibraryModification ?? true) else { return }
+        let previousConfig = tvLibraryConfig
         tvLibraryConfig = config
         let albumDicts: [AnyCodable] = config.selectedAlbums.map { item in
-            .dictionary([
+            var dict: [String: AnyCodable] = [
+                "key": .string(item.key),
                 "name": .string(item.name),
                 "artist": .string(item.artist)
-            ])
+            ]
+            if !item.id.isEmpty {
+                dict["id"] = .string(item.id)
+            }
+            return .dictionary(dict)
         }
         let params: [String: AnyCodable] = [
             "show_my_station": .bool(config.showMyStation),
@@ -2586,6 +5120,7 @@ public final class AMRSessionStore {
                 ru: "Библиотека ТВ-режима обновлена"
             )
         } catch {
+            tvLibraryConfig = previousConfig
             bannerError = error.localizedDescription
         }
     }
@@ -2607,7 +5142,245 @@ public final class AMRSessionStore {
         }
     }
 
-    public func playMyPersonalStation() async {
+    // MARK: - Remote Server Software Update (GitHub Releases Headless OTA)
+
+    private func applyHydratedServerInfo(_ info: ServerInfoResponse) {
+        self.serverInfo = info
+        if !isDemoMode, var host = activeHostProfile, host.serverVersion != info.version, !info.version.isEmpty {
+            host.serverVersion = info.version
+            self.activeHostProfile = host
+            Task { [weak self] in
+                guard let self else { return }
+                let updated = await self.hostProfileStore.upsert(host)
+                self.savedProfiles = await self.hostProfileStore.loadProfiles()
+                try? await self.identityStore.saveHostProfilesBackup(self.savedProfiles, lastActiveHostId: updated.id)
+            }
+        }
+        if softwareUpdateStatus == nil && info.updateAvailable {
+            let latest = (info.latestVersion?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? info.latestVersion!
+                : info.version
+            self.softwareUpdateStatus = ServerSoftwareUpdateStatus(
+                currentVersion: info.version,
+                latestVersion: latest,
+                phase: .updateAvailable,
+                updateAvailable: true
+            )
+        }
+        if isServerRestartingForUpdate && !info.updateAvailable {
+            let prev = preRestartServerVersion
+            endServerUpdateRestartGraceWindow()
+            if prev == nil || info.version != prev {
+                toastMessage = AMRLocalization.format(
+                    "sw_update.toast.completed",
+                    en: "AMR Server updated to v%@",
+                    ru: "Сервер AMR обновлён до v%@",
+                    info.version
+                )
+            }
+        }
+    }
+
+    private func beginServerUpdateRestartGraceWindow(
+        fromVersion: String,
+        duration: Duration = .seconds(45)
+    ) {
+        if preRestartServerVersion == nil {
+            preRestartServerVersion = fromVersion
+        }
+        isServerRestartingForUpdate = true
+        serverUpdateRestartGraceTask?.cancel()
+        serverUpdateRestartGraceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: duration)
+            guard !Task.isCancelled, let self else { return }
+            self.endServerUpdateRestartGraceWindow()
+        }
+    }
+
+    private func endServerUpdateRestartGraceWindow() {
+        serverUpdateRestartGraceTask?.cancel()
+        serverUpdateRestartGraceTask = nil
+        isServerRestartingForUpdate = false
+        preRestartServerVersion = nil
+    }
+
+    private func applySoftwareUpdateStatus(
+        _ incoming: ServerSoftwareUpdateStatus,
+        isManualCheck: Bool,
+        isLivePush: Bool
+    ) {
+        let prevAvailable = hasAvailableServerUpdate
+
+        if incoming.phase == .installing || incoming.phase == .restarting {
+            beginServerUpdateRestartGraceWindow(fromVersion: incoming.currentVersion)
+        } else if isServerRestartingForUpdate && !incoming.phase.isInstallingOrRestarting {
+            let prevVer = preRestartServerVersion
+            endServerUpdateRestartGraceWindow()
+            if incoming.phase != .error && (!incoming.updateAvailable || (prevVer != nil && incoming.currentVersion != prevVer)) {
+                toastMessage = AMRLocalization.format(
+                    "sw_update.toast.completed",
+                    en: "AMR Server updated to v%@",
+                    ru: "Сервер AMR обновлён до v%@",
+                    incoming.currentVersion
+                )
+            }
+        }
+
+        self.softwareUpdateStatus = incoming
+        if var info = self.serverInfo {
+            info.version = incoming.currentVersion
+            info.updateAvailable = incoming.updateAvailable
+            info.latestVersion = incoming.latestVersion
+            self.serverInfo = info
+        }
+        if !isDemoMode, var host = activeHostProfile, host.serverVersion != incoming.currentVersion, !incoming.currentVersion.isEmpty {
+            host.serverVersion = incoming.currentVersion
+            self.activeHostProfile = host
+        }
+
+        if isManualCheck {
+            if incoming.phase == .upToDate && !incoming.updateAvailable {
+                toastMessage = AMRLocalization.string(
+                    "sw_update.toast.up_to_date",
+                    en: "AMR is up to date",
+                    ru: "Установлена актуальная версия AMR"
+                )
+            } else if incoming.updateAvailable {
+                lastNotifiedServerUpdateVersion = incoming.latestVersion
+                toastMessage = AMRLocalization.format(
+                    "sw_update.toast.available",
+                    en: "New version available: AMR v%@",
+                    ru: "Доступна новая версия: AMR v%@",
+                    incoming.latestVersion
+                )
+            } else if incoming.phase == .error, let err = incoming.localizedErrorMessage, !err.isEmpty {
+                toastMessage = err
+            }
+        } else if isLivePush
+            && hasCompletedInitialSoftwareUpdateHydration
+            && !prevAvailable
+            && incoming.updateAvailable
+            && lastNotifiedServerUpdateVersion != incoming.latestVersion {
+            lastNotifiedServerUpdateVersion = incoming.latestVersion
+            toastMessage = AMRLocalization.format(
+                "sw_update.toast.available",
+                en: "New version available: AMR v%@",
+                ru: "Доступна новая версия: AMR v%@",
+                incoming.latestVersion
+            )
+        } else if !isLivePush && incoming.updateAvailable {
+            lastNotifiedServerUpdateVersion = incoming.latestVersion
+        }
+    }
+
+    public func refreshSoftwareUpdateStatus() async {
+        guard let transport = activeTransport else { return }
+        if let env = try? await transport.request(action: "get_software_update_status", params: [:], timeout: .seconds(5)),
+           let decoded = try? env.decode(ServerSoftwareUpdateStatus.self) {
+            applySoftwareUpdateStatus(decoded, isManualCheck: false, isLivePush: false)
+        }
+    }
+
+    public func checkForServerUpdates() async {
+        guard let transport = activeTransport else { return }
+        let curVer = effectiveServerVersion
+        var optimistic = softwareUpdateStatus ?? ServerSoftwareUpdateStatus(currentVersion: curVer, latestVersion: curVer)
+        optimistic.phase = .checking
+        optimistic.isBusy = true
+        optimistic.error = nil
+        softwareUpdateStatus = optimistic
+
+        do {
+            let env = try await transport.request(action: "check_for_updates", params: [:], timeout: .seconds(20))
+            let decoded = try env.decode(ServerSoftwareUpdateStatus.self)
+            applySoftwareUpdateStatus(decoded, isManualCheck: true, isLivePush: false)
+        } catch {
+            var failed = softwareUpdateStatus ?? optimistic
+            failed.isBusy = false
+            if failed.updateAvailable {
+                failed.phase = .updateAvailable
+            } else {
+                failed.phase = .error
+                failed.error = error.localizedDescription
+            }
+            softwareUpdateStatus = failed
+            toastMessage = error.localizedDescription
+        }
+    }
+
+    public func installServerUpdate() async {
+        guard !isDemoMode, let transport = activeTransport else { return }
+        guard (deviceAuth?.allowLibraryModification ?? true) && (deviceAuth?.allowDACSelection ?? true) else {
+            toastMessage = AMRLocalization.string(
+                "sw_update.reason.readonly_device",
+                en: "Remote update is disabled for this device (requires library & DAC permissions)",
+                ru: "Удалённое обновление недоступно для этого устройства (нужны права библиотеки и ЦАП)"
+            )
+            return
+        }
+
+        let curVer = effectiveServerVersion
+        let latestVer = softwareUpdateStatus?.latestVersion ?? curVer
+        toastMessage = AMRLocalization.string(
+            "sw_update.toast.starting",
+            en: "Starting AMR server update…",
+            ru: "Запуск обновления сервера AMR…"
+        )
+
+        var optimistic = softwareUpdateStatus ?? ServerSoftwareUpdateStatus(
+            currentVersion: curVer,
+            latestVersion: latestVer,
+            phase: .downloading,
+            updateAvailable: true
+        )
+        optimistic.phase = .downloading
+        optimistic.isBusy = true
+        optimistic.progress = max(optimistic.progress, 0.01)
+        optimistic.error = nil
+        softwareUpdateStatus = optimistic
+        beginServerUpdateRestartGraceWindow(fromVersion: curVer, duration: .seconds(185))
+
+        do {
+            let env = try await transport.request(
+                action: "install_software_update",
+                params: [:],
+                timeout: .seconds(180)
+            )
+            let decoded = try env.decode(ServerSoftwareUpdateStatus.self)
+            applySoftwareUpdateStatus(decoded, isManualCheck: false, isLivePush: false)
+        } catch let AMRTransportError.serverError(_, message) {
+            endServerUpdateRestartGraceWindow()
+            var failed = softwareUpdateStatus ?? optimistic
+            failed.isBusy = false
+            failed.phase = .error
+            failed.error = message
+            failed.progress = 0.0
+            softwareUpdateStatus = failed
+            toastMessage = ServerSoftwareUpdateStatus(error: message).localizedErrorMessage ?? message
+        } catch {
+            // When the Mac server completes verification and swaps `.app`, the server process terminates
+            // mid-RPC (`transportClosed` / socket reset). Treat transport closure during active update
+            // as the expected server restart transition rather than an error!
+            if isServerRestartingForUpdate {
+                var restarting = softwareUpdateStatus ?? optimistic
+                restarting.phase = .restarting
+                restarting.progress = 1.0
+                restarting.isBusy = true
+                restarting.error = nil
+                softwareUpdateStatus = restarting
+                beginReconnectGraceWindow(duration: .seconds(45))
+            } else {
+                var failed = softwareUpdateStatus ?? optimistic
+                failed.isBusy = false
+                failed.phase = .error
+                failed.error = error.localizedDescription
+                softwareUpdateStatus = failed
+                toastMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func playMyPersonalStation(awaitAck: Bool = false) async {
         let card = ExploreHeroCard(
             index: 0,
             title: AMRLocalization.string("plaque.personal_title", en: "My Station", ru: "Моя станция"),
@@ -2617,13 +5390,104 @@ public final class AMRSessionStore {
             type: "station",
             artwork: "/assets/stations/personal.png"
         )
-        await playHeroCard(card)
+        if awaitAck, let transport = activeTransport {
+            let cardTitle = card.name.isEmpty ? card.title : card.name
+            let params: [String: AnyCodable] = [
+                "index": .int(card.index),
+                "name": .string(cardTitle),
+                "artist": .string(card.subtitle),
+                "id": .string(card.id),
+                "type": .string(card.type)
+            ]
+            _ = try? await transport.request(action: "play_hero_card", params: params, timeout: .seconds(6))
+        } else {
+            await playHeroCard(card)
+        }
     }
 
-    public func toggleLateNightDRCQuick() async {
-        let isCurrentlyOn = lateNightDRC?.enabled == true
+    public func toggleLateNightDRCQuick(awaitAck: Bool = false) async {
+        // On cold background widget wake, `lateNightDRC` may not be hydrated yet — fetch current state first so we can toggle OFF as well as ON!
+        if lateNightDRC == nil, let transport = activeTransport,
+           let env = try? await transport.request(action: "get_late_night_drc_settings", params: [:], timeout: .seconds(3)),
+           let drc = try? env.decode(LateNightDRCState.self) {
+            self.lateNightDRC = drc
+        }
+        let isCurrentlyOn = (lateNightDRC?.enabled == true) || (playerStatus.lateNightDrcEnabled == true)
         let nextMode = isCurrentlyOn ? "off" : "gentle"
-        await setLateNightDRCMode(nextMode)
+        if awaitAck, let transport = activeTransport {
+            if let env = try? await transport.request(action: "set_late_night_drc", params: ["mode": .string(nextMode)], timeout: .seconds(4)),
+               let updated = try? env.decode(LateNightDRCState.self) {
+                self.lateNightDRC = updated
+            }
+        } else {
+            await setLateNightDRCMode(nextMode)
+        }
+    }
+
+    private func sendTransportMediaFastPath(
+        endpoint: String,
+        params: [String: AnyCodable] = [:],
+        wsAction: String? = nil
+    ) async {
+        let resolvedWSAction = wsAction ?? endpoint
+        if isDemoMode {
+            await sendBestEffort(action: resolvedWSAction, params: params)
+            return
+        }
+
+        // When an external TCP amplifier is in Standby or actively warming up, prefer WebSocket for Play/Pause
+        // so `AMRMac` `TransportActions` runs `ensurePoweredOnBeforePlayback()` and `cancelPendingWarmupWait()`.
+        let requiresAmpLifecycleWS = playerStatus.isExternalAmpActive
+            && (playerStatus.ampPoweredOn == false || playerStatus.isAmpWarmingUp)
+            && (endpoint == "play" || endpoint == "pause" || endpoint == "play_pause")
+
+        if let transport = activeTransport {
+            let ready = await transport.isImmediatelyReadyForCommands
+            if ready || requiresAmpLifecycleWS {
+                do {
+                    try await transport.send(action: resolvedWSAction, params: params)
+                    return
+                } catch {
+                    // Fall through to instant HTTP `/api/media` fast-path + socket heal
+                }
+            }
+        }
+
+        await loadPersistedHostAndIdentityIfNeeded()
+        wakeTransportNonBlocking()
+
+        if let host = activeHostProfile {
+            let secret = try? await identityStore.resolveDeviceSecret(for: host)
+            let devId = deviceId
+            if (try? await AMRHTTPClient.shared.postMediaCommand(
+                profile: host,
+                endpoint: endpoint,
+                params: params,
+                deviceId: devId,
+                deviceSecret: secret
+            )) != nil {
+                if endpoint != "set_volume" {
+                    let isSkip = (endpoint == "next" || endpoint == "previous")
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .milliseconds(isSkip ? 260 : 240))
+                        guard let self, !self.isDemoMode,
+                              let currentHost = self.activeHostProfile,
+                              currentHost.id == host.id else { return }
+                        if let fresh = try? await AMRHTTPClient.shared.fetchPlayerStatus(
+                            profile: currentHost,
+                            deviceId: devId,
+                            deviceSecret: secret
+                        ) {
+                            guard !self.isDemoMode, self.activeHostProfile?.id == host.id else { return }
+                            self.applyPlayerStatus(fresh, trackChanged: isSkip)
+                        }
+                    }
+                }
+                return
+            }
+        }
+
+        await sendBestEffort(action: resolvedWSAction, params: params)
     }
 
     private func sendBestEffort(action: String, params: [String: AnyCodable] = [:]) async {
@@ -2631,7 +5495,11 @@ public final class AMRSessionStore {
         do {
             try await transport.send(action: action, params: params)
         } catch {
-            bannerError = error.localizedDescription
+            if canDisplayConnectedShell, deviceAuth?.removed != true {
+                wakeTransportNonBlocking()
+            } else {
+                bannerError = error.localizedDescription
+            }
         }
     }
 }

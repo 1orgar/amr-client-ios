@@ -3,18 +3,24 @@ import AppIntents
 import SwiftUI
 import UIKit
 
-struct AMRAppIntentsPackageRegistration: AppIntentsPackage {
-    static var includedPackages: [any AppIntentsPackage.Type] {
-        [AMRKitAppIntentsPackage.self]
+@MainActor
+final class AMRAppDelegate: NSObject, UIApplicationDelegate {
+    weak var remoteMediaController: AMRRemoteMediaController?
+    weak var liveActivityController: AMRLiveActivityController?
+
+    func applicationWillTerminate(_ application: UIApplication) {
+        remoteMediaController?.tearDownOnTerminate()
+        AMRLiveActivityController.terminateAllActivitiesSynchronouslyOnExit()
     }
 }
 
 @main
 struct AMRClientApp: App {
+    @UIApplicationDelegateAdaptor(AMRAppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
     @State private var session: AMRSessionStore
-    @State private var liveActivityController = AMRLiveActivityController()
-    @State private var remoteMediaController = AMRRemoteMediaController()
+    @State private var liveActivityController: AMRLiveActivityController
+    @State private var remoteMediaController: AMRRemoteMediaController
 
     init() {
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
@@ -22,60 +28,46 @@ struct AMRClientApp: App {
             deviceName: UIDevice.current.name,
             deviceType: isPad ? .tablet : .mobile
         )
+        let liveController = AMRLiveActivityController()
+        let remoteController = AMRRemoteMediaController()
+        remoteController.bind(to: store)
+        remoteController.onRemoteCommandCompleted = { activeStore in
+            await liveController.syncImmediatelyAfterIntent(with: activeStore)
+        }
+        store.onSystemMediaSyncRequested = { activeStore in
+            remoteController.sync(with: activeStore)
+            liveController.enqueueSync(with: activeStore)
+            AMRPhoneWatchBridge.shared.pushContextIfNeeded()
+        }
+        AMRPhoneWatchBridge.shared.bind(to: store)
         AMRPlaybackIntentDispatcher.shared.bind(to: store)
+        AMRPlaybackIntentDispatcher.shared.onAfterCommandExecuted = { activeStore in
+            remoteController.sync(with: activeStore, isSceneActive: UIApplication.shared.applicationState == .active)
+            await liveController.syncImmediatelyAfterIntent(with: activeStore)
+        }
         AMRAppShortcutsProvider.updateAppShortcutParameters()
         _session = State(initialValue: store)
-    }
-
-    private struct SystemSyncTrigger: Equatable {
-        let connectionState: AMRConnectionState
-        let preferLockScreen: Bool
-        let preferHardwareVolume: Bool
-        let serverAllowsLockScreen: Bool
-        let trackId: String?
-        let trackName: String?
-        let artistName: String?
-        let artworkUrl: String?
-        let isFavorited: Bool
-        let qualityPill: String
-        let isPlaying: Bool
-        let progressBucket: Int
-        let durationBucket: Int
-        let isVolumeAvailable: Bool
-        let ambientTint: [Int]?
-    }
-
-    private var systemSyncTrigger: SystemSyncTrigger {
-        let safePos = session.playerStatus.position.isFinite ? max(0, session.playerStatus.position) : 0
-        let safeDur = session.playerStatus.duration.isFinite ? max(0, session.playerStatus.duration) : 0
-        return SystemSyncTrigger(
-            connectionState: session.connectionState,
-            preferLockScreen: session.preferLockScreenControls,
-            preferHardwareVolume: session.preferHardwareVolumeControls,
-            serverAllowsLockScreen: session.deviceAuth?.lockScreenControls ?? true,
-            trackId: session.playerStatus.track?.id,
-            trackName: session.playerStatus.track?.name,
-            artistName: session.playerStatus.track?.artist,
-            artworkUrl: session.playerStatus.track?.artworkUrl,
-            isFavorited: session.playerStatus.track?.favorited ?? false,
-            qualityPill: session.playerStatus.shortQualityPill,
-            isPlaying: session.playerStatus.isPlaying,
-            progressBucket: Int((safePos / 15.0).rounded(.down)),
-            durationBucket: Int(safeDur.rounded()),
-            isVolumeAvailable: session.playerStatus.isVolumeControlAvailable,
-            ambientTint: session.ambientRGB.first
-        )
+        _liveActivityController = State(initialValue: liveController)
+        _remoteMediaController = State(initialValue: remoteController)
     }
 
     var body: some Scene {
         WindowGroup {
             RootRouterView(session: session)
-                .id(session.uiLanguageRevision)
+                .environment(\.locale, AMRLocalization.currentLocale)
                 .preferredColorScheme(.dark)
                 .tint(.primary)
                 .task {
+                    appDelegate.remoteMediaController = remoteMediaController
+                    appDelegate.liveActivityController = liveActivityController
                     AMRPlaybackIntentDispatcher.shared.bind(to: session)
                     remoteMediaController.bind(to: session)
+                    AMRPhoneWatchBridge.shared.bind(to: session)
+                    session.onSystemMediaSyncRequested = { [remoteMediaController, liveActivityController] activeStore in
+                        remoteMediaController.sync(with: activeStore)
+                        liveActivityController.enqueueSync(with: activeStore)
+                        AMRPhoneWatchBridge.shared.pushContextIfNeeded()
+                    }
                     #if DEBUG
                     if ProcessInfo.processInfo.arguments.contains("--landscape"),
                        let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
@@ -109,15 +101,13 @@ struct AMRClientApp: App {
                     liveActivityController.enqueueSync(with: session)
                     remoteMediaController.sync(with: session, isSceneActive: scenePhase == .active)
                 }
-                .onChange(of: systemSyncTrigger) { _, _ in
-                    remoteMediaController.sync(with: session, isSceneActive: scenePhase == .active)
-                    liveActivityController.enqueueSync(with: session)
-                }
                 .onOpenURL { url in
                     if url.scheme?.lowercased() == "amr", url.host?.lowercased() == "open" {
+                        let target = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+                        session.pendingDeepLinkTarget = target
                         NotificationCenter.default.post(
                             name: Notification.Name("AMRDeepLinkOpenNotification"),
-                            object: url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+                            object: target
                         )
                         return
                     }
@@ -128,11 +118,20 @@ struct AMRClientApp: App {
                     }
                 }
                 .onChange(of: scenePhase) { _, newPhase in
+                    session.setSceneForeground(newPhase != .background)
                     remoteMediaController.sync(with: session, isSceneActive: newPhase == .active)
-                    if newPhase == .active {
+                    switch newPhase {
+                    case .active:
                         Task {
                             await session.handleScenePhaseActive()
+                            liveActivityController.enqueueSync(with: session)
+                            remoteMediaController.sync(with: session, isSceneActive: true)
+                            AMRPhoneWatchBridge.shared.pushContextIfNeeded()
                         }
+                    case .background, .inactive:
+                        break
+                    @unknown default:
+                        break
                     }
                 }
         }
@@ -148,8 +147,17 @@ private struct RootRouterView: View {
 
     var body: some View {
         Group {
-            if session.shouldShowWelcome {
+            if (!session.isInitialStartupComplete && session.activeHostProfile == nil && !session.isDemoMode)
+                || (session.isColdLaunchHandshakeMaskActive && !session.canDisplayConnectedShell) {
+                OLEDTheme.canvasBackground.ignoresSafeArea()
+            } else if session.shouldShowWelcome {
                 WelcomeConnectionView(session: session)
+            } else if case .awaitingApproval(let profile, let auth) = session.connectionState {
+                PendingAuthorizationView(session: session, profile: profile, auth: auth)
+            } else if session.deviceAuth?.removed == true, case .failed = session.connectionState {
+                ReconnectOverlayView(session: session, state: session.connectionState)
+            } else if session.canDisplayConnectedShell {
+                MainShellView(session: session)
             } else {
                 switch session.connectionState {
                 case .connected, .demo:
@@ -159,10 +167,13 @@ private struct RootRouterView: View {
                 case .connecting, .authenticating, .reconnecting, .failed:
                     ReconnectOverlayView(session: session, state: session.connectionState)
                 case .disconnected:
-                    WelcomeConnectionView(session: session)
+                    if session.activeHostProfile != nil {
+                        ReconnectOverlayView(session: session, state: session.connectionState)
+                    } else {
+                        WelcomeConnectionView(session: session)
+                    }
                 }
             }
         }
-        .animation(.easeInOut(duration: 0.25), value: session.connectionState)
     }
 }

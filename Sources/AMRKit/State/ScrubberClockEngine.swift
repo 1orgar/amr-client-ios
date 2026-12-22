@@ -27,6 +27,7 @@ public struct ScrubberClockEngine: Sendable, Equatable {
         let clampedPosition = max(0, min(clampedDuration > 0 ? clampedDuration : position, position))
         self.duration = clampedDuration
 
+        let previousPosition = self.position(at: now)
         let playStateChanged = (self.isPlaying != isPlaying)
         self.isPlaying = isPlaying
 
@@ -36,6 +37,10 @@ public struct ScrubberClockEngine: Sendable, Equatable {
         }
 
         if isScrubbing {
+            if playStateChanged {
+                self.anchorPosition = previousPosition
+                self.anchorDate = now
+            }
             return
         }
 
@@ -46,7 +51,7 @@ public struct ScrubberClockEngine: Sendable, Equatable {
                     seekGraceUntil = nil
                 } else {
                     if playStateChanged {
-                        self.anchorPosition = self.position(at: now)
+                        self.anchorPosition = previousPosition
                         self.anchorDate = now
                     }
                     return
@@ -57,8 +62,7 @@ public struct ScrubberClockEngine: Sendable, Equatable {
             }
         }
 
-        let currentInterpolated = self.position(at: now)
-        let drift = abs(currentInterpolated - clampedPosition)
+        let drift = abs(previousPosition - clampedPosition)
 
         if trackChanged || playStateChanged || drift >= 0.85 || clampedPosition < 1.0 {
             self.anchorPosition = clampedPosition
@@ -84,7 +88,7 @@ public struct ScrubberClockEngine: Sendable, Equatable {
         anchorPosition = clamped
         anchorDate = now
         seekGraceTarget = clamped
-        seekGraceUntil = now.addingTimeInterval(1.25)
+        seekGraceUntil = now.addingTimeInterval(3.5)
     }
 
     public mutating func cancelScrubbing() {

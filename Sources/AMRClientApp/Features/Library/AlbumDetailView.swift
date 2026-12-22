@@ -16,6 +16,7 @@ public struct AlbumDetailView: View {
     @State private var detail: AlbumInfo?
     @State private var sourceOverride: String?
     @State private var isLoading = true
+    @State private var loadErrorText: String?
     @State private var actionTrack: TrackInfo?
     @State private var activeSelectedAlbum: AlbumInfo?
     @State private var trackPendingRemoval: TrackInfo?
@@ -96,28 +97,19 @@ public struct AlbumDetailView: View {
         }
         let displayCount = tracks.isEmpty ? (activeAlbum.trackCount ?? 0) : tracks.count
         if displayCount > 0 {
-            parts.append(
-                AMRLocalization.format(
-                    "album.track_count",
-                    en: "%d tracks",
-                    ru: "%d треков",
-                    displayCount
-                )
-            )
+            parts.append(AMRLocalization.tracksCount(displayCount))
         }
         if !isCompleteInLibrary,
            activeAlbum.isLibraryView != true,
            libraryTrackCount > 0,
            catalogTrackCount > libraryTrackCount {
-            parts.append(
-                AMRLocalization.format(
-                    "album.partial_inline",
-                    en: "%d of %d tracks in Library",
-                    ru: "%d из %d треков в медиатеке",
-                    libraryTrackCount,
-                    catalogTrackCount
-                )
-            )
+            if AMRLocalization.isRussian {
+                let word = AMRLocalization.ruGenitiveTracksWord(forTotal: catalogTrackCount)
+                parts.append("\(libraryTrackCount) из \(catalogTrackCount) \(word) в медиатеке")
+            } else {
+                let word = catalogTrackCount == 1 ? "track" : "tracks"
+                parts.append("\(libraryTrackCount) of \(catalogTrackCount) \(word) in Library")
+            }
         }
         return parts.joined(separator: " • ")
     }
@@ -137,6 +129,7 @@ public struct AlbumDetailView: View {
                             ArtistDetailView(
                                 session: session,
                                 artist: ArtistInfo(name: activeAlbum.artist, artwork: activeAlbum.artwork),
+                                initialSource: "catalog",
                                 onLaunchSonicBridge: onLaunchSonicBridge
                             )
                         } label: {
@@ -182,7 +175,7 @@ public struct AlbumDetailView: View {
             )
         }
         .confirmationDialog(
-            AMRLocalization.format("album.confirm_delete", en: "Remove album “%@” from your Music Library?", ru: "Удалить альбом «%@» из медиатеки Music?", activeAlbum.name),
+            AMRLocalization.format("album.confirm_delete", en: "Remove album “%@” from your Apple Music Library?", ru: "Удалить альбом «%@» из медиатеки Apple Music?", activeAlbum.name),
             isPresented: $showRemoveAlbumConfirm,
             titleVisibility: .visible
         ) {
@@ -197,8 +190,8 @@ public struct AlbumDetailView: View {
         .confirmationDialog(
             AMRLocalization.format(
                 "track.confirm_delete",
-                en: "Remove “%@” from your Music Library?",
-                ru: "Удалить «%@» из медиатеки Music?",
+                en: "Remove “%@” from your Apple Music Library?",
+                ru: "Удалить «%@» из медиатеки Apple Music?",
                 trackPendingRemoval?.name ?? ""
             ),
             isPresented: Binding(
@@ -207,7 +200,7 @@ public struct AlbumDetailView: View {
             ),
             titleVisibility: .visible
         ) {
-            Button(AMRLocalization.string("track.action.remove_lib", en: "Remove from Library", ru: "Удалить из медиатеки"), role: .destructive) {
+            Button(AMRLocalization.string("track.confirm_remove_btn", en: "Remove from Library", ru: "Удалить из медиатеки"), role: .destructive) {
                 if let target = trackPendingRemoval {
                     trackPendingRemoval = nil
                     Task {
@@ -231,25 +224,35 @@ public struct AlbumDetailView: View {
                 },
                 onLaunchSonicBridge: onLaunchSonicBridge
             )
+            .environment(\.openInlineBooklet, nil)
         }
         .sheet(isPresented: $showBooklet) {
             BookletSheetView(booklet: booklet, transport: session.currentTransport, session: session)
+                .environment(\.openInlineBooklet, nil)
         }
     }
 
     private func reloadAlbumAndBooklet() async {
         isLoading = true
+        loadErrorText = nil
         let resolvedId = (album.catalogAlbumId?.isEmpty == false ? album.catalogAlbumId : nil) ?? album.id
-        async let detailFetch = try? session.fetchAlbumDetail(for: album, source: activeSource)
         async let bookletFetch = session.cachedOrFetchBooklet(
             albumId: resolvedId,
             album: album.name,
             artist: album.artist
         )
-        if let fetched = await detailFetch {
+        do {
+            let fetched = try await session.fetchAlbumDetail(for: album, source: activeSource)
+            guard !Task.isCancelled else { return }
             detail = fetched
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled else { return }
+            loadErrorText = error.localizedDescription
         }
         let resolvedBooklet = await bookletFetch
+        guard !Task.isCancelled else { return }
         booklet = (resolvedBooklet?.isAvailable == true) ? resolvedBooklet : nil
         isLoading = false
     }
@@ -344,6 +347,61 @@ public struct AlbumDetailView: View {
                     }
                     .buttonStyle(.plain)
 
+                    // 2b & 2c. Bulk Queue Actions (`#btn-detail-play-next`, `#btn-detail-add-queue`)
+                    if !tracks.isEmpty {
+                        Button {
+                            HapticsManager.transportAction()
+                            let enriched = tracks.map { t -> TrackInfo in
+                                var copy = t
+                                if copy.artist.isEmpty { copy.artist = activeAlbum.artist }
+                                if copy.album.isEmpty { copy.album = activeAlbum.name }
+                                if copy.artworkUrl.isEmpty { copy.artworkUrl = activeAlbum.artwork }
+                                return copy
+                            }
+                            Task { await session.playTracksNext(enriched, title: activeAlbum.name) }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "text.line.first.and.arrowtriangle.forward")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text(AMRLocalization.string("detail.play_next", en: "Play Next", ru: "Включить далее"))
+                                    .font(.system(size: 13.5, weight: .semibold))
+                            }
+                            .foregroundStyle(OLEDTheme.primaryText)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(OLEDTheme.surfaceCard, in: Capsule())
+                            .overlay(Capsule().stroke(OLEDTheme.hairlineBorder, lineWidth: 1))
+                            .singleLineNoWrap(fixedHorizontal: true)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            HapticsManager.tap()
+                            let enriched = tracks.map { t -> TrackInfo in
+                                var copy = t
+                                if copy.artist.isEmpty { copy.artist = activeAlbum.artist }
+                                if copy.album.isEmpty { copy.album = activeAlbum.name }
+                                if copy.artworkUrl.isEmpty { copy.artworkUrl = activeAlbum.artwork }
+                                return copy
+                            }
+                            Task { await session.addTracksToQueue(enriched, title: activeAlbum.name) }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "text.append")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text(AMRLocalization.string("detail.add_queue", en: "Add to Queue", ru: "В очередь"))
+                                    .font(.system(size: 13.5, weight: .semibold))
+                            }
+                            .foregroundStyle(OLEDTheme.primaryText)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(OLEDTheme.surfaceCard, in: Capsule())
+                            .overlay(Capsule().stroke(OLEDTheme.hairlineBorder, lineWidth: 1))
+                            .singleLineNoWrap(fixedHorizontal: true)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
                     // 3. Add to Library / Add Full Album (`#btn-add-playlist-library`)
                     if canModifyLibrary && !isCompleteInLibrary {
                         Button {
@@ -425,19 +483,20 @@ public struct AlbumDetailView: View {
     }
 
     private func partialLibraryBanner(catalogCount: Int) -> some View {
-        HStack(spacing: 12) {
-            Text(
-                AMRLocalization.format(
-                    "album.partial_library",
-                    en: "%d of %d tracks saved in Library",
-                    ru: "В медиатеке сохранено %d из %d треков",
-                    tracks.count,
-                    catalogCount
-                )
-            )
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(OLEDTheme.primaryText)
-            .lineLimit(2)
+        let partialText: String = {
+            if AMRLocalization.isRussian {
+                let word = AMRLocalization.ruGenitiveTracksWord(forTotal: catalogCount)
+                return "В медиатеке сохранено \(tracks.count) из \(catalogCount) \(word)"
+            }
+            let word = catalogCount == 1 ? "track" : "tracks"
+            return "\(tracks.count) of \(catalogCount) \(word) saved in Library"
+        }()
+
+        return HStack(spacing: 12) {
+            Text(partialText)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(OLEDTheme.primaryText)
+                .lineLimit(2)
 
             Spacer(minLength: 8)
 
@@ -496,16 +555,42 @@ public struct AlbumDetailView: View {
                 .tint(.white)
                 .frame(maxWidth: .infinity, minHeight: 140)
         } else if tracks.isEmpty {
-            Text(AMRLocalization.string("album.no_tracks", en: "No tracks returned by server.", ru: "Список треков пуст."))
+            VStack(alignment: .leading, spacing: 10) {
+                Text(
+                    loadErrorText
+                        ?? AMRLocalization.string("album.no_tracks", en: "No tracks returned by server.", ru: "Список треков пуст.")
+                )
                 .font(.subheadline)
-                .foregroundStyle(OLEDTheme.secondaryText)
-                .padding(.vertical, 16)
+                .foregroundStyle(loadErrorText != nil ? OLEDTheme.amberWarn : OLEDTheme.secondaryText)
+
+                if loadErrorText != nil {
+                    Button {
+                        HapticsManager.tap()
+                        Task { await reloadAlbumAndBooklet() }
+                    } label: {
+                        Label(
+                            AMRLocalization.string("common.retry", en: "Retry", ru: "Повторить"),
+                            systemImage: "arrow.clockwise"
+                        )
+                        .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(OLEDTheme.primaryText)
+                }
+            }
+            .padding(.vertical, 16)
         } else {
             VStack(spacing: 0) {
                 ForEach(Array(tracks.enumerated()), id: \.offset) { idx, track in
-                    let isPlayingCurrent = session.playerStatus.track?.name == track.name
-                        && session.playerStatus.track?.artist == track.artist
-                    let trackIsSaved = (track.isLocal == true) || session.isTrackInLibrary(track)
+                    let resolvedTrackArtist = track.artist.isEmpty ? activeAlbum.artist : track.artist
+                    let normalizedTrack: TrackInfo = {
+                        var copy = track
+                        if copy.artist.isEmpty { copy.artist = resolvedTrackArtist }
+                        if copy.album.isEmpty { copy.album = activeAlbum.name }
+                        return copy
+                    }()
+                    let isPlayingCurrent = session.isCurrentTrack(normalizedTrack)
+                    let trackIsSaved = (track.isLocal == true) || session.isTrackInLibrary(normalizedTrack)
                     let showSavedBadge = trackIsSaved && activeSource != "library" && !isCompleteInLibrary
 
                     HStack(spacing: 10) {
@@ -515,7 +600,7 @@ public struct AlbumDetailView: View {
                                     .font(.system(size: 12, weight: .bold))
                                     .foregroundStyle(OLEDTheme.emerald)
                             } else {
-                                Text(String(format: "%d", idx + 1))
+                                Text(verbatim: String(format: "%d", idx + 1))
                                     .font(.caption.monospacedDigit().weight(.semibold))
                                     .foregroundStyle(OLEDTheme.tertiaryText)
                             }
@@ -568,45 +653,49 @@ public struct AlbumDetailView: View {
                             if trackIsSaved || activeSource == "library" || isCompleteInLibrary {
                                 Button {
                                     HapticsManager.tap()
-                                    trackPendingRemoval = track
+                                    trackPendingRemoval = normalizedTrack
                                 } label: {
                                     Image(systemName: "trash")
                                         .font(.system(size: 13, weight: .medium))
                                         .foregroundStyle(OLEDTheme.tertiaryText)
-                                        .frame(width: 28, height: 28)
+                                        .frame(width: 36, height: 40)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel(AMRLocalization.string("track.action.remove_lib", en: "Remove Track from Library", ru: "Удалить трек из медиатеки"))
                             } else {
                                 Button {
                                     HapticsManager.tap()
                                     Task {
-                                        await session.addToLibrary(track)
+                                        await session.addToLibrary(normalizedTrack)
                                         await reloadAlbumAndBooklet()
                                     }
                                 } label: {
                                     Image(systemName: "plus.circle")
                                         .font(.system(size: 15, weight: .semibold))
                                         .foregroundStyle(OLEDTheme.secondaryText)
-                                        .frame(width: 28, height: 28)
+                                        .frame(width: 36, height: 40)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel(AMRLocalization.string("track.action.add_lib", en: "Add Track to Library", ru: "Добавить трек в медиатеку"))
                             }
                         }
 
                         Button {
                             HapticsManager.tap()
-                            var enriched = track
-                            if enriched.album.isEmpty { enriched.album = activeAlbum.name }
-                            if enriched.artist.isEmpty { enriched.artist = activeAlbum.artist }
+                            var enriched = normalizedTrack
                             if enriched.artworkUrl.isEmpty { enriched.artworkUrl = activeAlbum.artwork }
                             actionTrack = enriched
                         } label: {
                             Image(systemName: "ellipsis")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(OLEDTheme.secondaryText)
-                                .frame(width: 30, height: 30)
+                                .frame(width: 38, height: 40)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(AMRLocalization.string("track.actions.title", en: "Track Actions", ru: "Действия с треком"))
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 11)

@@ -67,7 +67,7 @@ public struct SpectralAnalysisInfo: Codable, Sendable, Equatable {
         isEnabled: Bool = true,
         isCached: Bool = false,
         verdict: String = "analyzing",
-        verdictTitle: String = "Spectral Analysis...",
+        verdictTitle: String = AMRLocalization.string("signal.spectral.analyzing", en: "Spectral Analysis…", ru: "Спектральный анализ…"),
         verdictDescription: String = "",
         isAuthentic: Bool = true,
         sampleRate: Int = 44100,
@@ -128,7 +128,8 @@ public struct SpectralAnalysisInfo: Codable, Sendable, Equatable {
         self.isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
         self.isCached = try container.decodeIfPresent(Bool.self, forKey: .isCached) ?? false
         self.verdict = try container.decodeIfPresent(String.self, forKey: .verdict) ?? "analyzing"
-        self.verdictTitle = try container.decodeIfPresent(String.self, forKey: .verdictTitle) ?? "Spectral Analysis..."
+        self.verdictTitle = try container.decodeIfPresent(String.self, forKey: .verdictTitle)
+            ?? AMRLocalization.string("signal.spectral.analyzing", en: "Spectral Analysis…", ru: "Спектральный анализ…")
         self.verdictDescription = try container.decodeIfPresent(String.self, forKey: .verdictDescription) ?? ""
         self.isAuthentic = try container.decodeIfPresent(Bool.self, forKey: .isAuthentic) ?? true
         self.sampleRate = try container.decodeIfPresent(Int.self, forKey: .sampleRate) ?? 44100
@@ -170,6 +171,7 @@ public struct TrackInfo: Codable, Sendable, Identifiable, Equatable, Hashable {
     public var artworkDataBase64: String?
     public var favorited: Bool
     public var isLocal: Bool?
+    public var inLibrary: Bool?
     public var playedCount: Int?
     public var playedDate: Double?
     public var dateAdded: Double?
@@ -182,6 +184,133 @@ public struct TrackInfo: Codable, Sendable, Identifiable, Equatable, Hashable {
     public var bitRate: Int?
     public var catalogId: String?
     public var persistentId: String?
+
+    public var isLikelyInLibrary: Bool {
+        inLibrary == true || isLocal == true
+    }
+
+    /// Canonical track identity signature matching AMR PWA `getCanonicalTrackSignature(t)`.
+    /// Used to deduplicate same-track artwork URL upgrades and Vision palette lookups across ID changes.
+    public var canonicalTrackSignature: String {
+        let normArtist = Self.normalizedMatchToken(artist)
+        let normName = Self.normalizedMatchToken(name)
+        if !normName.isEmpty || !normArtist.isEmpty {
+            return "\(normArtist)|\(normName)"
+        }
+        if let cat = Self.extractStableCatalogId(catalogId: catalogId, id: id) {
+            return "cid:\(cat)"
+        }
+        let trimmedId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedId.isEmpty ? "" : "id:\(trimmedId)"
+    }
+
+    /// Best-available artwork path matching AMR PWA `getArtworkSrc`:
+    /// 1) Explicit `artworkUrl`
+    /// 2) Embedded `data:image/jpeg;base64,<artworkDataBase64>`
+    /// 3) Local track endpoint `/api/artwork/track?id=<numericId>`
+    /// 4) Catalog/metadata search fallback `/api/artwork/search?name=...&artist=...&album=...&cid=...`
+    public var resolvedArtworkPath: String {
+        let direct = artworkUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !direct.isEmpty {
+            return direct
+        }
+        if let b64 = artworkDataBase64?.trimmingCharacters(in: .whitespacesAndNewlines), !b64.isEmpty {
+            if b64.hasPrefix("data:") {
+                return b64
+            }
+            return "data:image/jpeg;base64,\(b64)"
+        }
+        if isLocal == true, let numId = numericId, numId > 0 {
+            return "/api/artwork/track?id=\(numId)"
+        }
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAlbum = album.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty || !cleanArtist.isEmpty else {
+            return ""
+        }
+        var items: [URLQueryItem] = []
+        if !cleanName.isEmpty { items.append(URLQueryItem(name: "name", value: cleanName)) }
+        if !cleanArtist.isEmpty { items.append(URLQueryItem(name: "artist", value: cleanArtist)) }
+        if !cleanAlbum.isEmpty { items.append(URLQueryItem(name: "album", value: cleanAlbum)) }
+        if let cid = Self.extractNumericCatalogId(catalogId: catalogId, id: id) {
+            items.append(URLQueryItem(name: "cid", value: cid))
+        }
+        var comps = URLComponents()
+        comps.path = "/api/artwork/search"
+        comps.queryItems = items
+        return comps.string ?? ""
+    }
+
+    private static func extractNumericCatalogId(catalogId: String?, id: String) -> String? {
+        for raw in [catalogId ?? "", id] {
+            var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.lowercased().hasPrefix("catalog:") {
+                trimmed = String(trimmed.dropFirst("catalog:".count))
+            }
+            if trimmed.count >= 7, trimmed.allSatisfy(\.isNumber) {
+                return trimmed
+            }
+        }
+        return nil
+    }
+
+    /// Collision-free track identity match matching AMR PWA `tracksMatchClient`:
+    /// prioritizes stable Apple Music catalog IDs and persistent hex IDs before falling back to title + artist.
+    public func matchesTrack(_ other: TrackInfo) -> Bool {
+        let lhsCat = Self.extractStableCatalogId(catalogId: catalogId, id: id)
+        let rhsCat = Self.extractStableCatalogId(catalogId: other.catalogId, id: other.id)
+        if let lhsCat, let rhsCat {
+            return lhsCat == rhsCat
+        }
+        let lhsPid = Self.extractStablePersistentHex(persistentId)
+        let rhsPid = Self.extractStablePersistentHex(other.persistentId)
+        if let lhsPid, let rhsPid {
+            return lhsPid == rhsPid
+        }
+        if let lhsNum = numericId, let rhsNum = other.numericId, lhsNum >= 5_000_000, rhsNum >= 5_000_000 {
+            return lhsNum == rhsNum
+        }
+        let lhsName = Self.normalizedMatchToken(name)
+        let rhsName = Self.normalizedMatchToken(other.name)
+        guard !lhsName.isEmpty, lhsName == rhsName else { return false }
+        if let lhsNum = numericId, let rhsNum = other.numericId, lhsNum > 0, lhsNum == rhsNum {
+            return true
+        }
+        let lhsArtist = Self.normalizedMatchToken(artist)
+        let rhsArtist = Self.normalizedMatchToken(other.artist)
+        if !lhsArtist.isEmpty, !rhsArtist.isEmpty {
+            return lhsArtist == rhsArtist
+        }
+        return true
+    }
+
+    private static func extractStableCatalogId(catalogId: String?, id: String) -> String? {
+        for raw in [catalogId ?? "", id] {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if trimmed.count >= 7, trimmed.allSatisfy(\.isNumber) {
+                return trimmed
+            }
+            if trimmed.hasPrefix("i."), trimmed.count > 4 {
+                return trimmed
+            }
+        }
+        return nil
+    }
+
+    private static func extractStablePersistentHex(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let upper = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard (8...32).contains(upper.count), upper.allSatisfy(\.isHexDigit) else { return nil }
+        return upper
+    }
+
+    private static func normalizedMatchToken(_ raw: String) -> String {
+        raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+    }
 
     public var formattedDuration: String {
         guard duration > 0 else { return "0:00" }
@@ -226,6 +355,8 @@ public struct TrackInfo: Codable, Sendable, Identifiable, Equatable, Hashable {
         case favorited
         case isLocal = "is_local"
         case isLocalCamel = "isLocal"
+        case inLibrary = "in_library"
+        case inLibraryCamel = "inLibrary"
         case playedCount = "played_count"
         case playedDate = "played_date"
         case dateAdded = "date_added"
@@ -252,6 +383,7 @@ public struct TrackInfo: Codable, Sendable, Identifiable, Equatable, Hashable {
         artworkDataBase64: String? = nil,
         favorited: Bool = false,
         isLocal: Bool? = true,
+        inLibrary: Bool? = nil,
         playedCount: Int? = nil,
         playedDate: Double? = nil,
         dateAdded: Double? = nil,
@@ -276,6 +408,7 @@ public struct TrackInfo: Codable, Sendable, Identifiable, Equatable, Hashable {
         self.artworkDataBase64 = artworkDataBase64
         self.favorited = favorited
         self.isLocal = isLocal
+        self.inLibrary = inLibrary
         self.playedCount = playedCount
         self.playedDate = playedDate
         self.dateAdded = dateAdded
@@ -314,6 +447,8 @@ public struct TrackInfo: Codable, Sendable, Identifiable, Equatable, Hashable {
         self.favorited = try container.decodeIfPresent(Bool.self, forKey: .favorited) ?? false
         self.isLocal = try container.decodeIfPresent(Bool.self, forKey: .isLocal)
             ?? container.decodeIfPresent(Bool.self, forKey: .isLocalCamel)
+        self.inLibrary = try container.decodeIfPresent(Bool.self, forKey: .inLibrary)
+            ?? container.decodeIfPresent(Bool.self, forKey: .inLibraryCamel)
         self.playedCount = try container.decodeIfPresent(Int.self, forKey: .playedCount)
         self.playedDate = try container.decodeIfPresent(Double.self, forKey: .playedDate)
         self.dateAdded = try container.decodeIfPresent(Double.self, forKey: .dateAdded)
@@ -341,6 +476,7 @@ public struct TrackInfo: Codable, Sendable, Identifiable, Equatable, Hashable {
         try container.encodeIfPresent(artworkDataBase64, forKey: .artworkDataBase64)
         try container.encode(favorited, forKey: .favorited)
         try container.encodeIfPresent(isLocal, forKey: .isLocal)
+        try container.encodeIfPresent(inLibrary, forKey: .inLibrary)
         try container.encodeIfPresent(playedCount, forKey: .playedCount)
         try container.encodeIfPresent(playedDate, forKey: .playedDate)
         try container.encodeIfPresent(dateAdded, forKey: .dateAdded)
@@ -418,6 +554,26 @@ public struct PlayerStatus: Codable, Sendable, Equatable {
     public var sourceSampleRate: Int?
     public var sourceBitDepth: Int?
     public var sourceBitRate: Int?
+    public var isStereoMasterEnforced: Bool?
+    public var stopAfterCurrent: Bool?
+    public var ampPoweredOn: Bool?
+    public var ampWarmingUp: Bool?
+    public var ampWarmupRemainingSec: Int?
+    public var ampPowerOnDelaySec: Int?
+    public var ampIdleStandbySec: Int?
+    public var ampEndpoint: String?
+    public var ampReconnecting: Bool?
+    public var ampReconnectAttempt: Int?
+    public var ampNextRetrySec: Int?
+    public var ampLastError: String?
+    public var dspConfiguredMode: String?
+    public var hiresBridgeInstalled: Bool?
+    public var dspTrellisOrder: Int?
+    public var dspTrellisBranches: Int?
+    public var dspConfiguredTrellisBranches: Int?
+    public var dspTrellisGovernorActive: Bool?
+    public var isUpnpNativeDsd: Bool?
+    public var upnpDsdContainer: String?
 
     enum CodingKeys: String, CodingKey {
         case playerState = "player_state"
@@ -479,13 +635,33 @@ public struct PlayerStatus: Codable, Sendable, Equatable {
         case sourceSampleRate = "source_sample_rate"
         case sourceBitDepth = "source_bit_depth"
         case sourceBitRate = "source_bit_rate"
+        case isStereoMasterEnforced = "stereo_master_enforced"
+        case stopAfterCurrent = "stop_after_current"
+        case ampPoweredOn = "amp_powered_on"
+        case ampWarmingUp = "amp_warming_up"
+        case ampWarmupRemainingSec = "amp_warmup_remaining_sec"
+        case ampPowerOnDelaySec = "amp_power_on_delay_sec"
+        case ampIdleStandbySec = "amp_idle_standby_sec"
+        case ampEndpoint = "amp_endpoint"
+        case ampReconnecting = "amp_reconnecting"
+        case ampReconnectAttempt = "amp_reconnect_attempt"
+        case ampNextRetrySec = "amp_next_retry_sec"
+        case ampLastError = "amp_last_error"
+        case dspConfiguredMode = "dsp_configured_mode"
+        case hiresBridgeInstalled = "hires_bridge_installed"
+        case dspTrellisOrder = "dsp_trellis_order"
+        case dspTrellisBranches = "dsp_trellis_branches"
+        case dspConfiguredTrellisBranches = "dsp_configured_trellis_branches"
+        case dspTrellisGovernorActive = "dsp_trellis_governor_active"
+        case isUpnpNativeDsd = "is_upnp_native_dsd"
+        case upnpDsdContainer = "upnp_dsd_container"
     }
 
     public init(
         playerState: String = "stopped",
         position: Double = 0,
         duration: Double = 0,
-        volume: Int = 50,
+        volume: Int = 25,
         shuffle: Bool = false,
         repeatMode: String = "off",
         playlist: String = "Music",
@@ -540,7 +716,27 @@ public struct PlayerStatus: Codable, Sendable, Equatable {
         loadingStage: String? = nil,
         sourceSampleRate: Int? = nil,
         sourceBitDepth: Int? = nil,
-        sourceBitRate: Int? = nil
+        sourceBitRate: Int? = nil,
+        isStereoMasterEnforced: Bool? = nil,
+        stopAfterCurrent: Bool? = nil,
+        ampPoweredOn: Bool? = nil,
+        ampWarmingUp: Bool? = nil,
+        ampWarmupRemainingSec: Int? = nil,
+        ampPowerOnDelaySec: Int? = nil,
+        ampIdleStandbySec: Int? = nil,
+        ampEndpoint: String? = nil,
+        ampReconnecting: Bool? = nil,
+        ampReconnectAttempt: Int? = nil,
+        ampNextRetrySec: Int? = nil,
+        ampLastError: String? = nil,
+        dspConfiguredMode: String? = nil,
+        hiresBridgeInstalled: Bool? = nil,
+        dspTrellisOrder: Int? = nil,
+        dspTrellisBranches: Int? = nil,
+        dspConfiguredTrellisBranches: Int? = nil,
+        dspTrellisGovernorActive: Bool? = nil,
+        isUpnpNativeDsd: Bool? = nil,
+        upnpDsdContainer: String? = nil
     ) {
         self.playerState = playerState
         self.position = position
@@ -601,6 +797,26 @@ public struct PlayerStatus: Codable, Sendable, Equatable {
         self.sourceSampleRate = sourceSampleRate
         self.sourceBitDepth = sourceBitDepth
         self.sourceBitRate = sourceBitRate
+        self.isStereoMasterEnforced = isStereoMasterEnforced
+        self.stopAfterCurrent = stopAfterCurrent
+        self.ampPoweredOn = ampPoweredOn
+        self.ampWarmingUp = ampWarmingUp
+        self.ampWarmupRemainingSec = ampWarmupRemainingSec
+        self.ampPowerOnDelaySec = ampPowerOnDelaySec
+        self.ampIdleStandbySec = ampIdleStandbySec
+        self.ampEndpoint = ampEndpoint
+        self.ampReconnecting = ampReconnecting
+        self.ampReconnectAttempt = ampReconnectAttempt
+        self.ampNextRetrySec = ampNextRetrySec
+        self.ampLastError = ampLastError
+        self.dspConfiguredMode = dspConfiguredMode
+        self.hiresBridgeInstalled = hiresBridgeInstalled
+        self.dspTrellisOrder = dspTrellisOrder
+        self.dspTrellisBranches = dspTrellisBranches
+        self.dspConfiguredTrellisBranches = dspConfiguredTrellisBranches
+        self.dspTrellisGovernorActive = dspTrellisGovernorActive
+        self.isUpnpNativeDsd = isUpnpNativeDsd
+        self.upnpDsdContainer = upnpDsdContainer
     }
 
     public init(from decoder: Decoder) throws {
@@ -608,7 +824,7 @@ public struct PlayerStatus: Codable, Sendable, Equatable {
         self.playerState = try container.decodeIfPresent(String.self, forKey: .playerState) ?? "stopped"
         self.position = try container.decodeIfPresent(Double.self, forKey: .position) ?? 0
         self.duration = try container.decodeIfPresent(Double.self, forKey: .duration) ?? 0
-        self.volume = try container.decodeIfPresent(Int.self, forKey: .volume) ?? 50
+        self.volume = container.decodeFlexibleIntIfPresent(forKey: .volume) ?? 25
         self.shuffle = try container.decodeIfPresent(Bool.self, forKey: .shuffle) ?? false
         self.repeatMode = try container.decodeIfPresent(String.self, forKey: .repeatMode) ?? "off"
         self.playlist = try container.decodeIfPresent(String.self, forKey: .playlist) ?? ""
@@ -664,6 +880,26 @@ public struct PlayerStatus: Codable, Sendable, Equatable {
         self.sourceSampleRate = try container.decodeIfPresent(Int.self, forKey: .sourceSampleRate)
         self.sourceBitDepth = try container.decodeIfPresent(Int.self, forKey: .sourceBitDepth)
         self.sourceBitRate = try container.decodeIfPresent(Int.self, forKey: .sourceBitRate)
+        self.isStereoMasterEnforced = try container.decodeIfPresent(Bool.self, forKey: .isStereoMasterEnforced)
+        self.stopAfterCurrent = try container.decodeIfPresent(Bool.self, forKey: .stopAfterCurrent)
+        self.ampPoweredOn = try container.decodeIfPresent(Bool.self, forKey: .ampPoweredOn)
+        self.ampWarmingUp = try container.decodeIfPresent(Bool.self, forKey: .ampWarmingUp)
+        self.ampWarmupRemainingSec = try container.decodeIfPresent(Int.self, forKey: .ampWarmupRemainingSec)
+        self.ampPowerOnDelaySec = try container.decodeIfPresent(Int.self, forKey: .ampPowerOnDelaySec)
+        self.ampIdleStandbySec = try container.decodeIfPresent(Int.self, forKey: .ampIdleStandbySec)
+        self.ampEndpoint = try container.decodeIfPresent(String.self, forKey: .ampEndpoint)
+        self.ampReconnecting = try container.decodeIfPresent(Bool.self, forKey: .ampReconnecting)
+        self.ampReconnectAttempt = try container.decodeIfPresent(Int.self, forKey: .ampReconnectAttempt)
+        self.ampNextRetrySec = try container.decodeIfPresent(Int.self, forKey: .ampNextRetrySec)
+        self.ampLastError = try container.decodeIfPresent(String.self, forKey: .ampLastError)
+        self.dspConfiguredMode = try container.decodeIfPresent(String.self, forKey: .dspConfiguredMode)
+        self.hiresBridgeInstalled = try container.decodeIfPresent(Bool.self, forKey: .hiresBridgeInstalled)
+        self.dspTrellisOrder = try container.decodeIfPresent(Int.self, forKey: .dspTrellisOrder)
+        self.dspTrellisBranches = try container.decodeIfPresent(Int.self, forKey: .dspTrellisBranches)
+        self.dspConfiguredTrellisBranches = try container.decodeIfPresent(Int.self, forKey: .dspConfiguredTrellisBranches)
+        self.dspTrellisGovernorActive = try container.decodeIfPresent(Bool.self, forKey: .dspTrellisGovernorActive)
+        self.isUpnpNativeDsd = try container.decodeIfPresent(Bool.self, forKey: .isUpnpNativeDsd)
+        self.upnpDsdContainer = try container.decodeIfPresent(String.self, forKey: .upnpDsdContainer)
     }
 
     public var isPlaying: Bool {
@@ -672,6 +908,85 @@ public struct PlayerStatus: Codable, Sendable, Equatable {
 
     public var isExternalAmpActive: Bool {
         isVolumeLockedTo100 && (ampVolumeControlEnabled == true)
+    }
+
+    public var isAmpWarmingUp: Bool {
+        isExternalAmpActive && (ampWarmingUp == true)
+    }
+
+    public var isExternalAmpVolumeInteractive: Bool {
+        guard isExternalAmpActive else { return true }
+        return (ampConnected == true) && (ampPoweredOn != false) && (ampWarmingUp != true)
+    }
+
+    public var isSpatialAtmos: Bool {
+        let upper = audioQuality.uppercased()
+        return upper.contains("ATMOS") || upper.contains("DOLBY") || upper.contains("SPATIAL")
+    }
+
+    /// True while AMRMac is waiting for initial HLS / CoreAudio format lock or buffering a cloud stream,
+    /// even if `sourceSampleRate` still holds the previous pipeline rate.
+    public var isAwaitingFormatDetection: Bool {
+        let q = audioQuality.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty { return false }
+        let pendingTokens = [
+            "detecting", "определение",
+            "buffering", "буферизация",
+            "waiting for", "ожидание cdn",
+            "loading via amr buffer", "загрузка через буфер",
+            "starting cloud", "запуск из облака"
+        ]
+        return pendingTokens.contains { q.contains($0) }
+    }
+
+    /// True when DSD modulation is configured (`sdm_dop`) yet the actual output dropped below DSD64
+    /// (PCM fallback) or is capped at DSD64 while playing a Hi-Res (> 48 kHz) source.
+    public var isInsufficientDsd: Bool {
+        guard dspMode == "sdm_dop" else { return false }
+        if let outRate = dspOutputSampleRate, outRate > 0, outRate < 2_822_400 {
+            return true
+        }
+        let srcHz = sourceSampleRate ?? 0
+        if srcHz > 48_500, let outRate = dspOutputSampleRate, outRate > 0, outRate <= 3_072_000 {
+            return true
+        }
+        return false
+    }
+
+    public var localizedAmpOfflineReason: String? {
+        guard let raw = ampLastError?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let lower = raw.lowercased()
+        if lower.contains("reset by peer") || lower.contains("errno 54") || lower.contains("code=54") {
+            return AMRLocalization.string(
+                "amp.err.reset",
+                en: "Amplifier closed the TCP connection (another client or network module reset)",
+                ru: "Усилитель сбросил TCP-соединение (возможен другой клиент или перезапуск сетевого модуля)"
+            )
+        }
+        if lower.contains("connection refused") || lower.contains("errno 61") || lower.contains("code=61") {
+            return AMRLocalization.string(
+                "amp.err.refused",
+                en: "Port refused connection (check amplifier Standby / Network Control setting)",
+                ru: "Порт отклонил подключение (проверьте режим Standby / Network Control на усилителе)"
+            )
+        }
+        if lower.contains("timed out") || lower.contains("timeout") {
+            return AMRLocalization.string(
+                "amp.err.timeout",
+                en: "Connection timed out (amplifier did not respond on LAN)",
+                ru: "Превышено время ожидания ответа усилителя в локальной сети"
+            )
+        }
+        if lower.contains("unreachable") || lower.contains("no route") || lower.contains("host is down") {
+            return AMRLocalization.string(
+                "amp.err.unreachable",
+                en: "Amplifier host unreachable on local network",
+                ru: "Усилитель недоступен в локальной сети (проверьте питание и IP-адрес)"
+            )
+        }
+        return raw
     }
 
     /// True whenever the user can adjust playback/amplifier volume; false when system volume is locked
@@ -695,6 +1010,15 @@ public struct PlayerStatus: Codable, Sendable, Equatable {
     }
 
     public var shortQualityPill: String {
+        if isStreamStalled == true {
+            return AMRLocalization.string("player.badge.cdn_short", en: "CDN Wait", ru: "Ожидание CDN")
+        }
+        if isAwaitingFormatDetection || (isBuffering == true && (position < 0.3 || sourceSampleRate == nil)) {
+            return AMRLocalization.string("player.badge.detecting_short", en: "Detecting…", ru: "Анализ…")
+        }
+        if isSpatialAtmos {
+            return "Dolby Atmos"
+        }
         let q = audioQuality
         if q.contains("192") { return "Hi-Res 24/192" }
         if q.contains("176.4") || q.contains("176") { return "Hi-Res 24/176" }
@@ -703,54 +1027,159 @@ public struct PlayerStatus: Codable, Sendable, Equatable {
         if q.contains("48") { return "ALAC 24/48" }
         if q.contains("44.1") { return "ALAC 16/44.1" }
         if q.contains("AAC") { return "AAC 256" }
+        if q.uppercased().contains("MP3") { return "MP3" }
         return q
     }
 
     public enum QualityVerificationTier: Sendable, Equatable {
         case unverified
         case verified
+        case conversion
         case warning
         case degraded
     }
 
-    /// Verification color tier matching PWA `#audio-quality-badge` (`.quality-ok`, `.quality-warn`, `.quality-bad`).
+    /// Verification color tier matching PWA `#audio-quality-badge` (`.quality-ok`, `.quality-convert`, `.quality-warn`, `.quality-bad`).
     public var pwaQualityVerificationTier: QualityVerificationTier {
         if isStreamStalled == true {
             return .warning
         }
+        if isBuffering == true || isAwaitingFormatDetection {
+            return .unverified
+        }
+
+        let qUpper = audioQuality.uppercased()
+        let isLossy = qUpper.contains("AAC") || qUpper.contains("MP3") || isSpatialAtmos
+        let isDspActive = (dspMode != nil && dspMode != "passthrough" && !(dspMode?.isEmpty ?? true))
+        let srcHz = sourceSampleRate ?? 0
+        let dacHz = audioDeviceSampleRate.map { Int($0.rounded()) } ?? 0
+        let dspOutHz = dspOutputSampleRate ?? 0
+        let devRateHz = dspOutHz > 0 ? dspOutHz : dacHz
+        let isHardwareMatched = isBitPerfect == true || isDspActive || (srcHz > 0 && dacHz > 0 && abs(srcHz - dacHz) <= 500)
+        let isLossyUpsampled = isLossy && (
+            isDspActive
+            || devRateHz > (srcHz > 0 ? srcHz : 44_100) + 500
+            || ((audioDeviceBitDepth ?? 0) > 16 && !isHardwareMatched)
+        )
+        let isStdRateDspConversion = isDspActive && !isLossy && (
+            (dspMode == "sdm_dop" && (srcHz == 0 || srcHz <= 48_500))
+            || (dspMode != "sdm_dop" && dspOutHz > max(srcHz, 48_000))
+        )
+
         if let spec = spectralAnalysis, spec.isEnabled && spec.verdict != "analyzing" {
             let v = spec.verdict.lowercased()
             if v.contains("upsampled") || v.contains("lossy") || v.contains("fake") || spec.isAuthentic == false {
                 return .degraded
             }
-            if spec.isZeroPadded {
+            if isInsufficientDsd || isLossyUpsampled {
                 return .warning
             }
-            if isBitPerfect == false && (dspMode == nil || dspMode == "passthrough") {
+            if !isLossy && !isDspActive && srcHz > 0 && srcHz <= 48_000 && dacHz > 48_000 {
                 return .warning
+            }
+            if spec.isZeroPadded || (!isLossy && !isHardwareMatched) {
+                return .warning
+            }
+            if isStdRateDspConversion {
+                return .conversion
             }
             return .verified
         }
-        if isBitPerfect == true {
+
+        // Immediate verification when spectral analysis is disabled or still analyzing:
+        if isSpatialAtmos || isInsufficientDsd || isLossyUpsampled {
+            return .warning
+        }
+        if !isLossy && !isDspActive && srcHz > 0 && srcHz <= 48_000 && dacHz > 48_000 {
+            return .warning
+        }
+        if isStdRateDspConversion {
+            return .conversion
+        }
+        if let spec = spectralAnalysis, spec.isEnabled && spec.verdict == "analyzing" {
+            return .unverified
+        }
+        if isBitPerfect == true || isDspActive {
             return .verified
         }
         return .unverified
     }
 
+    /// Compares two `PlayerStatus` snapshots ignoring continuously fluctuating 1 Hz DSP/CPU/DRC floats
+    /// and playback `position`, preventing app-wide `@Observable` SwiftUI invalidation storms during steady playback.
+    public func isEquivalentExcludingVolatileTelemetry(to other: PlayerStatus) -> Bool {
+        var lhs = self
+        var rhs = other
+        lhs.position = 0
+        rhs.position = 0
+        lhs.dspCpuLoadPercent = nil
+        rhs.dspCpuLoadPercent = nil
+        lhs.dspRingBufferFillPercent = nil
+        rhs.dspRingBufferFillPercent = nil
+        lhs.lateNightDrcGainDb = nil
+        rhs.lateNightDrcGainDb = nil
+        lhs.masteringDeclipRestoredDb = nil
+        rhs.masteringDeclipRestoredDb = nil
+        lhs.masteringDeesserGainDb = nil
+        rhs.masteringDeesserGainDb = nil
+        lhs.ampSoundCheckGainDb = nil
+        rhs.ampSoundCheckGainDb = nil
+        return lhs == rhs
+    }
+
+    /// True if Lock Screen / `MPNowPlayingInfoCenter` visible fields match, avoiding redundant 1 Hz IPC writes.
+    public func isNowPlayingMetadataEquivalent(to other: PlayerStatus) -> Bool {
+        playerState == other.playerState
+            && isPlaying == other.isPlaying
+            && isRadio == other.isRadio
+            && isBuffering == other.isBuffering
+            && isStagingBuffer == other.isStagingBuffer
+            && abs(duration - other.duration) < 0.5
+            && track?.id == other.track?.id
+            && track?.name == other.track?.name
+            && track?.artist == other.track?.artist
+            && track?.album == other.track?.album
+            && track?.artworkUrl == other.track?.artworkUrl
+            && track?.favorited == other.track?.favorited
+            && isVolumeControlAvailable == other.isVolumeControlAvailable
+    }
+
     /// Exact uppercase Signal Path / DAC header pill text matching PWA `formatDacPill()` + `dspBadge`.
     public var pwaQualityBadgeText: String {
+        let khzUnit = AMRLocalization.pick(en: "KHZ", ru: "КГЦ")
+        let bitUnit = AMRLocalization.pick(en: "BIT", ru: "БИТ")
+        let kbpsUnit = AMRLocalization.pick(en: "KBPS", ru: "КБИТ/С")
+
         if isStreamStalled == true {
             return AMRLocalization.string("player.badge.cdn_wait", en: "CDN TIMEOUT • 0 KBPS", ru: "ОЖИДАНИЕ CDN • 0 КБИТ/С")
+        }
+        if isAwaitingFormatDetection {
+            let trimmed = audioQuality.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed.uppercased()
+            }
+            return AMRLocalization.string("player.badge.detecting_format", en: "DETECTING FORMAT…", ru: "ОПРЕДЕЛЕНИЕ ФОРМАТА…")
         }
         if isBuffering == true && (position < 0.3 || sourceSampleRate == nil) {
             return AMRLocalization.string("player.badge.starting_cloud", en: "STARTING CLOUD STREAM…", ru: "ЗАПУСК ИЗ ОБЛАКА…")
         }
+        if isSpatialAtmos {
+            let rateHz = sourceSampleRate ?? audioDeviceSampleRate.map { Int($0.rounded()) } ?? 48_000
+            let khz = Double(rateHz) / 1000.0
+            let khzStr = khz.truncatingRemainder(dividingBy: 1) == 0
+                ? String(format: "%.0f %@", khz, khzUnit)
+                : String(format: "%.1f %@", khz, khzUnit)
+            let downmixWord = AMRLocalization.pick(en: "DOWNMIX", ru: "ДАУНМИКС")
+            return "DOLBY ATMOS • \(khzStr) \(downmixWord)"
+        }
         if let dspMode, dspMode != "passthrough", !dspMode.isEmpty,
            let badge = dspBadge?.trimmingCharacters(in: .whitespacesAndNewlines),
            !badge.isEmpty, badge.lowercased() != "bit-perfect" {
-            if dspMode == "hq_nos_pcm", let outRate = dspOutputSampleRate, outRate > 0, !badge.lowercased().contains("khz") {
+            if dspMode == "hq_nos_pcm", let outRate = dspOutputSampleRate, outRate > 0, !badge.lowercased().contains("khz") && !badge.lowercased().contains("кгц") {
                 let khz = Double(outRate) / 1000.0
-                let khzText = khz.truncatingRemainder(dividingBy: 1) == 0 ? String(format: "%.0f KHZ", khz) : String(format: "%.1f KHZ", khz)
+                let khzText = khz.truncatingRemainder(dividingBy: 1) == 0
+                    ? String(format: "%.0f %@", khz, khzUnit)
+                    : String(format: "%.1f %@", khz, khzUnit)
                 return "\(badge.uppercased()) · \(khzText)"
             }
             return badge.uppercased()
@@ -762,13 +1191,15 @@ public struct PlayerStatus: Codable, Sendable, Equatable {
 
         if qUpper.contains("AAC") {
             let kbps = sourceBitRate ?? 256
-            return "AAC • \(kbps) KBPS"
+            return "AAC • \(kbps) \(kbpsUnit)"
         }
 
         if let rateHz, rateHz > 0 {
             let khz = Double(rateHz) / 1000.0
-            let khzStr = khz.truncatingRemainder(dividingBy: 1) == 0 ? String(format: "%.0f KHZ", khz) : String(format: "%.1f KHZ", khz)
-            let bitStr = (bits ?? 0) > 0 ? " / \(bits!)-BIT" : ""
+            let khzStr = khz.truncatingRemainder(dividingBy: 1) == 0
+                ? String(format: "%.0f %@", khz, khzUnit)
+                : String(format: "%.1f %@", khz, khzUnit)
+            let bitStr = (bits ?? 0) > 0 ? " / \(bits!)-\(bitUnit)" : ""
             let prefix = (isBitPerfect == true) ? "BIT-PERFECT" : "LOSSLESS"
             return "\(prefix) • \(khzStr)\(bitStr)"
         }

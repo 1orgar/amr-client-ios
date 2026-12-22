@@ -45,7 +45,11 @@ extension KeyedDecodingContainer {
             return intVal
         }
         if let doubleVal = try? decodeIfPresent(Double.self, forKey: key), doubleVal.isFinite {
-            return Int(doubleVal.rounded())
+            let rounded = doubleVal.rounded()
+            if rounded >= Double(Int.min) && rounded < Double(Int.max) {
+                return Int(rounded)
+            }
+            return nil
         }
         if let stringVal = try? decodeIfPresent(String.self, forKey: key) {
             let trimmed = stringVal.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -53,7 +57,10 @@ extension KeyedDecodingContainer {
                 return exact
             }
             if let parsedDouble = Double(trimmed), parsedDouble.isFinite {
-                return Int(parsedDouble.rounded())
+                let rounded = parsedDouble.rounded()
+                if rounded >= Double(Int.min) && rounded < Double(Int.max) {
+                    return Int(rounded)
+                }
             }
         }
         return nil
@@ -77,17 +84,18 @@ extension KeyedDecodingContainer {
 
     /// Decodes either a 0...255 byte integer or a normalized 0.0...1.0 float (as sent by AMRMac WLED).
     func decodeByteLevelIfPresent(forKey key: Key) -> Int? {
-        if let intVal = try? decodeIfPresent(Int.self, forKey: key) {
-            return min(255, max(0, intVal))
-        }
         if let doubleVal = try? decodeIfPresent(Double.self, forKey: key), doubleVal.isFinite {
-            let scaled = (0.0...1.0).contains(doubleVal) ? doubleVal * 255.0 : doubleVal
+            let scaled = (doubleVal > 0.0 && doubleVal <= 1.0) ? doubleVal * 255.0 : doubleVal
             return min(255, max(0, Int(scaled.rounded())))
+        }
+        if let intVal = try? decodeIfPresent(Int.self, forKey: key) {
+            if intVal == 1 { return 255 }
+            return min(255, max(0, intVal))
         }
         if let stringVal = try? decodeIfPresent(String.self, forKey: key),
            let parsed = Double(stringVal.trimmingCharacters(in: .whitespacesAndNewlines)),
            parsed.isFinite {
-            let scaled = (0.0...1.0).contains(parsed) ? parsed * 255.0 : parsed
+            let scaled = (parsed > 0.0 && parsed <= 1.0) ? parsed * 255.0 : parsed
             return min(255, max(0, Int(scaled.rounded())))
         }
         return nil

@@ -8,11 +8,12 @@ public struct SearchAndAIContentView: View {
     @Binding var searchText: String
     @Binding var bridgeFromQuery: String
     public var bridgeTriggerToken: Int
+    public var genreTriggerToken: Int
     public var initialQuery: String?
     public var isDesktopSplit: Bool
 
     @State private var scope: SearchScope = .all
-    @State private var bridgeToQuery: String = "Daft Punk — Veridis Quo"
+    @State private var bridgeToQuery: String = ""
     @State private var bridgeSteps: Int = 12
     @State private var searchResults: SearchResponse?
     @State private var accumulatedSongs: [TrackInfo] = []
@@ -21,19 +22,24 @@ public struct SearchAndAIContentView: View {
     @State private var requestCounter = 1
     @State private var isLoading = false
     @State private var isLoadingMore = false
+    @State private var errorMessage: String?
     @State private var promptRotationSeed = 0
     @State private var savedPlaylistKey: String?
     @State private var debounceTask: Task<Void, Never>?
     @State private var actionTrack: TrackInfo?
     @State private var selectedAlbum: AlbumInfo?
     @State private var selectedPlaylist: PlaylistInfo?
+    @State private var selectedArtist: ArtistInfo?
     @State private var didApplyInitialQuery = false
+    @State private var lastHandledBridgeToken = 0
+    @State private var lastHandledGenreToken = 0
 
     public init(
         session: AMRSessionStore,
         searchText: Binding<String>,
         bridgeFromQuery: Binding<String>,
         bridgeTriggerToken: Int = 0,
+        genreTriggerToken: Int = 0,
         initialQuery: String? = nil,
         isDesktopSplit: Bool = false
     ) {
@@ -41,6 +47,7 @@ public struct SearchAndAIContentView: View {
         _searchText = searchText
         _bridgeFromQuery = bridgeFromQuery
         self.bridgeTriggerToken = bridgeTriggerToken
+        self.genreTriggerToken = genreTriggerToken
         self.initialQuery = initialQuery
         self.isDesktopSplit = isDesktopSplit
     }
@@ -173,10 +180,28 @@ public struct SearchAndAIContentView: View {
         .onChange(of: searchText) { _, newValue in
             handleSearchTextChanged(newValue)
         }
-        .onChange(of: bridgeTriggerToken) { _, newValue in
-            if newValue > 0 && session.isAICuratorEnabled {
+        .onChange(of: bridgeTriggerToken, initial: true) { _, newValue in
+            if newValue > 0 && newValue != lastHandledBridgeToken && session.isAICuratorEnabled {
+                lastHandledBridgeToken = newValue
+                selectedAlbum = nil
+                selectedPlaylist = nil
+                selectedArtist = nil
                 scope = .bridge
             }
+        }
+        .onChange(of: genreTriggerToken, initial: true) { _, newValue in
+            if newValue > 0 && newValue != lastHandledGenreToken {
+                lastHandledGenreToken = newValue
+                selectedAlbum = nil
+                selectedPlaylist = nil
+                selectedArtist = nil
+                scope = .all
+                runSearch(offset: 0)
+            }
+        }
+        .onDisappear {
+            debounceTask?.cancel()
+            debounceTask = nil
         }
         .onChange(of: session.isAICuratorEnabled) { _, enabled in
             if !enabled && (scope == .ai || scope == .bridge) {
@@ -187,6 +212,12 @@ public struct SearchAndAIContentView: View {
 #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("--search-scope-bridge") {
                 scope = .bridge
+                if bridgeFromQuery.isEmpty {
+                    bridgeFromQuery = "Acoustic Jazz"
+                }
+                if bridgeToQuery.isEmpty {
+                    bridgeToQuery = "Daft Punk — Veridis Quo"
+                }
                 return
             }
 #endif
@@ -197,14 +228,38 @@ public struct SearchAndAIContentView: View {
             }
         }
         .navigationDestination(item: $selectedAlbum) { album in
-            AlbumDetailView(session: session, album: album)
+            AlbumDetailView(
+                session: session,
+                album: album,
+                onLaunchSonicBridge: { seed in
+                    selectedAlbum = nil
+                    bridgeFromQuery = seed
+                    if session.isAICuratorEnabled {
+                        scope = .bridge
+                    }
+                }
+            )
         }
         .navigationDestination(item: $selectedPlaylist) { playlist in
             PlaylistDetailView(
                 session: session,
                 playlist: playlist,
-                onNavigateToAlbum: { selectedAlbum = $0 },
                 onLaunchSonicBridge: { seed in
+                    selectedPlaylist = nil
+                    bridgeFromQuery = seed
+                    if session.isAICuratorEnabled {
+                        scope = .bridge
+                    }
+                }
+            )
+        }
+        .navigationDestination(item: $selectedArtist) { artist in
+            ArtistDetailView(
+                session: session,
+                artist: artist,
+                initialSource: "catalog",
+                onLaunchSonicBridge: { seed in
+                    selectedArtist = nil
                     bridgeFromQuery = seed
                     if session.isAICuratorEnabled {
                         scope = .bridge
@@ -224,6 +279,7 @@ public struct SearchAndAIContentView: View {
                     }
                 }
             )
+            .environment(\.openInlineBooklet, nil)
         }
     }
 
@@ -277,6 +333,10 @@ public struct SearchAndAIContentView: View {
         } else if scope == .ai {
             if let aiResult {
                 aiCuratedResultsSection(aiResult)
+            } else if let errorMessage {
+                errorRetryCard(errorMessage) {
+                    runAICurate(prompt: trimmedQuery, autoPlay: false)
+                }
             } else {
                 aiCuratorLandingCard
             }
@@ -284,6 +344,10 @@ public struct SearchAndAIContentView: View {
             catalogResultsSection(searchResults)
         } else if !trimmedQuery.isEmpty && isLoading {
             loadingBanner(AMRLocalization.string("search.loading.catalog", en: "Searching Apple Music catalog...", ru: "Поиск в каталоге Apple Music..."))
+        } else if !trimmedQuery.isEmpty, let errorMessage {
+            errorRetryCard(errorMessage) {
+                runSearch(offset: 0)
+            }
         } else {
             emptySearchLanding
         }
@@ -318,33 +382,16 @@ public struct SearchAndAIContentView: View {
         let queueTitle = AMRLocalization.string("search.charts_title", en: "Apple Music Top Charts", ru: "Топ-чарты Apple Music")
 
         return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                sectionHeading(queueTitle)
-                Spacer()
-                actionPill(
-                    icon: "play.fill",
-                    title: AMRLocalization.string("search.play_all", en: "Play All", ru: "Слушать"),
-                    tint: OLEDTheme.crimsonLive
-                ) {
-                    HapticsManager.transportAction()
-                    Task {
-                        await session.playSearchResults(
-                            tracks: charts,
-                            startIndex: 0,
-                            shuffle: false,
-                            queueName: queueTitle,
-                            query: nil
-                        )
-                    }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    sectionHeading(queueTitle)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 8)
+                    chartsHeaderPills(charts: charts, queueTitle: queueTitle)
                 }
-
-                actionPill(
-                    icon: "text.append",
-                    title: AMRLocalization.string("queue.add_short", en: "To Queue", ru: "В очередь"),
-                    tint: OLEDTheme.primaryText
-                ) {
-                    HapticsManager.tap()
-                    Task { await session.appendTracksToQueue(charts) }
+                VStack(alignment: .leading, spacing: 8) {
+                    sectionHeading(queueTitle)
+                    chartsHeaderPills(charts: charts, queueTitle: queueTitle)
                 }
             }
 
@@ -357,6 +404,37 @@ public struct SearchAndAIContentView: View {
                 showLibraryBadge: true
             )
         }
+    }
+
+    private func chartsHeaderPills(charts: [TrackInfo], queueTitle: String) -> some View {
+        HStack(spacing: 8) {
+            actionPill(
+                icon: "play.fill",
+                title: AMRLocalization.string("search.play_all", en: "Play All", ru: "Слушать"),
+                tint: OLEDTheme.crimsonLive
+            ) {
+                HapticsManager.transportAction()
+                Task {
+                    await session.playSearchResults(
+                        tracks: charts,
+                        startIndex: 0,
+                        shuffle: false,
+                        queueName: queueTitle,
+                        query: nil
+                    )
+                }
+            }
+
+            actionPill(
+                icon: "text.append",
+                title: AMRLocalization.string("queue.add_short", en: "To Queue", ru: "В очередь"),
+                tint: OLEDTheme.primaryText
+            ) {
+                HapticsManager.tap()
+                Task { await session.appendTracksToQueue(charts) }
+            }
+        }
+        .fixedSize()
     }
 
     private func loadingBanner(_ message: String) -> some View {
@@ -414,7 +492,7 @@ public struct SearchAndAIContentView: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
-                Text(AMRLocalization.string("ai.landing.title", en: "Semantic Search & AI Prompt Curator", ru: "Умный поиск и Промпт-Куратор"))
+                Text(AMRLocalization.string("ai.landing.title", en: "Semantic Search & AI Prompt Curator", ru: "Умный поиск и ИИ-куратор"))
                     .font(.headline.weight(.bold))
                     .foregroundStyle(OLEDTheme.primaryText)
 
@@ -509,17 +587,25 @@ public struct SearchAndAIContentView: View {
             }
             .buttonStyle(.plain)
 
-            Button {
-                HapticsManager.selection()
-                Task { await session.togglePinAIPrompt(item) }
-            } label: {
-                Image(systemName: isPinned ? "star.fill" : "star")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(isPinned ? OLEDTheme.amberWarn : OLEDTheme.tertiaryText)
-                    .frame(width: 32, height: 32)
+            if session.isDemoMode || (session.deviceAuth?.allowLibraryModification ?? true) {
+                Button {
+                    HapticsManager.selection()
+                    Task { await session.togglePinAIPrompt(item) }
+                } label: {
+                    Image(systemName: isPinned ? "star.fill" : "star")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isPinned ? OLEDTheme.amberWarn : OLEDTheme.tertiaryText)
+                        .frame(width: 40, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 2)
+                .accessibilityLabel(
+                    isPinned
+                        ? AMRLocalization.string("ai.pinned_btn", en: "Pinned", ru: "В избранном")
+                        : AMRLocalization.string("ai.pin_btn", en: "Pin Vibe", ru: "Закрепить")
+                )
             }
-            .buttonStyle(.plain)
-            .padding(.trailing, 4)
         }
         .background(OLEDTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay(
@@ -542,6 +628,10 @@ public struct SearchAndAIContentView: View {
                         ru: "🌉 Расчёт 512-D маршрута Sonic Bridge..."
                     )
                 )
+            } else if let errorMessage {
+                errorRetryCard(errorMessage) {
+                    runSonicBridge(autoPlay: false)
+                }
             } else if let bridgeResult {
                 heroSessionCard(
                     badge: "🌉 \(bridgeResult.engine ?? "Sonic Bridge • 512-D SLERP")",
@@ -678,6 +768,10 @@ public struct SearchAndAIContentView: View {
                 Spacer()
             }
 
+            let canRunBridge = !bridgeFromQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !bridgeToQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !isLoading
+
             HStack(spacing: 10) {
                 Button {
                     runSonicBridge(autoPlay: false)
@@ -694,6 +788,7 @@ public struct SearchAndAIContentView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(OLEDTheme.cyanICE)
                 .foregroundStyle(.black)
+                .disabled(!canRunBridge)
 
                 Button {
                     runSonicBridge(autoPlay: true)
@@ -710,6 +805,7 @@ public struct SearchAndAIContentView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(OLEDTheme.crimsonLive)
                 .foregroundStyle(.white)
+                .disabled(!canRunBridge)
             }
 
             if !compact {
@@ -765,7 +861,7 @@ public struct SearchAndAIContentView: View {
             )
 
             if !result.songs.isEmpty {
-                sectionHeading(AMRLocalization.string("ai.songs", en: "Curated Tracks", ru: "Песни подборки"))
+                sectionHeading(AMRLocalization.string("ai.songs", en: "Curated Tracks", ru: "Треки подборки"))
                 songsListCard(
                     result.songs,
                     queueName: "✨ \(result.title)",
@@ -799,49 +895,21 @@ public struct SearchAndAIContentView: View {
                 emptyResultCard(AMRLocalization.string("search.nothing", en: "Nothing found", ru: "Ничего не найдено"))
             } else {
                 if !songs.isEmpty {
+                    let songsHeadingTitle = AMRLocalization.string("search.tracks", en: "Songs", ru: "Песни")
+                    let songsQueueTitle = AMRLocalization.format("search.queue_prefix", en: "Search: %@", ru: "Поиск: %@", trimmedQuery)
+
                     VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 8) {
-                            sectionHeading(AMRLocalization.string("search.tracks", en: "Songs", ru: "Песни"))
-                            Spacer()
-                            actionPill(
-                                icon: "play.fill",
-                                title: AMRLocalization.string("search.play_all", en: "Play All", ru: "Слушать"),
-                                tint: OLEDTheme.crimsonLive
-                            ) {
-                                HapticsManager.transportAction()
-                                Task {
-                                    await session.playSearchResults(
-                                        tracks: songs,
-                                        startIndex: 0,
-                                        shuffle: false,
-                                        queueName: AMRLocalization.format("search.queue_prefix", en: "Search: %@", ru: "Поиск: %@", trimmedQuery),
-                                        query: trimmedQuery
-                                    )
-                                }
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 8) {
+                                sectionHeading(songsHeadingTitle)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                Spacer(minLength: 8)
+                                songsHeaderActionPills(songs: songs, queueName: songsQueueTitle)
+                                    .fixedSize()
                             }
-                            actionPill(
-                                icon: "shuffle",
-                                title: AMRLocalization.string("common.shuffle", en: "Shuffle", ru: "Перемешать"),
-                                tint: OLEDTheme.primaryText
-                            ) {
-                                HapticsManager.transportAction()
-                                Task {
-                                    await session.playSearchResults(
-                                        tracks: songs,
-                                        startIndex: nil,
-                                        shuffle: true,
-                                        queueName: AMRLocalization.format("search.queue_prefix", en: "Search: %@", ru: "Поиск: %@", trimmedQuery),
-                                        query: trimmedQuery
-                                    )
-                                }
-                            }
-                            actionPill(
-                                icon: "text.append",
-                                title: AMRLocalization.string("queue.add_short", en: "To Queue", ru: "В очередь"),
-                                tint: OLEDTheme.primaryText
-                            ) {
-                                HapticsManager.tap()
-                                Task { await session.appendTracksToQueue(songs) }
+                            VStack(alignment: .leading, spacing: 8) {
+                                sectionHeading(songsHeadingTitle)
+                                songsHeaderActionPills(songs: songs, queueName: songsQueueTitle)
                             }
                         }
 
@@ -863,6 +931,7 @@ public struct SearchAndAIContentView: View {
                             Button {
                                 HapticsManager.selection()
                                 scope = .songs
+                                runSearch(offset: 0)
                             } label: {
                                 HStack {
                                     Text(AMRLocalization.string("search.all_songs", en: "All Songs", ru: "Все песни"))
@@ -919,10 +988,55 @@ public struct SearchAndAIContentView: View {
 
                 if !artists.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
-                        sectionHeading(AMRLocalization.string("search.artists", en: "Artists", ru: "Исполнители"))
+                        sectionHeading(AMRLocalization.string("search.artists", en: "Artists", ru: "Артисты"))
                         artistsListCard(artists)
                     }
                 }
+            }
+        }
+    }
+
+    private func songsHeaderActionPills(songs: [TrackInfo], queueName: String) -> some View {
+        WrappingPillsLayout(spacing: 8) {
+            actionPill(
+                icon: "play.fill",
+                title: AMRLocalization.string("search.play_all", en: "Play All", ru: "Слушать"),
+                tint: OLEDTheme.crimsonLive
+            ) {
+                HapticsManager.transportAction()
+                Task {
+                    await session.playSearchResults(
+                        tracks: songs,
+                        startIndex: 0,
+                        shuffle: false,
+                        queueName: queueName,
+                        query: trimmedQuery
+                    )
+                }
+            }
+            actionPill(
+                icon: "shuffle",
+                title: AMRLocalization.string("common.shuffle", en: "Shuffle", ru: "Перемешать"),
+                tint: OLEDTheme.primaryText
+            ) {
+                HapticsManager.transportAction()
+                Task {
+                    await session.playSearchResults(
+                        tracks: songs,
+                        startIndex: nil,
+                        shuffle: true,
+                        queueName: queueName,
+                        query: trimmedQuery
+                    )
+                }
+            }
+            actionPill(
+                icon: "text.append",
+                title: AMRLocalization.string("queue.add_short", en: "To Queue", ru: "В очередь"),
+                tint: OLEDTheme.primaryText
+            ) {
+                HapticsManager.tap()
+                Task { await session.appendTracksToQueue(songs) }
             }
         }
     }
@@ -938,7 +1052,7 @@ public struct SearchAndAIContentView: View {
                     AMRLocalization.format(
                         "search.ai_curate_banner",
                         en: "✨ Curate AI mix for “%@”",
-                        ru: "✨ Собрать AI-подборку по запросу «%@»",
+                        ru: "✨ Собрать ИИ-подборку по запросу «%@»",
                         query
                     )
                 )
@@ -1045,7 +1159,7 @@ public struct SearchAndAIContentView: View {
                             }
                         }
 
-                        if let pinItem {
+                        if let pinItem, session.isDemoMode || (session.deviceAuth?.allowLibraryModification ?? true) {
                             let isPinned = isPromptPinned(pinItem.prompt)
                             actionPill(
                                 icon: isPinned ? "star.fill" : "star",
@@ -1059,17 +1173,19 @@ public struct SearchAndAIContentView: View {
                             }
                         }
 
-                        actionPill(
-                            icon: isSaved ? "checkmark" : "plus",
-                            title: isSaved
-                                ? AMRLocalization.string("ai.saved_playlist", en: "Saved", ru: "Добавлено")
-                                : AMRLocalization.string("ai.save_playlist", en: "To Playlists", ru: "В плейлисты"),
-                            tint: isSaved ? OLEDTheme.emerald : OLEDTheme.cyanICE
-                        ) {
-                            guard !isSaved else { return }
-                            HapticsManager.tap()
-                            savedPlaylistKey = playlistSaveName
-                            Task { await session.savePlaylistToLibrary(name: playlistSaveName, tracks: songs) }
+                        if session.deviceAuth?.allowLibraryModification ?? true {
+                            actionPill(
+                                icon: isSaved ? "checkmark" : "plus",
+                                title: isSaved
+                                    ? AMRLocalization.string("ai.saved_playlist", en: "Saved", ru: "Добавлено")
+                                    : AMRLocalization.string("ai.save_playlist", en: "To Playlists", ru: "В плейлисты"),
+                                tint: isSaved ? OLEDTheme.emerald : OLEDTheme.cyanICE
+                            ) {
+                                guard !isSaved else { return }
+                                HapticsManager.tap()
+                                savedPlaylistKey = playlistSaveName
+                                Task { await session.savePlaylistToLibrary(name: playlistSaveName, tracks: songs) }
+                            }
                         }
 
                         actionPill(
@@ -1106,7 +1222,7 @@ public struct SearchAndAIContentView: View {
             ForEach(Array(songs.enumerated()), id: \.offset) { idx, track in
                 HStack(spacing: 10) {
                     if showStepNumbers {
-                        Text(String(format: "%02d", idx + 1))
+                        Text(verbatim: String(format: "%02d", idx + 1))
                             .font(.caption.monospacedDigit().weight(.bold))
                             .foregroundStyle(OLEDTheme.cyanICE)
                             .frame(width: 24)
@@ -1152,7 +1268,7 @@ public struct SearchAndAIContentView: View {
 
     private func albumsGrid(_ albums: [AlbumInfo]) -> some View {
         LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 14) {
-            ForEach(albums) { album in
+            ForEach(albums, id: \.stableId) { album in
                 Button {
                     HapticsManager.tap()
                     selectedAlbum = album
@@ -1197,7 +1313,7 @@ public struct SearchAndAIContentView: View {
                     || session.playlists.contains { $0.name.caseInsensitiveCompare(playlist.name) == .orderedSame }
                 let baseSub = playlist.curatorName ?? (
                     playlist.trackCount > 0
-                        ? AMRLocalization.format("playlist.track_count", en: "%d tracks", ru: "%d треков", playlist.trackCount)
+                        ? AMRLocalization.tracksCount(playlist.trackCount)
                         : "Apple Music"
                 )
                 let sub = isInLib
@@ -1268,9 +1384,7 @@ public struct SearchAndAIContentView: View {
                 HStack(spacing: 12) {
                     Button {
                         HapticsManager.tap()
-                        searchText = artist.name
-                        scope = .songs
-                        runSearch(offset: 0)
+                        selectedArtist = artist
                     } label: {
                         HStack(spacing: 12) {
                             ArtworkImageView(
@@ -1288,7 +1402,7 @@ public struct SearchAndAIContentView: View {
                                     .foregroundStyle(OLEDTheme.primaryText)
                                     .lineLimit(1)
 
-                                Text(artist.genre?.isEmpty == false ? (artist.genre ?? "") : AMRLocalization.string("search.artist_role", en: "Artist", ru: "Исполнитель"))
+                                Text(artist.genre?.isEmpty == false ? (artist.genre ?? "") : AMRLocalization.string("search.artist_role", en: "Artist", ru: "Артист"))
                                     .font(.caption)
                                     .foregroundStyle(OLEDTheme.secondaryText)
                                     .lineLimit(1)
@@ -1301,7 +1415,7 @@ public struct SearchAndAIContentView: View {
 
                     Button {
                         HapticsManager.transportAction()
-                        Task { await session.createRadioFromArtist(artist.name) }
+                        Task { await session.createRadioFromArtist(artist.name, id: artist.id) }
                     } label: {
                         Image(systemName: "play.fill")
                             .font(.caption.weight(.bold))
@@ -1309,8 +1423,11 @@ public struct SearchAndAIContentView: View {
                             .frame(width: 30, height: 30)
                             .background(OLEDTheme.surfaceElevated, in: Circle())
                             .overlay(Circle().stroke(OLEDTheme.hairlineBorder, lineWidth: 1))
+                            .frame(width: 40, height: 40)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(AMRLocalization.string("artist.radio", en: "Artist Radio", ru: "Радио по артисту"))
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
@@ -1367,6 +1484,38 @@ public struct SearchAndAIContentView: View {
             .padding(.vertical, 42)
     }
 
+    private func errorRetryCard(_ message: String, onRetry: @escaping () -> Void) -> some View {
+        VStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.title3)
+                .foregroundStyle(OLEDTheme.amberWarn)
+            Text(message)
+                .font(.subheadline)
+                .foregroundStyle(OLEDTheme.secondaryText)
+                .multilineTextAlignment(.center)
+            Button {
+                HapticsManager.tap()
+                onRetry()
+            } label: {
+                Label(
+                    AMRLocalization.string("common.retry", en: "Retry", ru: "Повторить"),
+                    systemImage: "arrow.clockwise"
+                )
+                .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .tint(OLEDTheme.primaryText)
+        }
+        .frame(maxWidth: .infinity, alignment: .center)
+        .padding(.vertical, 28)
+        .padding(.horizontal, 16)
+        .background(OLEDTheme.surfaceCard, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(OLEDTheme.hairlineBorder, lineWidth: 1)
+        )
+    }
+
     // MARK: - Search & AI Actions
 
     private func handleSearchTextChanged(_ newValue: String) {
@@ -1380,6 +1529,7 @@ public struct SearchAndAIContentView: View {
         if q.isEmpty {
             searchResults = nil
             accumulatedSongs = []
+            errorMessage = nil
             if scope == .ai {
                 aiResult = nil
             }
@@ -1461,6 +1611,7 @@ public struct SearchAndAIContentView: View {
 
         requestCounter += 1
         let reqId = requestCounter
+        errorMessage = nil
         if offset == 0 {
             isLoading = true
         } else {
@@ -1470,23 +1621,30 @@ public struct SearchAndAIContentView: View {
         let currentScopeParam = scope.rawValue
         Task {
             defer {
-                isLoading = false
-                isLoadingMore = false
+                if reqId == requestCounter {
+                    isLoading = false
+                    isLoadingMore = false
+                }
             }
-            let response = try? await session.search(
-                query: query,
-                scope: currentScopeParam,
-                offset: offset,
-                limit: 25,
-                requestId: reqId
-            )
-            guard reqId == requestCounter, let response else { return }
-            if offset > 0 {
-                accumulatedSongs.append(contentsOf: response.songs)
-                searchResults = response
-            } else {
-                accumulatedSongs = response.songs
-                searchResults = response
+            do {
+                let response = try await session.search(
+                    query: query,
+                    scope: currentScopeParam,
+                    offset: offset,
+                    limit: 25,
+                    requestId: reqId
+                )
+                guard reqId == requestCounter else { return }
+                if offset > 0 {
+                    accumulatedSongs.append(contentsOf: response.songs)
+                    searchResults = response
+                } else {
+                    accumulatedSongs = response.songs
+                    searchResults = response
+                }
+            } catch {
+                guard reqId == requestCounter else { return }
+                errorMessage = error.localizedDescription
             }
         }
     }
@@ -1498,12 +1656,22 @@ public struct SearchAndAIContentView: View {
         requestCounter += 1
         let reqId = requestCounter
         isLoading = true
+        errorMessage = nil
         savedPlaylistKey = nil
         Task {
-            defer { isLoading = false }
-            let res = try? await session.curateAI(prompt: clean, autoPlay: autoPlay, requestId: reqId)
-            guard reqId == requestCounter else { return }
-            aiResult = res
+            defer {
+                if reqId == requestCounter {
+                    isLoading = false
+                }
+            }
+            do {
+                let res = try await session.curateAI(prompt: clean, autoPlay: autoPlay, requestId: reqId)
+                guard reqId == requestCounter else { return }
+                aiResult = res
+            } catch {
+                guard reqId == requestCounter else { return }
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -1515,18 +1683,28 @@ public struct SearchAndAIContentView: View {
         requestCounter += 1
         let reqId = requestCounter
         isLoading = true
+        errorMessage = nil
         savedPlaylistKey = nil
         Task {
-            defer { isLoading = false }
-            let res = try? await session.buildSonicBridge(
-                from: fromQ,
-                to: toQ,
-                steps: bridgeSteps,
-                autoPlay: autoPlay,
-                requestId: reqId
-            )
-            guard reqId == requestCounter else { return }
-            bridgeResult = res
+            defer {
+                if reqId == requestCounter {
+                    isLoading = false
+                }
+            }
+            do {
+                let res = try await session.buildSonicBridge(
+                    from: fromQ,
+                    to: toQ,
+                    steps: bridgeSteps,
+                    autoPlay: autoPlay,
+                    requestId: reqId
+                )
+                guard reqId == requestCounter else { return }
+                bridgeResult = res
+            } catch {
+                guard reqId == requestCounter else { return }
+                errorMessage = error.localizedDescription
+            }
         }
     }
 

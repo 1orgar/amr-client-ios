@@ -6,12 +6,42 @@ cd "$SCRIPT_DIR"
 
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 
-echo "🔧 Generating AMRClient.xcodeproj via XcodeGen..."
-xcodegen generate
-
 ACTION="${1:-test}"
 DEVICE_QUERY="${2:-${DEVICE_ID:-}}"
-SIM_NAME="${SIM_NAME:-iPhone 18 Pro}"
+
+if [ "$ACTION" != "devices" ]; then
+  echo "🔧 Generating AMRClient.xcodeproj via XcodeGen..."
+  xcodegen generate
+fi
+
+resolve_default_sim_name() {
+  python3 - <<'PY'
+import json, subprocess
+try:
+    raw = subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"], text=True)
+    data = json.loads(raw).get("devices", {})
+    preferred = ["iPhone 18 Pro", "iPhone 17 Pro", "iPhone 16 Pro"]
+    names = []
+    for runtime, devs in sorted(data.items(), reverse=True):
+        if "iOS" not in runtime:
+            continue
+        for d in devs:
+            if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                names.append(d["name"])
+    for p in preferred:
+        if p in names:
+            print(p)
+            raise SystemExit
+    if names:
+        print(names[0])
+        raise SystemExit
+except Exception:
+    pass
+print("iPhone 18 Pro")
+PY
+}
+
+SIM_NAME="${SIM_NAME:-$(resolve_default_sim_name)}"
 CONFIG="${CONFIGURATION:-Release}"
 BUNDLE_ID="org.ksholokhov.amr.ios"
 
@@ -37,7 +67,8 @@ with tempfile.NamedTemporaryFile(suffix=".json") as f:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    data = json.load(open(f.name))
+    with open(f.name, "r", encoding="utf-8") as jf:
+        data = json.load(jf)
 
 devices = []
 for d in data.get("result", {}).get("devices", []):
@@ -117,7 +148,7 @@ build_for_device() {
     -configuration "$CONFIG" \
     -destination "$dest" \
     -allowProvisioningUpdates \
-    build >&2
+    build >&2 || return 1
 
   local settings target_dir wrapper
   settings="$(xcodebuild \
@@ -138,6 +169,16 @@ case "$ACTION" in
       -project AMRClient.xcodeproj \
       -scheme AMRClientApp \
       -destination "$SIM_DEST" \
+      CODE_SIGNING_ALLOWED=NO \
+      build
+    ;;
+  watch)
+    WATCH_DEST="${WATCH_DEST:-generic/platform=watchOS Simulator}"
+    echo "⌚ Building AMRWatchApp for ${WATCH_DEST}..."
+    xcodebuild \
+      -project AMRClient.xcodeproj \
+      -scheme AMRWatchApp \
+      -destination "$WATCH_DEST" \
       CODE_SIGNING_ALLOWED=NO \
       build
     ;;
@@ -205,7 +246,7 @@ case "$ACTION" in
     fi
     ;;
   *)
-    echo "Usage: $0 [build|test|all|devices|device|archive|install|run] [device-udid-or-name]"
+    echo "Usage: $0 [build|watch|test|all|devices|device|archive|install|run] [device-udid-or-name]"
     exit 1
     ;;
 esac

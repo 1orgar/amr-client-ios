@@ -75,28 +75,101 @@ private struct LoopingPlayerUIViewRepresentable: UIViewRepresentable {
 }
 
 private final class LoopingVideoContainerUIView: UIView {
+    private struct PendingConfiguration {
+        let url: URL
+        let headers: [String: String]
+        let onReadyChanged: @Sendable (Bool) -> Void
+    }
+
     private let playerLayer = AVPlayerLayer()
     private var player: AVPlayer?
     private var readyObservation: NSKeyValueObservation?
     private var itemStatusObservation: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var lifecycleObservers: [NSObjectProtocol] = []
     private var currentURL: URL?
+    private var pendingConfiguration: PendingConfiguration?
     private var shouldBePlaying = false
+    private var isApplicationActive: Bool = true
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .clear
         playerLayer.videoGravity = .resizeAspectFill
         layer.addSublayer(playerLayer)
+        isApplicationActive = UIApplication.shared.applicationState == .active
+        registerLifecycleObservers()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
+    deinit {
+        for token in lifecycleObservers {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         playerLayer.frame = bounds
+    }
+
+    private func registerLifecycleObservers() {
+        let nc = NotificationCenter.default
+        lifecycleObservers.append(
+            nc.addObserver(
+                forName: UIApplication.willResignActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.suspendForInactiveState()
+                }
+            }
+        )
+        lifecycleObservers.append(
+            nc.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.suspendForInactiveState()
+                }
+            }
+        )
+        lifecycleObservers.append(
+            nc.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.resumeForActiveState()
+                }
+            }
+        )
+    }
+
+    /// Tears down `AVPlayer` synchronously before `runningboardd` transitions the process to background,
+    /// preventing `FigApplicationStateMonitor err=-19431` and freeing hardware video decoders while locked.
+    private func suspendForInactiveState() {
+        isApplicationActive = false
+        pendingConfiguration?.onReadyChanged(false)
+        destroyPlayerInstance()
+    }
+
+    private func resumeForActiveState() {
+        isApplicationActive = UIApplication.shared.applicationState == .active
+        guard isApplicationActive, let config = pendingConfiguration else { return }
+        configure(
+            url: config.url,
+            headers: config.headers,
+            isPlaying: shouldBePlaying,
+            onReadyChanged: config.onReadyChanged
+        )
     }
 
     func configure(
@@ -106,9 +179,23 @@ private final class LoopingVideoContainerUIView: UIView {
         onReadyChanged: @escaping @Sendable (Bool) -> Void
     ) {
         shouldBePlaying = isPlaying
+        pendingConfiguration = PendingConfiguration(
+            url: url,
+            headers: headers,
+            onReadyChanged: onReadyChanged
+        )
+        isApplicationActive = UIApplication.shared.applicationState == .active
+
+        // Never instantiate `AVPlayer` or call `play()` while inactive/backgrounded
+        // (`PlayerRemoteXPC err=-12860` when `UIBackgroundModes: audio` keeps the process awake).
+        guard isApplicationActive else {
+            onReadyChanged(false)
+            destroyPlayerInstance()
+            return
+        }
 
         if currentURL != url {
-            teardown()
+            destroyPlayerInstance()
             currentURL = url
             onReadyChanged(false)
 
@@ -122,8 +209,10 @@ private final class LoopingVideoContainerUIView: UIView {
 
             let avPlayer = AVPlayer(playerItem: item)
             avPlayer.isMuted = true
+            avPlayer.allowsExternalPlayback = false
             avPlayer.actionAtItemEnd = .none
             avPlayer.preventsDisplaySleepDuringVideoPlayback = false
+            avPlayer.audiovisualBackgroundPlaybackPolicy = .pauses
             avPlayer.automaticallyWaitsToMinimizeStalling = true
 
             playerLayer.player = avPlayer
@@ -138,7 +227,10 @@ private final class LoopingVideoContainerUIView: UIView {
                     onReadyChanged(false)
                 } else if observedItem.status == .readyToPlay {
                     Task { @MainActor [weak self] in
-                        guard let self, self.shouldBePlaying else { return }
+                        guard let self,
+                              self.shouldBePlaying,
+                              self.isApplicationActive,
+                              UIApplication.shared.applicationState == .active else { return }
                         self.player?.play()
                     }
                 }
@@ -149,22 +241,33 @@ private final class LoopingVideoContainerUIView: UIView {
                 object: item,
                 queue: .main
             ) { [weak self] _ in
-                guard let self, let activePlayer = self.player else { return }
-                activePlayer.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-                    guard let self, self.shouldBePlaying else { return }
-                    self.player?.play()
+                MainActor.assumeIsolated {
+                    guard let self,
+                          self.isApplicationActive,
+                          UIApplication.shared.applicationState == .active,
+                          let activePlayer = self.player else { return }
+                    activePlayer.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+                        Task { @MainActor [weak self] in
+                            guard finished,
+                                  let self,
+                                  self.shouldBePlaying,
+                                  self.isApplicationActive,
+                                  UIApplication.shared.applicationState == .active else { return }
+                            self.player?.play()
+                        }
+                    }
                 }
             }
         }
 
-        if isPlaying {
+        if isPlaying && UIApplication.shared.applicationState == .active {
             player?.play()
         } else {
             player?.pause()
         }
     }
 
-    func teardown() {
+    private func destroyPlayerInstance() {
         readyObservation?.invalidate()
         readyObservation = nil
         itemStatusObservation?.invalidate()
@@ -174,9 +277,19 @@ private final class LoopingVideoContainerUIView: UIView {
             self.endObserver = nil
         }
         player?.pause()
+        playerLayer.player = nil
         player?.replaceCurrentItem(with: nil)
         player = nil
-        playerLayer.player = nil
         currentURL = nil
+    }
+
+    func teardown() {
+        pendingConfiguration = nil
+        shouldBePlaying = false
+        for token in lifecycleObservers {
+            NotificationCenter.default.removeObserver(token)
+        }
+        lifecycleObservers.removeAll()
+        destroyPlayerInstance()
     }
 }

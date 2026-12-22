@@ -31,13 +31,55 @@ public struct DiscoveredAMRServer: Identifiable, Sendable, Equatable {
     }
 
     public func toHostProfile() -> HostProfile {
-        let fallbackHost = resolvedIP ?? host ?? name
+        let trimmedHost = host?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerHost = trimmedHost?.lowercased() ?? ""
+        let isSafeBonjourOrIPHost: Bool = {
+            guard let trimmedHost, !trimmedHost.isEmpty else { return false }
+            if lowerHost == "localhost" || lowerHost == "localhost." || lowerHost == "127.0.0.1" || lowerHost == "::1" {
+                return false
+            }
+            if lowerHost.hasSuffix(".local") || lowerHost.hasSuffix(".local.") {
+                return true
+            }
+            // Check IPv4 / IPv6 literal
+            let ipv4Parts = trimmedHost.split(separator: ".")
+            if ipv4Parts.count == 4 && ipv4Parts.allSatisfy({ UInt8($0) != nil }) {
+                return true
+            }
+            return trimmedHost.contains(":")
+        }()
+        let cleanMDNS: String? = {
+            guard isSafeBonjourOrIPHost, let trimmedHost else { return nil }
+            if lowerHost.hasSuffix(".local.") {
+                return String(trimmedHost.dropLast())
+            }
+            return lowerHost.hasSuffix(".local") ? trimmedHost : nil
+        }()
+        let cleanIPLiteral: String? = {
+            if let resolvedIP, !resolvedIP.isEmpty { return resolvedIP }
+            if isSafeBonjourOrIPHost, cleanMDNS == nil, let trimmedHost { return trimmedHost }
+            return nil
+        }()
+        let sanitizedMDNSFallback: String = {
+            var base = name
+            if let open = base.firstIndex(of: "("), let close = base.lastIndex(of: ")"), open < close {
+                base = String(base[base.index(after: open)..<close])
+            }
+            let slug = base
+                .replacingOccurrences(of: "’", with: "")
+                .replacingOccurrences(of: "'", with: "")
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+                .joined(separator: "-")
+            return slug.isEmpty ? "localhost" : "\(slug).local"
+        }()
+        let chosenHost = cleanIPLiteral ?? cleanMDNS ?? sanitizedMDNSFallback
         return HostProfile(
             displayName: name,
-            host: host ?? fallbackHost,
+            host: chosenHost,
             port: port,
-            resolvedIP: resolvedIP,
-            mDNSHostname: (host?.lowercased().hasSuffix(".local") == true) ? host : nil,
+            resolvedIP: cleanIPLiteral,
+            mDNSHostname: cleanMDNS,
             serverVersion: version,
             isTLS: false
         )
@@ -78,16 +120,16 @@ public final class BonjourDiscoveryService {
         let nwBrowser = NWBrowser(for: descriptor, using: params)
         self.browser = nwBrowser
 
-        nwBrowser.stateUpdateHandler = { [weak self] newState in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
+        nwBrowser.stateUpdateHandler = { [weak self, weak nwBrowser] newState in
+            Task { @MainActor [weak self, weak nwBrowser] in
+                guard let self, let nwBrowser, self.browser === nwBrowser else { return }
                 self.handleBrowserState(newState)
             }
         }
 
-        nwBrowser.browseResultsChangedHandler = { [weak self] results, _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
+        nwBrowser.browseResultsChangedHandler = { [weak self, weak nwBrowser] results, _ in
+            Task { @MainActor [weak self, weak nwBrowser] in
+                guard let self, let nwBrowser, self.browser === nwBrowser else { return }
                 self.handleResults(results)
             }
         }
@@ -107,7 +149,7 @@ public final class BonjourDiscoveryService {
         }
     }
 
-    private func handleBrowserState(_ newState: NWBrowser.State) {
+    func handleBrowserState(_ newState: NWBrowser.State) {
         switch newState {
         case .ready:
             state = .browsing
@@ -198,11 +240,25 @@ public final class BonjourDiscoveryService {
         resolutionTasks[serverId] = task
     }
 
-    private static func probeResolvedIP(endpoint: NWEndpoint) async -> String? {
-        await withCheckedContinuation { continuation in
-            let box = ProbeResolutionBox(endpoint: endpoint, continuation: continuation)
-            box.start()
+    static func probeResolvedIP(endpoint: NWEndpoint) async -> String? {
+        let box = ProbeResolutionBox(endpoint: endpoint)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                box.start(with: continuation)
+            }
+        } onCancel: {
+            box.cancel()
         }
+    }
+
+    /// Awaits any in-flight Bonjour TCP endpoint IP probe (up to ~1.2s) before building `HostProfile`,
+    /// preventing early user taps from connecting before `resolvedIP` is populated.
+    public func resolveConnectableProfile(for server: DiscoveredAMRServer) async -> HostProfile {
+        if let pendingTask = resolutionTasks[server.id] {
+            _ = await pendingTask.value
+        }
+        let latest = servers.first(where: { $0.id == server.id }) ?? server
+        return latest.toHostProfile()
     }
 
     nonisolated static func extractIP(from endpoint: NWEndpoint?) -> String? {
@@ -217,8 +273,8 @@ public final class BonjourDiscoveryService {
                     return raw.contains("%25") ? raw : raw.replacingOccurrences(of: "%", with: "%25")
                 }
                 return raw.components(separatedBy: "%").first
-            case .name(let name, _):
-                return name
+            case .name:
+                return nil
             @unknown default:
                 return nil
             }
@@ -226,7 +282,7 @@ public final class BonjourDiscoveryService {
         return nil
     }
 
-    private static func isPolicyDeniedError(_ error: NWError) -> Bool {
+    static func isPolicyDeniedError(_ error: NWError) -> Bool {
         if case .dns(let code) = error {
             return code == -65570 // kDNSServiceErr_PolicyDenied
         }
@@ -238,19 +294,35 @@ public final class BonjourDiscoveryService {
 private final class ProbeResolutionBox: @unchecked Sendable {
     private let lock = NSLock()
     private let endpoint: NWEndpoint
-    private let continuation: CheckedContinuation<String?, Never>
+    private var continuation: CheckedContinuation<String?, Never>?
+    private var retainedSelf: ProbeResolutionBox?
     private var activeConnection: NWConnection?
     private var startedFallback = false
     private var finished = false
     private var phaseTimeoutWork: DispatchWorkItem?
 
-    init(endpoint: NWEndpoint, continuation: CheckedContinuation<String?, Never>) {
+    init(endpoint: NWEndpoint) {
         self.endpoint = endpoint
-        self.continuation = continuation
     }
 
-    func start() {
+    func start(with continuation: CheckedContinuation<String?, Never>) {
+        let alreadyCancelled: Bool = lock.withLock {
+            if finished {
+                return true
+            }
+            self.continuation = continuation
+            retainedSelf = self
+            return false
+        }
+        if alreadyCancelled {
+            continuation.resume(returning: nil)
+            return
+        }
         startProbe(preferIPv4: true, timeout: 1.2)
+    }
+
+    func cancel() {
+        finish(with: nil)
     }
 
     private func startProbe(preferIPv4: Bool, timeout: TimeInterval) {
@@ -317,18 +389,20 @@ private final class ProbeResolutionBox: @unchecked Sendable {
     }
 
     private func finish(with ip: String?) {
-        let result: (shouldResume: Bool, conn: NWConnection?) = lock.withLock {
-            if finished { return (false, nil) }
+        let result: (continuation: CheckedContinuation<String?, Never>?, conn: NWConnection?) = lock.withLock {
+            if finished { return (nil, nil) }
             finished = true
             phaseTimeoutWork?.cancel()
             phaseTimeoutWork = nil
             let conn = activeConnection
             activeConnection = nil
-            return (true, conn)
+            let cont = continuation
+            continuation = nil
+            retainedSelf = nil
+            return (cont, conn)
         }
-        guard result.shouldResume else { return }
         result.conn?.cancel()
-        continuation.resume(returning: ip)
+        result.continuation?.resume(returning: ip)
     }
 }
 

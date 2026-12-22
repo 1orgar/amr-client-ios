@@ -8,9 +8,9 @@ public enum RoomEQFilterType: String, Codable, Sendable, Equatable, CaseIterable
 
     public var displayTitle: String {
         switch self {
-        case .peaking: return "Peak"
-        case .lowShelf: return "Low Shelf"
-        case .highShelf: return "High Shelf"
+        case .peaking: return AMRLocalization.string("room.eq.peak", en: "Peak", ru: "Пиковый")
+        case .lowShelf: return AMRLocalization.string("room.eq.low_shelf", en: "Low Shelf", ru: "НЧ-полка")
+        case .highShelf: return AMRLocalization.string("room.eq.high_shelf", en: "High Shelf", ru: "ВЧ-полка")
         }
     }
 }
@@ -50,7 +50,8 @@ public struct RoomEQBand: Codable, Sendable, Equatable, Identifiable {
         self.frequencyHz = try container.decodeIfPresent(Double.self, forKey: .frequencyHz) ?? 1000
         self.gainDB = try container.decodeIfPresent(Double.self, forKey: .gainDB) ?? 0
         self.q = try container.decodeIfPresent(Double.self, forKey: .q) ?? 1.4
-        self.filterType = try container.decodeIfPresent(RoomEQFilterType.self, forKey: .filterType) ?? .peaking
+        let rawType = (try? container.decodeIfPresent(String.self, forKey: .filterType)) ?? ""
+        self.filterType = RoomEQFilterType(rawValue: rawType) ?? .peaking
     }
 }
 
@@ -114,18 +115,19 @@ public struct RoomAcousticProfile: Codable, Sendable, Equatable, Identifiable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try container.decode(String.self, forKey: .id)
-        self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? "Room Profile"
+        self.id = container.decodeFlexibleStringIfPresent(forKey: .id) ?? UUID().uuidString.lowercased()
+        self.name = try container.decodeIfPresent(String.self, forKey: .name)
+            ?? AMRLocalization.string("room.profile_fallback", en: "Room Profile", ru: "Профиль комнаты")
         self.measuredOnDevice = try container.decodeIfPresent(String.self, forKey: .measuredOnDevice)
-        self.createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt)
-        self.updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt)
-        self.bandsHz = try container.decodeIfPresent([Double].self, forKey: .bandsHz) ?? RoomAcousticState.iso31BandsHz
-        self.measuredResponseDB = try container.decodeIfPresent([Double].self, forKey: .measuredResponseDB) ?? []
-        self.targetCurveDB = try container.decodeIfPresent([Double].self, forKey: .targetCurveDB) ?? []
-        self.correctedResponseDB = try container.decodeIfPresent([Double].self, forKey: .correctedResponseDB) ?? []
-        self.maxPeakDeviationDB = try container.decodeIfPresent(Double.self, forKey: .maxPeakDeviationDB) ?? 0
-        self.eqBands = try container.decodeIfPresent([RoomEQBand].self, forKey: .eqBands) ?? []
-        self.preampGainDB = try container.decodeIfPresent(Double.self, forKey: .preampGainDB) ?? 0
+        self.createdAt = container.decodeFlexibleStringIfPresent(forKey: .createdAt)
+        self.updatedAt = container.decodeFlexibleStringIfPresent(forKey: .updatedAt)
+        self.bandsHz = (try? container.decodeIfPresent([Double].self, forKey: .bandsHz)) ?? RoomAcousticState.iso31BandsHz
+        self.measuredResponseDB = (try? container.decodeIfPresent([Double].self, forKey: .measuredResponseDB)) ?? []
+        self.targetCurveDB = (try? container.decodeIfPresent([Double].self, forKey: .targetCurveDB)) ?? []
+        self.correctedResponseDB = (try? container.decodeIfPresent([Double].self, forKey: .correctedResponseDB)) ?? []
+        self.maxPeakDeviationDB = container.decodeFlexibleDoubleIfPresent(forKey: .maxPeakDeviationDB) ?? 0
+        self.eqBands = (try? container.decodeIfPresent([RoomEQBand].self, forKey: .eqBands)) ?? []
+        self.preampGainDB = container.decodeFlexibleDoubleIfPresent(forKey: .preampGainDB) ?? 0
     }
 }
 
@@ -171,11 +173,19 @@ public struct RoomAcousticState: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
-        self.isTestSignalPlaying = try container.decodeIfPresent(Bool.self, forKey: .isTestSignalPlaying) ?? false
-        self.activeProfileId = try container.decodeIfPresent(String.self, forKey: .activeProfileId)
-        self.activeProfile = try container.decodeIfPresent(RoomAcousticProfile.self, forKey: .activeProfile)
-        self.profiles = try container.decodeIfPresent([RoomAcousticProfile].self, forKey: .profiles) ?? []
-        self.bandsHz = try container.decodeIfPresent([Double].self, forKey: .bandsHz) ?? RoomAcousticState.iso31BandsHz
+        self.enabled = container.decodeFlexibleBoolIfPresent(forKey: .enabled) ?? false
+        self.isTestSignalPlaying = container.decodeFlexibleBoolIfPresent(forKey: .isTestSignalPlaying) ?? false
+        let decodedActiveId = container.decodeFlexibleStringIfPresent(forKey: .activeProfileId)
+        self.activeProfileId = decodedActiveId
+        let decodedProfiles = (try? container.decodeIfPresent([RoomAcousticProfile].self, forKey: .profiles)) ?? []
+        self.profiles = decodedProfiles
+        if let explicitActive = try? container.decodeIfPresent(RoomAcousticProfile.self, forKey: .activeProfile) {
+            self.activeProfile = explicitActive
+        } else if let activeId = decodedActiveId, !activeId.isEmpty {
+            self.activeProfile = decodedProfiles.first(where: { $0.id == activeId })
+        } else {
+            self.activeProfile = decodedProfiles.first
+        }
+        self.bandsHz = (try? container.decodeIfPresent([Double].self, forKey: .bandsHz)) ?? RoomAcousticState.iso31BandsHz
     }
 }

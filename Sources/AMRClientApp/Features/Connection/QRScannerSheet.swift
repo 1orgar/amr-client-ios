@@ -62,9 +62,11 @@ public struct QRScannerSheet: View {
                 AMRLocalization.string("qr.paste_alert_title", en: "Paste AMR Invite Link", ru: "Вставьте ссылку AMR"),
                 isPresented: $showPasteFallback
             ) {
-                TextField("http://192.168.1.42:8080/?invite=...", text: $manualLinkText)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
+                TextField(text: $manualLinkText, prompt: Text(verbatim: "http://192.168.1.42:8080/?invite=...")) {
+                    EmptyView()
+                }
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
                 Button(AMRLocalization.string("common.connect", en: "Connect", ru: "Подключить")) {
                     _ = handleScannedPayload(manualLinkText)
                 }
@@ -74,63 +76,68 @@ public struct QRScannerSheet: View {
     }
 
     private var cameraContent: some View {
-        ZStack {
-            QRCameraPreviewRepresentable { payload in
-                handleScannedPayload(payload)
-            }
-            .ignoresSafeArea()
+        GeometryReader { geo in
+            let reticleSize = min(248, max(132, min(geo.size.width - 64, geo.size.height - 176)))
+            let isCompactHeight = geo.size.height < 430
 
-            VStack {
-                Spacer()
-
-                RoundedRectangle(cornerRadius: 28, style: .continuous)
-                    .strokeBorder(OLEDTheme.brandGradient, lineWidth: 2.5)
-                    .frame(width: 248, height: 248)
-                    .background(Color.black.opacity(0.08).clipShape(RoundedRectangle(cornerRadius: 28)))
-
-                Spacer()
-
-                VStack(spacing: 10) {
-                    if let parseError {
-                        Text(parseError)
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(.red)
-                            .multilineTextAlignment(.center)
-                    } else {
-                        Text(
-                            AMRLocalization.string(
-                                "qr.hint",
-                                en: "Point your camera at the QR code in AMR on your Mac.",
-                                ru: "Наведите камеру на QR-код в окне AMR на вашем Mac."
-                            )
-                        )
-                        .font(.subheadline)
-                        .foregroundStyle(OLEDTheme.primaryText.opacity(0.9))
-                        .multilineTextAlignment(.center)
-                    }
-
-                    if UIPasteboard.general.hasStrings {
-                        Button {
-                            if let clip = UIPasteboard.general.string {
-                                _ = handleScannedPayload(clip)
-                            }
-                        } label: {
-                            Label(
-                                AMRLocalization.string("qr.use_clipboard", en: "Connect from Clipboard", ru: "Из буфера обмена"),
-                                systemImage: "doc.on.clipboard"
-                            )
-                            .font(.subheadline.weight(.medium))
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
-                        }
-                        .glassEffect(.regular.interactive(), in: .capsule)
-                    }
+            ZStack {
+                QRCameraPreviewRepresentable { payload in
+                    handleScannedPayload(payload)
                 }
-                .padding(.horizontal, 24)
-                .padding(.vertical, 16)
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-                .padding(.horizontal, 20)
-                .padding(.bottom, 28)
+                .ignoresSafeArea()
+
+                VStack(spacing: isCompactHeight ? 10 : 16) {
+                    Spacer(minLength: 8)
+
+                    RoundedRectangle(cornerRadius: 28, style: .continuous)
+                        .strokeBorder(OLEDTheme.brandGradient, lineWidth: 2.5)
+                        .frame(width: reticleSize, height: reticleSize)
+                        .background(Color.black.opacity(0.08).clipShape(RoundedRectangle(cornerRadius: 28)))
+
+                    Spacer(minLength: 8)
+
+                    VStack(spacing: isCompactHeight ? 6 : 10) {
+                        if let parseError {
+                            Text(parseError)
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(.red)
+                                .multilineTextAlignment(.center)
+                        } else {
+                            Text(
+                                AMRLocalization.string(
+                                    "qr.hint",
+                                    en: "Point your camera at the QR code in AMR on your Mac.",
+                                    ru: "Наведите камеру на QR-код в окне AMR на вашем Mac."
+                                )
+                            )
+                            .font(.subheadline)
+                            .foregroundStyle(OLEDTheme.primaryText.opacity(0.9))
+                            .multilineTextAlignment(.center)
+                        }
+
+                        if UIPasteboard.general.hasStrings {
+                            Button {
+                                if let clip = UIPasteboard.general.string {
+                                    _ = handleScannedPayload(clip)
+                                }
+                            } label: {
+                                Label(
+                                    AMRLocalization.string("qr.use_clipboard", en: "Connect from Clipboard", ru: "Из буфера обмена"),
+                                    systemImage: "doc.on.clipboard"
+                                )
+                                .font(.subheadline.weight(.medium))
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, isCompactHeight ? 7 : 10)
+                            }
+                            .glassEffect(.regular.interactive(), in: .capsule)
+                        }
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, isCompactHeight ? 10 : 16)
+                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, isCompactHeight ? 12 : 28)
+                }
             }
         }
     }
@@ -282,12 +289,19 @@ private final class QRCameraViewController: UIViewController, AVCaptureMetadataO
         }
         self.captureDevice = device
 
+        captureSession.beginConfiguration()
         captureSession.addInput(input)
         let metadataOutput = AVCaptureMetadataOutput()
-        guard captureSession.canAddOutput(metadataOutput) else { return }
+        guard captureSession.canAddOutput(metadataOutput) else {
+            captureSession.commitConfiguration()
+            return
+        }
         captureSession.addOutput(metadataOutput)
         metadataOutput.setMetadataObjectsDelegate(self, queue: .main)
-        metadataOutput.metadataObjectTypes = [.qr]
+        if metadataOutput.availableMetadataObjectTypes.contains(.qr) {
+            metadataOutput.metadataObjectTypes = [.qr]
+        }
+        captureSession.commitConfiguration()
 
         let preview = AVCaptureVideoPreviewLayer(session: captureSession)
         preview.videoGravity = .resizeAspectFill

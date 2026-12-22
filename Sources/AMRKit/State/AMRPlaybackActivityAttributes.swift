@@ -1,3 +1,4 @@
+#if canImport(ActivityKit)
 import ActivityKit
 import Foundation
 
@@ -53,3 +54,4 @@ public struct AMRPlaybackActivityAttributes: ActivityAttributes, Sendable {
         self.hostName = hostName
     }
 }
+#endif

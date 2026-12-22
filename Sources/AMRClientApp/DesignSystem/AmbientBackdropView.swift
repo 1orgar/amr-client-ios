@@ -1,16 +1,13 @@
 import SwiftUI
 
 /// Pure `#000000` OLED harmonic backdrop driven by AI-extracted cover `ambient_rgb` zones.
-public struct AmbientBackdropView: View {
-    public enum Style {
+public struct AmbientBackdropView: View, Equatable {
+    public enum Style: Sendable, Equatable {
         case strictCanvas
         case minimalHeader
         case playerGlow
         case tvAtmospheric
     }
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var drift = false
 
     public let ambientRGB: [[Int]]
     public var style: Style
@@ -22,6 +19,12 @@ public struct AmbientBackdropView: View {
         self.intensity = intensity
     }
 
+    nonisolated public static func == (lhs: AmbientBackdropView, rhs: AmbientBackdropView) -> Bool {
+        lhs.ambientRGB == rhs.ambientRGB
+            && lhs.style == rhs.style
+            && lhs.intensity == rhs.intensity
+    }
+
     public var body: some View {
         let colors = OLEDTheme.ambientColors(from: ambientRGB)
         let primary = colors[0]
@@ -29,8 +32,8 @@ public struct AmbientBackdropView: View {
         let tertiary = colors[2]
         let quaternary = colors[3]
 
-        let dx: Double = (drift && !reduceMotion) ? 0.06 : -0.04
-        let dy: Double = (drift && !reduceMotion) ? 0.05 : -0.04
+        let dx: Double = 0.0
+        let dy: Double = 0.0
 
         ZStack {
             if style == .tvAtmospheric {
@@ -132,13 +135,9 @@ public struct AmbientBackdropView: View {
                 )
             }
         }
+        .drawingGroup()
         .ignoresSafeArea()
-        .onAppear {
-            guard !reduceMotion, style == .playerGlow || style == .tvAtmospheric else { return }
-            withAnimation(.easeInOut(duration: 9).repeatForever(autoreverses: true)) {
-                drift = true
-            }
-        }
-        .animation(.easeInOut(duration: 0.9), value: ambientRGB)
+        .allowsHitTesting(false)
+        .animation(.easeInOut(duration: 0.75), value: ambientRGB)
     }
 }
