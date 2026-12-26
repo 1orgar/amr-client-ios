@@ -16,6 +16,7 @@ public struct MainShellView: View {
     @State private var showNowPlayingSheet: Bool
     @State private var showSignalPathSheet: Bool
     @State private var showTVMode: Bool
+    @State private var shortcutBooklet: BookletInfo?
     @State private var searchText: String = ""
     @State private var bridgeFromQuery: String = ""
     @State private var bridgeTriggerToken: Int = 0
@@ -26,6 +27,7 @@ public struct MainShellView: View {
     @State private var didResolveInitialTab: Bool = false
     @State private var isIPadLandscapeLayout: Bool = false
     @State private var isKeyboardVisible: Bool = false
+    @Namespace private var nowPlayingZoomNamespace
 
     #if DEBUG
     private var debugInitialSearchQuery: String? {
@@ -233,6 +235,9 @@ public struct MainShellView: View {
                 }
             }
         }
+        .background {
+            hardwareKeyboardShortcutsHost
+        }
         .sheet(isPresented: $showNowPlayingSheet) {
             NowPlayingSheetView(
                 session: session,
@@ -244,6 +249,7 @@ public struct MainShellView: View {
                     selectedTab = .search
                 }
             )
+            .navigationTransition(.zoom(sourceID: "nowPlayingMiniHero", in: nowPlayingZoomNamespace))
         }
         .fullScreenCover(isPresented: $showTVMode) {
             TVModeView(
@@ -255,6 +261,9 @@ public struct MainShellView: View {
         .sheet(isPresented: $showSignalPathSheet) {
             SignalPathSheetView(session: session)
                 .pwaSignalPathSheetPresentation()
+        }
+        .sheet(item: $shortcutBooklet) { booklet in
+            BookletSheetView(booklet: booklet, session: session)
         }
         .sheet(item: $pushedAlbumFromPlayer) { album in
             NavigationStack {
@@ -465,6 +474,7 @@ public struct MainShellView: View {
                 selectedTab: $selectedTab,
                 isPlayerSheetOpen: showNowPlayingSheet,
                 isKeyboardVisible: isKeyboardVisible,
+                zoomNamespace: nowPlayingZoomNamespace,
                 onOpenPlayer: {
                     HapticsManager.tap()
                     showNowPlayingSheet = true
@@ -546,6 +556,103 @@ public struct MainShellView: View {
                 .accessibilityHidden(!isActive)
         }
     }
+    // MARK: - iPad / Hardware Keyboard Shortcuts (`Magic Keyboard`)
+
+    @ViewBuilder
+    private var hardwareKeyboardShortcutsHost: some View {
+        let canCaptureSpace = !isKeyboardVisible
+            && selectedTab != .search
+            && !showSignalPathSheet
+            && pushedAlbumFromPlayer == nil
+            && shortcutBooklet == nil
+
+        ZStack {
+            if canCaptureSpace {
+                Button("") {
+                    Task { await session.togglePlayPause() }
+                }
+                .keyboardShortcut(.space, modifiers: [])
+            }
+
+            Button("") {
+                Task { await session.nextTrack() }
+            }
+            .keyboardShortcut(.rightArrow, modifiers: [.command])
+
+            Button("") {
+                Task { await session.previousTrack() }
+            }
+            .keyboardShortcut(.leftArrow, modifiers: [.command])
+
+            Button("") {
+                Task { await session.stepVolume(by: 2) }
+            }
+            .keyboardShortcut(.upArrow, modifiers: [.command])
+
+            Button("") {
+                Task { await session.stepVolume(by: -2) }
+            }
+            .keyboardShortcut(.downArrow, modifiers: [.command])
+
+            Button("") {
+                showNowPlayingSheet = false
+                showTVMode = false
+                selectedTab = .search
+            }
+            .keyboardShortcut("f", modifiers: [.command])
+
+            Button("") {
+                showTVMode.toggle()
+            }
+            .keyboardShortcut("t", modifiers: [.command])
+
+            Button("") {
+                showSignalPathSheet.toggle()
+            }
+            .keyboardShortcut("s", modifiers: [.command])
+
+            Button("") {
+                if let booklet = session.currentTrackBooklet, booklet.isAvailable {
+                    shortcutBooklet = booklet
+                } else if let track = session.playerStatus.track, !track.album.isEmpty {
+                    Task {
+                        if let fetched = try? await session.fetchBooklet(
+                            albumId: track.extractedCatalogAlbumId,
+                            album: track.album,
+                            artist: track.artist
+                        ), fetched.isAvailable {
+                            shortcutBooklet = fetched
+                        }
+                    }
+                }
+            }
+            .keyboardShortcut("b", modifiers: [.command])
+
+            Button("") {
+                Task { await session.toggleLateNightDRCQuick() }
+            }
+            .keyboardShortcut("l", modifiers: [.command])
+
+            Button("") {
+                Task { await session.toggleVoiceDucking() }
+            }
+            .keyboardShortcut("d", modifiers: [.command])
+
+            if showTVMode || showSignalPathSheet || shortcutBooklet != nil || showNowPlayingSheet {
+                Button("") {
+                    showTVMode = false
+                    showSignalPathSheet = false
+                    shortcutBooklet = nil
+                    showNowPlayingSheet = false
+                }
+                .keyboardShortcut(.escape, modifiers: [])
+            }
+        }
+        .frame(width: 0, height: 0)
+        .opacity(0.001)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
 }
 
 private struct PWATabDescriptor<TabID: Hashable> {
@@ -561,6 +668,7 @@ private struct AMRBottomChromeOverlay<TabID: Hashable>: View {
     @Binding var selectedTab: TabID
     let isPlayerSheetOpen: Bool
     let isKeyboardVisible: Bool
+    let zoomNamespace: Namespace.ID
     let onOpenPlayer: () -> Void
 
     var body: some View {
@@ -570,6 +678,7 @@ private struct AMRBottomChromeOverlay<TabID: Hashable>: View {
                 isPlayerSheetOpen: isPlayerSheetOpen,
                 onOpenPlayer: onOpenPlayer
             )
+            .matchedTransitionSource(id: "nowPlayingMiniHero", in: zoomNamespace)
 
             PWABottomTabBar(
                 items: items,

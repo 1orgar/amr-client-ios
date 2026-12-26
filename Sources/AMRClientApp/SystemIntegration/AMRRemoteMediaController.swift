@@ -24,6 +24,8 @@ public final class AMRRemoteMediaController {
     private var isAudioInterrupted = false
     private var hasHadActiveSessionInConnection = false
     private var isWithinPausedStandbyWindow = true
+    private var lastSyncedActivelyPlaying = false
+    private var keepalivePauseGraceTask: Task<Void, Never>?
     private var pausedStandbyExpiryTask: Task<Void, Never>?
     private var nowPlayingClearGraceTask: Task<Void, Never>?
     private var lastKnownNowPlayingInfo: [String: Any]?
@@ -52,14 +54,18 @@ public final class AMRRemoteMediaController {
     }
 
     public func tearDownOnTerminate() {
+        keepalivePauseGraceTask?.cancel()
+        keepalivePauseGraceTask = nil
         nowPlayingClearGraceTask?.cancel()
         nowPlayingClearGraceTask = nil
         pausedStandbyExpiryTask?.cancel()
         pausedStandbyExpiryTask = nil
         lastKnownNowPlayingInfo = nil
         hasHadActiveSessionInConnection = false
+        lastSyncedActivelyPlaying = false
         stopKeepalivePlaybackSession()
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        MPNowPlayingInfoCenter.default().playbackState = .stopped
         disableRemoteCommandsIfNeeded()
         updateHardwareVolumeObservation(enabled: false)
     }
@@ -114,6 +120,8 @@ public final class AMRRemoteMediaController {
 
         // Hard teardown when disconnected/unreachable or user disabled remote surfaces
         guard serverReachable && wantsRemoteSurface else {
+            keepalivePauseGraceTask?.cancel()
+            keepalivePauseGraceTask = nil
             nowPlayingClearGraceTask?.cancel()
             nowPlayingClearGraceTask = nil
             pausedStandbyExpiryTask?.cancel()
@@ -121,7 +129,9 @@ public final class AMRRemoteMediaController {
             lastKnownNowPlayingInfo = nil
             hasHadActiveSessionInConnection = false
             isWithinPausedStandbyWindow = false
+            lastSyncedActivelyPlaying = false
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            MPNowPlayingInfoCenter.default().playbackState = .stopped
             disableRemoteCommandsIfNeeded()
             updateHardwareVolumeObservation(enabled: false)
             stopKeepalivePlaybackSession()
@@ -144,51 +154,60 @@ public final class AMRRemoteMediaController {
         }
 
         // 1. Manage `.playback` background keepalive lifecycle:
-        // CRITICAL: Never deactivate `AVAudioSession` on transient `"stopped"` / empty-track gaps between songs!
-        // In iOS background mode, `setActive(false)` is irreversible until foregrounded again (`!pla`),
-        // so keep the session alive across track transitions and pauses for up to 15 minutes of continuous idle.
+        // CRITICAL: Never deactivate `AVAudioSession` on transient `"stopped"` / empty-track gaps or pauses
+        // (in background mode `setActive(false)` is irreversible until foregrounded again), BUT pause
+        // `AVAudioPlayer` whenever remote playback is genuinely paused/stopped so iOS Lock Screen
+        // always shows Play (triangle ▶) instead of Pause/Stop (❚❚ / ■) matching the in-app player!
         let shouldKeepPlaybackSessionAlive: Bool
+        let desiredKeepaliveMode: KeepaliveMode
         if !isStopped && hasTrack && isActivelyPlaying {
+            keepalivePauseGraceTask?.cancel()
+            keepalivePauseGraceTask = nil
             pausedStandbyExpiryTask?.cancel()
             pausedStandbyExpiryTask = nil
             isWithinPausedStandbyWindow = true
+            lastSyncedActivelyPlaying = true
             shouldKeepPlaybackSessionAlive = true
+            desiredKeepaliveMode = isAudioInterrupted ? .paused : .playing
         } else if hasHadActiveSessionInConnection && isWithinPausedStandbyWindow {
             schedulePausedStandbyExpiryIfNeeded()
             shouldKeepPlaybackSessionAlive = true
+            if isStopped && lastSyncedActivelyPlaying && !isAudioInterrupted {
+                // Brief 1.5s bridge across macOS Music.app's 200-900ms `"stopped"` gap between tracks
+                // before pausing silent audio output so background track transitions never stall.
+                scheduleKeepalivePauseAfterStopGapIfNeeded()
+                desiredKeepaliveMode = .playing
+            } else {
+                keepalivePauseGraceTask?.cancel()
+                keepalivePauseGraceTask = nil
+                lastSyncedActivelyPlaying = false
+                desiredKeepaliveMode = .paused
+            }
         } else if activeScene && isConnected && wantsHardwareVolume && hasTrack && !isStopped {
+            keepalivePauseGraceTask?.cancel()
+            keepalivePauseGraceTask = nil
             pausedStandbyExpiryTask?.cancel()
             pausedStandbyExpiryTask = nil
+            lastSyncedActivelyPlaying = false
             shouldKeepPlaybackSessionAlive = true
+            desiredKeepaliveMode = .paused
         } else {
+            keepalivePauseGraceTask?.cancel()
+            keepalivePauseGraceTask = nil
             pausedStandbyExpiryTask?.cancel()
             pausedStandbyExpiryTask = nil
+            lastSyncedActivelyPlaying = false
             shouldKeepPlaybackSessionAlive = false
+            desiredKeepaliveMode = .inactive
         }
 
-        let targetKeepalive = shouldKeepPlaybackSessionAlive && !isAudioInterrupted
+        let effectiveKeepaliveMode: KeepaliveMode = isAudioInterrupted
+            ? (shouldKeepPlaybackSessionAlive ? .paused : .inactive)
+            : desiredKeepaliveMode
         // Avoid activating a brand-new `AVAudioSession` while already backgrounded (`!pla` error -561015905),
         // unless explicitly resuming after a system audio interruption or media services restart.
-        if activeScene || allowBackgroundReactivation || !targetKeepalive || hasHadActiveSessionInConnection {
-            keepaliveGeneration &+= 1
-            let gen = keepaliveGeneration
-            let worker = keepaliveWorker
-            let canActivateNewSession = activeScene || allowBackgroundReactivation
-            Task.detached(priority: .utility) { [weak self] in
-                let didActivate = await worker.applyDesiredState(
-                    targetKeepalive,
-                    generation: gen,
-                    allowNewActivation: canActivateNewSession
-                )
-                if didActivate {
-                    await MainActor.run {
-                        if let existing = MPNowPlayingInfoCenter.default().nowPlayingInfo {
-                            MPNowPlayingInfoCenter.default().nowPlayingInfo = existing
-                        }
-                        _ = self?.ensureHiddenVolumeViewAttached()
-                    }
-                }
-            }
+        if activeScene || allowBackgroundReactivation || effectiveKeepaliveMode != .playing || hasHadActiveSessionInConnection {
+            applyKeepaliveMode(effectiveKeepaliveMode, allowNewActivation: activeScene || allowBackgroundReactivation)
         }
 
         // 2. Populate native `MPNowPlayingInfoCenter` + `MPRemoteCommandCenter` (1:1 `Music.app` Lock Screen & Dynamic Island)
@@ -220,11 +239,9 @@ public final class AMRRemoteMediaController {
                 MPMediaItemPropertyPlaybackDuration: safeDuration,
                 MPNowPlayingInfoPropertyElapsedPlaybackTime: safeElapsed,
                 MPNowPlayingInfoPropertyPlaybackRate: effectiveRate,
-                MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0
+                MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+                MPNowPlayingInfoPropertyIsLiveStream: (session.playerStatus.isRadio && safeDuration <= 1 && isActivelyPlaying)
             ]
-            if session.playerStatus.isRadio && safeDuration <= 1 {
-                info[MPNowPlayingInfoPropertyIsLiveStream] = true
-            }
 
             let artPath = track.resolvedArtworkPath
             let trackSig = track.canonicalTrackSignature
@@ -244,42 +261,89 @@ public final class AMRRemoteMediaController {
             }
             lastKnownNowPlayingInfo = info
             MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+            MPNowPlayingInfoCenter.default().playbackState = (effectiveRate > 0) ? .playing : .paused
         } else if !allowsLockScreen {
             nowPlayingClearGraceTask?.cancel()
             nowPlayingClearGraceTask = nil
             lastKnownNowPlayingInfo = nil
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            MPNowPlayingInfoCenter.default().playbackState = .stopped
             disableRemoteCommandsIfNeeded()
         } else if var heldInfo = lastKnownNowPlayingInfo {
             // Hold the Lock Screen platter smoothly across macOS Music.app's 200–900ms `"stopped"` gap
             // between tracks so "No Audio" never flashes and the Lock Screen window never vanishes!
             ensureRemoteCommandsRegistered()
             heldInfo[MPNowPlayingInfoPropertyPlaybackRate] = 0.0
+            heldInfo[MPNowPlayingInfoPropertyIsLiveStream] = false
             if let dur = heldInfo[MPMediaItemPropertyPlaybackDuration] as? Double, dur > 0,
                let pos = heldInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double, pos > dur - 3.0 {
                 heldInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = dur
             }
             lastKnownNowPlayingInfo = heldInfo
             MPNowPlayingInfoCenter.default().nowPlayingInfo = heldInfo
+            MPNowPlayingInfoCenter.default().playbackState = .paused
             scheduleNowPlayingClearAfterGenuineStopIfNeeded()
         } else {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            MPNowPlayingInfoCenter.default().playbackState = .stopped
             disableRemoteCommandsIfNeeded()
         }
 
         // 3. Hardware Volume +/- interception (works in-app, in background, and on Lock Screen!)
-        let shouldObserveHardwareVolume = wantsHardwareVolume && targetKeepalive
+        let shouldObserveHardwareVolume = wantsHardwareVolume && shouldKeepPlaybackSessionAlive && !isAudioInterrupted
         updateHardwareVolumeObservation(enabled: shouldObserveHardwareVolume)
     }
 
     // MARK: - Demand-Driven `.playback` Keepalive (`-130 dBFS` Sub-LSB PCM off Main Thread)
 
+    private func applyKeepaliveMode(_ mode: KeepaliveMode, allowNewActivation: Bool) {
+        keepaliveGeneration &+= 1
+        let gen = keepaliveGeneration
+        let worker = keepaliveWorker
+        Task.detached(priority: .utility) { [weak self] in
+            let result = await worker.applyDesiredMode(
+                mode,
+                generation: gen,
+                allowNewActivation: allowNewActivation
+            )
+            if result.didActivate || result.didChangePlayback {
+                await MainActor.run {
+                    if let existing = MPNowPlayingInfoCenter.default().nowPlayingInfo {
+                        MPNowPlayingInfoCenter.default().nowPlayingInfo = existing
+                        let rate = (existing[MPNowPlayingInfoPropertyPlaybackRate] as? Double) ?? 0.0
+                        MPNowPlayingInfoCenter.default().playbackState = (rate > 0) ? .playing : .paused
+                    }
+                    if result.didActivate {
+                        _ = self?.ensureHiddenVolumeViewAttached()
+                    }
+                }
+            }
+        }
+    }
+
     private func stopKeepalivePlaybackSession() {
+        keepalivePauseGraceTask?.cancel()
+        keepalivePauseGraceTask = nil
         keepaliveGeneration &+= 1
         let gen = keepaliveGeneration
         let worker = keepaliveWorker
         Task.detached(priority: .utility) {
-            _ = await worker.applyDesiredState(false, generation: gen)
+            _ = await worker.applyDesiredMode(.inactive, generation: gen)
+        }
+    }
+
+    private func scheduleKeepalivePauseAfterStopGapIfNeeded() {
+        guard keepalivePauseGraceTask == nil else { return }
+        keepalivePauseGraceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1500))
+            guard !Task.isCancelled, let self else { return }
+            self.keepalivePauseGraceTask = nil
+            self.lastSyncedActivelyPlaying = false
+            if let s = self.session {
+                self.sync(with: s)
+            } else {
+                self.applyKeepaliveMode(.paused, allowNewActivation: false)
+            }
         }
     }
 
@@ -292,6 +356,7 @@ public final class AMRRemoteMediaController {
             guard let s = self.session else {
                 self.lastKnownNowPlayingInfo = nil
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+                MPNowPlayingInfoCenter.default().playbackState = .stopped
                 self.disableRemoteCommandsIfNeeded()
                 return
             }
@@ -302,6 +367,7 @@ public final class AMRRemoteMediaController {
             if stillStopped || !hasTrack {
                 self.lastKnownNowPlayingInfo = nil
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+                MPNowPlayingInfoCenter.default().playbackState = .stopped
                 self.disableRemoteCommandsIfNeeded()
             }
         }
@@ -521,14 +587,10 @@ public final class AMRRemoteMediaController {
             }
         }
 
-        Self.registerCommandTarget(on: center.stopCommand) { [weak self] in
-            Task { @MainActor in
-                guard let self, let s = self.session else { return }
-                await s.pause()
-                self.sync(with: s)
-                await self.onRemoteCommandCompleted?(s)
-            }
-        }
+        // Explicitly keep `stopCommand` disabled (matching Apple Music.app) so iOS Lock Screen
+        // always presents Play (▶) / Pause (❚❚) rather than a square Stop (■) glyph.
+        center.stopCommand.removeTarget(nil)
+        center.stopCommand.isEnabled = false
 
         Self.registerCommandTarget(on: center.togglePlayPauseCommand) { [weak self] in
             Task { @MainActor in
@@ -704,6 +766,12 @@ public final class AMRRemoteMediaController {
     }
 }
 
+private enum KeepaliveMode: Sendable, Equatable {
+    case playing
+    case paused
+    case inactive
+}
+
 /// Serialized background worker owning `AVAudioSession` category/activation IPC and `AVAudioPlayer`
 /// keepalive playback off `@MainActor` so `mediaserverd` round-trips never block the UI main thread.
 private actor AudioKeepaliveWorker {
@@ -716,17 +784,25 @@ private actor AudioKeepaliveWorker {
         self.wavData = wavData
     }
 
-    func applyDesiredState(_ shouldRun: Bool, generation: UInt64, allowNewActivation: Bool = true) -> Bool {
-        guard generation >= latestGeneration else { return false }
+    func applyDesiredMode(_ mode: KeepaliveMode, generation: UInt64, allowNewActivation: Bool = true) -> (didActivate: Bool, didChangePlayback: Bool) {
+        guard generation >= latestGeneration else { return (false, false) }
         latestGeneration = generation
-        if shouldRun {
+        switch mode {
+        case .playing:
             if !isPlaybackSessionActive && !allowNewActivation {
-                return false
+                return (false, false)
             }
-            return startIfNeeded()
-        } else {
+            return activateSessionAndPlay()
+        case .paused:
+            if !isPlaybackSessionActive && !allowNewActivation {
+                let wasPlaying = keepalivePlayer?.isPlaying == true
+                keepalivePlayer?.pause()
+                return (false, wasPlaying)
+            }
+            return activateSessionAndPause()
+        case .inactive:
             stopIfNeeded()
-            return false
+            return (false, false)
         }
     }
 
@@ -743,11 +819,11 @@ private actor AudioKeepaliveWorker {
         isPlaybackSessionActive = false
     }
 
-    private func startIfNeeded() -> Bool {
+    private func ensureSessionActive() -> (ok: Bool, didNewlyActivate: Bool) {
         let audioSession = AVAudioSession.sharedInstance()
         // Never interrupt active Room Auto-PEQ microphone measurement!
         if audioSession.category == .record || audioSession.category == .playAndRecord {
-            return false
+            return (false, false)
         }
         var didNewlyActivate = false
         do {
@@ -759,9 +835,15 @@ private actor AudioKeepaliveWorker {
                 isPlaybackSessionActive = true
                 didNewlyActivate = true
             }
+            return (true, didNewlyActivate)
         } catch {
-            return false
+            return (false, false)
         }
+    }
+
+    private func activateSessionAndPlay() -> (didActivate: Bool, didChangePlayback: Bool) {
+        let status = ensureSessionActive()
+        guard status.ok else { return (false, false) }
 
         if keepalivePlayer == nil {
             if let player = try? AVAudioPlayer(data: wavData, fileTypeHint: AVFileType.wav.rawValue) {
@@ -772,10 +854,27 @@ private actor AudioKeepaliveWorker {
             }
         }
 
+        var didStart = false
         if let keepalivePlayer, !keepalivePlayer.isPlaying {
             keepalivePlayer.play()
+            didStart = true
         }
-        return didNewlyActivate
+        return (status.didNewlyActivate, didStart)
+    }
+
+    private func activateSessionAndPause() -> (didActivate: Bool, didChangePlayback: Bool) {
+        let status = ensureSessionActive()
+        guard status.ok else {
+            let wasPlaying = keepalivePlayer?.isPlaying == true
+            keepalivePlayer?.pause()
+            return (false, wasPlaying)
+        }
+        var didPause = false
+        if let keepalivePlayer, keepalivePlayer.isPlaying {
+            keepalivePlayer.pause()
+            didPause = true
+        }
+        return (status.didNewlyActivate, didPause)
     }
 
     private func stopIfNeeded() {

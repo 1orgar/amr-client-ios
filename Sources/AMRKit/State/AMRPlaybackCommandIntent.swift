@@ -1,8 +1,8 @@
 import AppIntents
 import Foundation
 
-/// Remote transport & DSP actions triggered from iOS Lock Screen Live Activity,
-/// Dynamic Island, Control Center `ControlWidget`s, Action Button, and Siri Shortcuts.
+/// Remote transport & DSP actions triggered from iOS Lock Screen, Control Center `ControlWidget`s,
+/// Home Screen widgets, Action Button, Apple Watch, and Siri Shortcuts.
 public enum AMRPlaybackIntentCommand: String, AppEnum, Sendable {
     case playPause
     case nextTrack
@@ -11,6 +11,9 @@ public enum AMRPlaybackIntentCommand: String, AppEnum, Sendable {
     case playPersonalStation
     case toggleLateNightDRC
     case toggleVoiceDucking
+    case toggleStopAfterCurrent
+    case toggleAmpPower
+    case cycleDSPPreset
 
     public static var typeDisplayRepresentation: TypeDisplayRepresentation {
         TypeDisplayRepresentation(name: "AMR Action")
@@ -24,7 +27,35 @@ public enum AMRPlaybackIntentCommand: String, AppEnum, Sendable {
             .toggleFavorite: DisplayRepresentation(title: "Favorite Current Track", image: .init(systemName: "star.fill")),
             .playPersonalStation: DisplayRepresentation(title: "Play My Station", image: .init(systemName: "dot.radiowaves.left.and.right")),
             .toggleLateNightDRC: DisplayRepresentation(title: "Toggle Late Night Mode (DRC)", image: .init(systemName: "moon.stars.fill")),
-            .toggleVoiceDucking: DisplayRepresentation(title: "Toggle Audio Ducking", image: .init(systemName: "speaker.wave.1.fill"))
+            .toggleVoiceDucking: DisplayRepresentation(title: "Toggle Audio Ducking (-80%)", image: .init(systemName: "speaker.wave.1.fill")),
+            .toggleStopAfterCurrent: DisplayRepresentation(title: "Stop After Current Track", image: .init(systemName: "stop.circle.fill")),
+            .toggleAmpPower: DisplayRepresentation(title: "Toggle Amplifier Power", image: .init(systemName: "power")),
+            .cycleDSPPreset: DisplayRepresentation(title: "Cycle DSP Preset", image: .init(systemName: "cpu"))
+        ]
+    }
+}
+
+/// Target DSP preset options for parameterized Siri & Shortcuts automations.
+public enum AMRDSPPresetIntentOption: String, AppEnum, Sendable {
+    case passthrough
+    case hqNos
+    case dsd128
+    case dsd256
+    case dsd512
+    case cycle
+
+    public static var typeDisplayRepresentation: TypeDisplayRepresentation {
+        TypeDisplayRepresentation(name: "AMR DSP Preset")
+    }
+
+    public static var caseDisplayRepresentations: [AMRDSPPresetIntentOption: DisplayRepresentation] {
+        [
+            .passthrough: DisplayRepresentation(title: "Bit-Perfect Passthrough", image: .init(systemName: "checkmark.seal")),
+            .hqNos: DisplayRepresentation(title: "HQ NOS PCM Oversampling", image: .init(systemName: "waveform.path.ecg")),
+            .dsd128: DisplayRepresentation(title: "SDM DSD128", image: .init(systemName: "cpu")),
+            .dsd256: DisplayRepresentation(title: "SDM DSD256", image: .init(systemName: "cpu")),
+            .dsd512: DisplayRepresentation(title: "SDM DSD512", image: .init(systemName: "cpu")),
+            .cycle: DisplayRepresentation(title: "Next Preset (Cycle)", image: .init(systemName: "arrow.trianglehead.2.clockwise"))
         ]
     }
 }
@@ -48,6 +79,30 @@ public final class AMRPlaybackIntentDispatcher {
         await sessionStore.executeBackgroundIntentCommand(command)
         await onAfterCommandExecuted?(sessionStore)
     }
+
+    public func setAmpPower(poweredOn: Bool) async {
+        guard let sessionStore else { return }
+        await sessionStore.executeSetAmpPowerIntent(poweredOn: poweredOn)
+        await onAfterCommandExecuted?(sessionStore)
+    }
+
+    public func setVolume(_ volume: Int) async {
+        guard let sessionStore else { return }
+        await sessionStore.executeSetVolumeIntent(volume: volume)
+        await onAfterCommandExecuted?(sessionStore)
+    }
+
+    public func selectDSPPreset(_ option: AMRDSPPresetIntentOption) async {
+        guard let sessionStore else { return }
+        await sessionStore.executeSelectDSPPresetIntent(option: option)
+        await onAfterCommandExecuted?(sessionStore)
+    }
+
+    public func playPlaylist(named name: String) async {
+        guard let sessionStore else { return }
+        await sessionStore.executePlayPlaylistIntent(named: name)
+        await onAfterCommandExecuted?(sessionStore)
+    }
 }
 
 #if os(watchOS)
@@ -61,7 +116,7 @@ public typealias AMRPlatformPlaybackIntent = LiveActivityIntent
 public struct AMRPlaybackCommandIntent: AMRPlatformPlaybackIntent {
     public static var title: LocalizedStringResource { "Control AMR Playback" }
     public static var description: IntentDescription {
-        IntentDescription("Controls playback, personal station, or DSP modes on your connected AMR audio server.")
+        IntentDescription("Controls playback, personal station, amplifier, or DSP modes on your connected AMR audio server.")
     }
     public static var openAppWhenRun: Bool { false }
 
@@ -83,7 +138,8 @@ public struct AMRPlaybackCommandIntent: AMRPlatformPlaybackIntent {
     }
 }
 
-/// Dedicated zero-parameter Siri / Shortcuts / Control Center intents for 1-tap assignment to Action Button & Control Center.
+// MARK: - Zero-Parameter Intents (Control Center, Widgets, Action Button & Siri)
+
 public struct AMRPlayMyStationIntent: AMRPlatformPlaybackIntent {
     public static var title: LocalizedStringResource { "Play My Station on AMR" }
     public static var description: IntentDescription {
@@ -144,6 +200,172 @@ public struct AMRToggleLateNightIntent: AMRPlatformPlaybackIntent {
     @MainActor
     public func perform() async throws -> some IntentResult {
         await AMRPlaybackIntentDispatcher.shared.execute(.toggleLateNightDRC)
+        return .result()
+    }
+}
+
+public struct AMRToggleVoiceDuckingIntent: AMRPlatformPlaybackIntent {
+    public static var title: LocalizedStringResource { "Toggle AMR Audio Ducking (-80%)" }
+    public static var description: IntentDescription {
+        IntentDescription("Temporarily reduces output volume by 80% on your connected AMR audio server.")
+    }
+    public static var openAppWhenRun: Bool { false }
+
+    public init() {}
+
+    @MainActor
+    public func perform() async throws -> some IntentResult {
+        await AMRPlaybackIntentDispatcher.shared.execute(.toggleVoiceDucking)
+        return .result()
+    }
+}
+
+public struct AMRToggleStopAfterTrackIntent: AMRPlatformPlaybackIntent {
+    public static var title: LocalizedStringResource { "Stop AMR After Current Track" }
+    public static var description: IntentDescription {
+        IntentDescription("Arms or cancels Stop After Current Track on your connected AMR audio server.")
+    }
+    public static var openAppWhenRun: Bool { false }
+
+    public init() {}
+
+    @MainActor
+    public func perform() async throws -> some IntentResult {
+        await AMRPlaybackIntentDispatcher.shared.execute(.toggleStopAfterCurrent)
+        return .result()
+    }
+}
+
+public struct AMRToggleAmpPowerIntent: AMRPlatformPlaybackIntent {
+    public static var title: LocalizedStringResource { "Toggle AMR Amplifier Power" }
+    public static var description: IntentDescription {
+        IntentDescription("Toggles external TCP amplifier Power/Standby on your connected AMR audio server.")
+    }
+    public static var openAppWhenRun: Bool { false }
+
+    public init() {}
+
+    @MainActor
+    public func perform() async throws -> some IntentResult {
+        await AMRPlaybackIntentDispatcher.shared.execute(.toggleAmpPower)
+        return .result()
+    }
+}
+
+public struct AMRCycleDSPPresetIntent: AMRPlatformPlaybackIntent {
+    public static var title: LocalizedStringResource { "Cycle AMR DSP Preset" }
+    public static var description: IntentDescription {
+        IntentDescription("Cycles between available 64-bit DSP presets on your connected AMR audio server.")
+    }
+    public static var openAppWhenRun: Bool { false }
+
+    public init() {}
+
+    @MainActor
+    public func perform() async throws -> some IntentResult {
+        await AMRPlaybackIntentDispatcher.shared.execute(.cycleDSPPreset)
+        return .result()
+    }
+}
+
+// MARK: - Parameterized Shortcuts & Automations Intents
+
+public struct AMRSetAmpPowerIntent: AMRPlatformPlaybackIntent {
+    public static var title: LocalizedStringResource { "Set AMR Amplifier Power" }
+    public static var description: IntentDescription {
+        IntentDescription("Turns your external TCP amplifier On or into Standby via AMR.")
+    }
+    public static var openAppWhenRun: Bool { false }
+
+    @Parameter(title: "Power On", default: true)
+    public var poweredOn: Bool
+
+    public init() {
+        self.poweredOn = true
+    }
+
+    public init(poweredOn: Bool) {
+        self.poweredOn = poweredOn
+    }
+
+    @MainActor
+    public func perform() async throws -> some IntentResult {
+        await AMRPlaybackIntentDispatcher.shared.setAmpPower(poweredOn: poweredOn)
+        return .result()
+    }
+}
+
+public struct AMRSetVolumeIntent: AMRPlatformPlaybackIntent {
+    public static var title: LocalizedStringResource { "Set AMR Volume" }
+    public static var description: IntentDescription {
+        IntentDescription("Sets output or external amplifier volume (0–100%) on your connected AMR audio server.")
+    }
+    public static var openAppWhenRun: Bool { false }
+
+    @Parameter(title: "Volume (%)", default: 30, inclusiveRange: (0, 100))
+    public var volume: Int
+
+    public init() {
+        self.volume = 30
+    }
+
+    public init(volume: Int) {
+        self.volume = volume
+    }
+
+    @MainActor
+    public func perform() async throws -> some IntentResult {
+        await AMRPlaybackIntentDispatcher.shared.setVolume(volume)
+        return .result()
+    }
+}
+
+public struct AMRSelectDSPPresetIntent: AMRPlatformPlaybackIntent {
+    public static var title: LocalizedStringResource { "Select AMR DSP Preset" }
+    public static var description: IntentDescription {
+        IntentDescription("Switches the 64-bit DSP / SDM preset on your connected AMR audio server.")
+    }
+    public static var openAppWhenRun: Bool { false }
+
+    @Parameter(title: "DSP Preset", default: .passthrough)
+    public var preset: AMRDSPPresetIntentOption
+
+    public init() {
+        self.preset = .passthrough
+    }
+
+    public init(preset: AMRDSPPresetIntentOption) {
+        self.preset = preset
+    }
+
+    @MainActor
+    public func perform() async throws -> some IntentResult {
+        await AMRPlaybackIntentDispatcher.shared.selectDSPPreset(preset)
+        return .result()
+    }
+}
+
+public struct AMRPlayPlaylistIntent: AMRPlatformPlaybackIntent {
+    public static var title: LocalizedStringResource { "Play Playlist on AMR" }
+    public static var description: IntentDescription {
+        IntentDescription("Finds and plays a synced playlist by name on your connected AMR audio server.")
+    }
+    public static var openAppWhenRun: Bool { false }
+
+    @Parameter(title: "Playlist Name")
+    public var playlistName: String
+
+    public init() {
+        self.playlistName = ""
+    }
+
+    public init(playlistName: String) {
+        self.playlistName = playlistName
+    }
+
+    @MainActor
+    public func perform() async throws -> some IntentResult {
+        await AMRPlaybackIntentDispatcher.shared.playPlaylist(named: playlistName)
         return .result()
     }
 }

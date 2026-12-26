@@ -1,12 +1,11 @@
 import AMRKit
 import SwiftUI
 
-/// Detailed Album view matching `AMRMac/Web` (`#playlist-detail-pane` in Album mode) 1:1:
+/// Detailed Album view matching `AMRMac/Web` (`#playlist-detail-pane` in Album mode):
 /// supports full Apple Music catalog tracklists (`source: "catalog"`), partial-library awareness
-/// (`"4 of 18 tracks in Library"`), solid white Play pill, Shuffle pill, Add Full Album,
-/// Remove from Library, Digital Booklet PDF, and per-track library badges & inline Add/Delete controls.
+/// (`"4 of 18 tracks in Library"`), prominent Play & Shuffle row, compact secondary queue/library/booklet
+/// strip, Digital Booklet PDF, and per-track swipe & context actions.
 public struct AlbumDetailView: View {
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.openInlineBooklet) private var openInlineBooklet
     @Bindable var session: AMRSessionStore
     public let album: AlbumInfo
@@ -22,7 +21,6 @@ public struct AlbumDetailView: View {
     @State private var trackPendingRemoval: TrackInfo?
     @State private var booklet: BookletInfo?
     @State private var showBooklet = false
-    @State private var showRemoveAlbumConfirm = false
 
     public init(
         session: AMRSessionStore,
@@ -123,12 +121,21 @@ public struct AlbumDetailView: View {
                     partialLibraryBanner(catalogCount: catalogTrackCount)
                 }
 
-                if !activeAlbum.artist.isEmpty {
+                let trimmedAlbumArtist = activeAlbum.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+                let lowerAlbumArtist = trimmedAlbumArtist.lowercased()
+                let isGenericAlbumArtist = trimmedAlbumArtist.isEmpty
+                    || trimmedAlbumArtist == "—"
+                    || lowerAlbumArtist == "apple music"
+                    || lowerAlbumArtist == "various artists"
+                    || lowerAlbumArtist == "разные артисты"
+                    || lowerAlbumArtist == "разные исполнители"
+
+                if !isGenericAlbumArtist {
                     HStack(spacing: 10) {
                         NavigationLink {
                             ArtistDetailView(
                                 session: session,
-                                artist: ArtistInfo(name: activeAlbum.artist, artwork: activeAlbum.artwork),
+                                artist: ArtistInfo(name: trimmedAlbumArtist, artwork: activeAlbum.artwork),
                                 initialSource: "catalog",
                                 onLaunchSonicBridge: onLaunchSonicBridge
                             )
@@ -136,14 +143,14 @@ public struct AlbumDetailView: View {
                             compactContextPill(
                                 icon: "music.mic",
                                 tint: OLEDTheme.primaryText,
-                                title: AMRLocalization.format("album.open_artist_short", en: "Artist: %@", ru: "Артист: %@", activeAlbum.artist)
+                                title: AMRLocalization.format("album.open_artist_short", en: "Artist: %@", ru: "Артист: %@", trimmedAlbumArtist)
                             )
                         }
                         .buttonStyle(.plain)
 
                         Button {
                             HapticsManager.transportAction()
-                            Task { await session.createRadioFromArtist(activeAlbum.artist) }
+                            Task { await session.createRadioFromArtist(trimmedAlbumArtist) }
                         } label: {
                             compactContextPill(
                                 icon: "dot.radiowaves.left.and.right",
@@ -173,19 +180,6 @@ public struct AlbumDetailView: View {
                 album: nextAlbum,
                 onLaunchSonicBridge: onLaunchSonicBridge
             )
-        }
-        .confirmationDialog(
-            AMRLocalization.format("album.confirm_delete", en: "Remove album “%@” from your Apple Music Library?", ru: "Удалить альбом «%@» из медиатеки Apple Music?", activeAlbum.name),
-            isPresented: $showRemoveAlbumConfirm,
-            titleVisibility: .visible
-        ) {
-            Button(AMRLocalization.string("album.remove_btn", en: "Remove from Library", ru: "Удалить из медиатеки"), role: .destructive) {
-                Task {
-                    await session.removeAlbumFromLibrary(activeAlbum)
-                    dismiss()
-                }
-            }
-            Button(AMRLocalization.string("common.cancel", en: "Cancel", ru: "Отмена"), role: .cancel) {}
         }
         .confirmationDialog(
             AMRLocalization.format(
@@ -257,229 +251,196 @@ public struct AlbumDetailView: View {
         isLoading = false
     }
 
-    // MARK: - PWA Header Card
+    // MARK: - Compact Apple Music / OLED Header Card
 
     private var headerCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(AMRLocalization.string("album.eyebrow", en: "ALBUM", ru: "АЛЬБОМ"))
-                    .font(.system(size: 11, weight: .bold))
-                    .tracking(0.8)
-                    .foregroundStyle(OLEDTheme.secondaryText)
+        let artworkSize: CGFloat = 136
+        let hasSecondaryRow = !tracks.isEmpty
+            || (canModifyLibrary && !isCompleteInLibrary)
+            || (booklet?.isAvailable == true)
 
-                Text(activeAlbum.name)
-                    .font(.system(size: 22, weight: .bold))
-                    .foregroundStyle(OLEDTheme.primaryText)
-                    .lineLimit(2)
-
-                if !metadataLine.isEmpty {
-                    Text(metadataLine)
-                        .font(.system(size: 13.5, weight: .regular))
-                        .foregroundStyle(OLEDTheme.secondaryText)
-                        .lineLimit(2)
-                }
-            }
-
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 14) {
                 ArtworkImageView(
                     artworkPath: activeAlbum.artwork,
                     transport: session.currentTransport,
-                    cornerRadius: 12,
+                    cornerRadius: 14,
                     fallbackSymbol: "square.stack"
                 )
-                .frame(width: 104, height: 104)
+                .frame(width: artworkSize, height: artworkSize)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .stroke(OLEDTheme.hairlineBorder, lineWidth: 1)
                 )
                 .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
 
-                WrappingPillsLayout(spacing: 8) {
-                    // 1. Primary Solid White Play Pill (`#btn-play-playlist`)
-                    Button {
-                        HapticsManager.transportAction()
-                        Task {
-                            await session.playAlbum(
-                                activeAlbum,
-                                tracks: tracks,
-                                source: activeSource
-                            )
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 12, weight: .bold))
-                            Text(AMRLocalization.string("common.play", en: "Play", ru: "Слушать"))
-                                .font(.system(size: 13.5, weight: .bold))
-                        }
-                        .foregroundStyle(Color.black)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 9)
-                        .background(Color.white, in: Capsule())
-                        .singleLineNoWrap(fixedHorizontal: true)
-                    }
-                    .buttonStyle(.plain)
+                VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(AMRLocalization.string("album.eyebrow", en: "ALBUM", ru: "АЛЬБОМ"))
+                            .font(.system(size: 10.5, weight: .bold))
+                            .tracking(0.8)
+                            .foregroundStyle(OLEDTheme.secondaryText)
 
-                    // 2. Shuffle Pill (`#btn-shuffle-playlist`)
-                    Button {
-                        HapticsManager.transportAction()
-                        Task {
-                            await session.playAlbum(
-                                activeAlbum,
-                                tracks: tracks,
-                                shuffle: true,
-                                source: activeSource
-                            )
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "shuffle")
-                                .font(.system(size: 12, weight: .semibold))
-                            Text(AMRLocalization.string("common.shuffle", en: "Shuffle", ru: "Перемешать"))
-                                .font(.system(size: 13.5, weight: .semibold))
-                        }
-                        .foregroundStyle(OLEDTheme.primaryText)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .background(OLEDTheme.surfaceCard, in: Capsule())
-                        .overlay(Capsule().stroke(OLEDTheme.hairlineBorder, lineWidth: 1))
-                        .singleLineNoWrap(fixedHorizontal: true)
-                    }
-                    .buttonStyle(.plain)
+                        Text(activeAlbum.name)
+                            .font(.system(size: 19, weight: .bold))
+                            .foregroundStyle(OLEDTheme.primaryText)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.88)
 
-                    // 2b & 2c. Bulk Queue Actions (`#btn-detail-play-next`, `#btn-detail-add-queue`)
-                    if !tracks.isEmpty {
+                        if !metadataLine.isEmpty {
+                            Text(metadataLine)
+                                .font(.system(size: 12.5, weight: .regular))
+                                .foregroundStyle(OLEDTheme.secondaryText)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer(minLength: 8)
+
+                    // Primary Row: PWA-sized Play & Shuffle capsules flush with bottom edge of artwork
+                    HStack(spacing: 10) {
                         Button {
                             HapticsManager.transportAction()
-                            let enriched = tracks.map { t -> TrackInfo in
-                                var copy = t
-                                if copy.artist.isEmpty { copy.artist = activeAlbum.artist }
-                                if copy.album.isEmpty { copy.album = activeAlbum.name }
-                                if copy.artworkUrl.isEmpty { copy.artworkUrl = activeAlbum.artwork }
-                                return copy
-                            }
-                            Task { await session.playTracksNext(enriched, title: activeAlbum.name) }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "text.line.first.and.arrowtriangle.forward")
-                                    .font(.system(size: 12, weight: .semibold))
-                                Text(AMRLocalization.string("detail.play_next", en: "Play Next", ru: "Включить далее"))
-                                    .font(.system(size: 13.5, weight: .semibold))
-                            }
-                            .foregroundStyle(OLEDTheme.primaryText)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .background(OLEDTheme.surfaceCard, in: Capsule())
-                            .overlay(Capsule().stroke(OLEDTheme.hairlineBorder, lineWidth: 1))
-                            .singleLineNoWrap(fixedHorizontal: true)
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            HapticsManager.tap()
-                            let enriched = tracks.map { t -> TrackInfo in
-                                var copy = t
-                                if copy.artist.isEmpty { copy.artist = activeAlbum.artist }
-                                if copy.album.isEmpty { copy.album = activeAlbum.name }
-                                if copy.artworkUrl.isEmpty { copy.artworkUrl = activeAlbum.artwork }
-                                return copy
-                            }
-                            Task { await session.addTracksToQueue(enriched, title: activeAlbum.name) }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "text.append")
-                                    .font(.system(size: 12, weight: .semibold))
-                                Text(AMRLocalization.string("detail.add_queue", en: "Add to Queue", ru: "В очередь"))
-                                    .font(.system(size: 13.5, weight: .semibold))
-                            }
-                            .foregroundStyle(OLEDTheme.primaryText)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .background(OLEDTheme.surfaceCard, in: Capsule())
-                            .overlay(Capsule().stroke(OLEDTheme.hairlineBorder, lineWidth: 1))
-                            .singleLineNoWrap(fixedHorizontal: true)
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    // 3. Add to Library / Add Full Album (`#btn-add-playlist-library`)
-                    if canModifyLibrary && !isCompleteInLibrary {
-                        Button {
-                            HapticsManager.tap()
                             Task {
-                                await session.addAlbumToLibrary(activeAlbum, tracks: tracks)
-                                await reloadAlbumAndBooklet()
+                                await session.playAlbum(
+                                    activeAlbum,
+                                    tracks: tracks,
+                                    source: activeSource
+                                )
                             }
                         } label: {
-                            let labelText = hasAnyTracksInLibrary
-                                ? AMRLocalization.string("album.add_full", en: "Add Full Album", ru: "Добавить весь альбом")
-                                : AMRLocalization.string("album.add_lib", en: "Add to Library", ru: "В медиатеку")
-                            HStack(spacing: 6) {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 12, weight: .bold))
-                                Text(labelText)
-                                    .font(.system(size: 13.5, weight: .semibold))
-                            }
-                            .foregroundStyle(OLEDTheme.primaryText)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .background(OLEDTheme.surfaceCard, in: Capsule())
-                            .overlay(Capsule().stroke(OLEDTheme.hairlineBorder, lineWidth: 1))
-                            .singleLineNoWrap(fixedHorizontal: true)
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundStyle(Color.black)
+                                .frame(maxWidth: 116)
+                                .frame(height: 42)
+                                .background(Color.white, in: Capsule())
                         }
                         .buttonStyle(.plain)
-                    }
+                        .accessibilityLabel(AMRLocalization.string("common.play", en: "Play", ru: "Слушать"))
 
-                    // 4. Remove from Library (`#btn-remove-detail-library`)
-                    if canModifyLibrary && hasAnyTracksInLibrary {
                         Button {
-                            HapticsManager.tap()
-                            showRemoveAlbumConfirm = true
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 12, weight: .semibold))
-                                Text(AMRLocalization.string("album.remove_from_lib", en: "Remove from Library", ru: "Удалить из медиатеки"))
-                                    .font(.system(size: 13.5, weight: .semibold))
+                            HapticsManager.transportAction()
+                            Task {
+                                await session.playAlbum(
+                                    activeAlbum,
+                                    tracks: tracks,
+                                    shuffle: true,
+                                    source: activeSource
+                                )
                             }
-                            .foregroundStyle(OLEDTheme.crimsonLive)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .background(OLEDTheme.crimsonLive.opacity(0.12), in: Capsule())
-                            .overlay(Capsule().stroke(OLEDTheme.crimsonLive.opacity(0.32), lineWidth: 1))
-                            .singleLineNoWrap(fixedHorizontal: true)
+                        } label: {
+                            Image(systemName: "shuffle")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(OLEDTheme.primaryText)
+                                .frame(maxWidth: 116)
+                                .frame(height: 42)
+                                .background(OLEDTheme.surfaceCard, in: Capsule())
+                                .overlay(Capsule().stroke(OLEDTheme.hairlineBorder, lineWidth: 1))
                         }
                         .buttonStyle(.plain)
-                    }
+                        .accessibilityLabel(AMRLocalization.string("common.shuffle", en: "Shuffle", ru: "Перемешать"))
 
-                    // 5. Booklet PDF (`#btn-detail-booklet`)
-                    if let booklet, booklet.isAvailable {
-                        Button {
-                            HapticsManager.tap()
-                            if let openInlineBooklet {
-                                openInlineBooklet(booklet)
-                            } else {
-                                showBooklet = true
+                        Spacer(minLength: 0)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(height: artworkSize)
+            }
+
+            // Secondary Row: Quiet compact utility strip (Next, Queue, Add, Booklet)
+            if hasSecondaryRow {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        if !tracks.isEmpty {
+                            Button {
+                                HapticsManager.transportAction()
+                                let enriched = tracks.map { t -> TrackInfo in
+                                    var copy = t
+                                    if copy.artist.isEmpty { copy.artist = activeAlbum.artist }
+                                    if copy.album.isEmpty { copy.album = activeAlbum.name }
+                                    if copy.artworkUrl.isEmpty { copy.artworkUrl = activeAlbum.artwork }
+                                    return copy
+                                }
+                                Task { await session.playTracksNext(enriched, title: activeAlbum.name) }
+                            } label: {
+                                compactHeaderChip(
+                                    icon: "text.line.first.and.arrowtriangle.forward",
+                                    title: AMRLocalization.string("swipe.next", en: "Next", ru: "Далее")
+                                )
                             }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "book")
-                                    .font(.system(size: 12, weight: .semibold))
-                                Text(AMRLocalization.string("booklet.pdf_btn", en: "Booklet PDF", ru: "Буклет PDF"))
-                                    .font(.system(size: 13.5, weight: .semibold))
+                            .buttonStyle(.plain)
+
+                            Button {
+                                HapticsManager.tap()
+                                let enriched = tracks.map { t -> TrackInfo in
+                                    var copy = t
+                                    if copy.artist.isEmpty { copy.artist = activeAlbum.artist }
+                                    if copy.album.isEmpty { copy.album = activeAlbum.name }
+                                    if copy.artworkUrl.isEmpty { copy.artworkUrl = activeAlbum.artwork }
+                                    return copy
+                                }
+                                Task { await session.addTracksToQueue(enriched, title: activeAlbum.name) }
+                            } label: {
+                                compactHeaderChip(
+                                    icon: "text.append",
+                                    title: AMRLocalization.string("swipe.queue", en: "Queue", ru: "В очередь")
+                                )
                             }
-                            .foregroundStyle(OLEDTheme.primaryText)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .background(OLEDTheme.surfaceCard, in: Capsule())
-                            .overlay(Capsule().stroke(OLEDTheme.hairlineBorder, lineWidth: 1))
-                            .singleLineNoWrap(fixedHorizontal: true)
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
+
+                        if canModifyLibrary && !isCompleteInLibrary {
+                            Button {
+                                HapticsManager.tap()
+                                Task {
+                                    await session.addAlbumToLibrary(activeAlbum, tracks: tracks)
+                                    await reloadAlbumAndBooklet()
+                                }
+                            } label: {
+                                let labelText = hasAnyTracksInLibrary
+                                    ? AMRLocalization.string("album.add_full_short", en: "Full Album", ru: "Весь альбом")
+                                    : AMRLocalization.string("swipe.library", en: "Library", ru: "В медиатеку")
+                                compactHeaderChip(icon: "plus", title: labelText)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if let booklet, booklet.isAvailable {
+                            Button {
+                                HapticsManager.tap()
+                                if let openInlineBooklet {
+                                    openInlineBooklet(booklet)
+                                } else {
+                                    showBooklet = true
+                                }
+                            } label: {
+                                compactHeaderChip(
+                                    icon: "book",
+                                    title: AMRLocalization.string("booklet.short_btn", en: "Booklet", ru: "Буклет")
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                 }
             }
         }
+    }
+
+    private func compactHeaderChip(icon: String, title: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon)
+                .font(.system(size: 11.5, weight: .semibold))
+            Text(title)
+                .font(.system(size: 12.5, weight: .semibold))
+        }
+        .foregroundStyle(OLEDTheme.secondaryText)
+        .padding(.horizontal, 12)
+        .frame(height: 34)
+        .background(Color.white.opacity(0.05), in: Capsule())
+        .overlay(Capsule().stroke(OLEDTheme.hairlineBorder, lineWidth: 0.8))
+        .singleLineNoWrap(fixedHorizontal: true)
     }
 
     private func partialLibraryBanner(catalogCount: Int) -> some View {
@@ -593,22 +554,117 @@ public struct AlbumDetailView: View {
                     let trackIsSaved = (track.isLocal == true) || session.isTrackInLibrary(normalizedTrack)
                     let showSavedBadge = trackIsSaved && activeSource != "library" && !isCompleteInLibrary
 
-                    HStack(spacing: 10) {
-                        Group {
-                            if isPlayingCurrent {
-                                Image(systemName: "waveform")
-                                    .font(.system(size: 12, weight: .bold))
-                                    .foregroundStyle(OLEDTheme.emerald)
+                    let isSavedTrack = trackIsSaved || activeSource == "library" || isCompleteInLibrary
+                    AMRSwipeActionRow(
+                        leadingPrimary: AMRSwipeRowAction(
+                            systemImage: "text.line.first.and.arrowtriangle.forward",
+                            title: AMRLocalization.string("swipe.next", en: "Next", ru: "Далее"),
+                            tint: OLEDTheme.cyanICE
+                        ) {
+                            Task { await session.playNextInQueue(normalizedTrack) }
+                        },
+                        leadingSecondary: AMRSwipeRowAction(
+                            systemImage: "text.append",
+                            title: AMRLocalization.string("swipe.queue", en: "Queue", ru: "В очередь"),
+                            tint: OLEDTheme.emerald
+                        ) {
+                            Task { await session.addTrackToQueue(normalizedTrack) }
+                        },
+                        trailingAction: canModifyLibrary ? AMRSwipeRowAction(
+                            systemImage: isSavedTrack ? "trash" : "plus.circle",
+                            title: isSavedTrack
+                                ? AMRLocalization.string("common.delete", en: "Remove", ru: "Удалить")
+                                : AMRLocalization.string("swipe.library", en: "Library", ru: "Медиатека"),
+                            tint: isSavedTrack ? OLEDTheme.crimsonLive : OLEDTheme.brandPink
+                        ) {
+                            if isSavedTrack {
+                                trackPendingRemoval = normalizedTrack
                             } else {
-                                Text(verbatim: String(format: "%d", idx + 1))
-                                    .font(.caption.monospacedDigit().weight(.semibold))
-                                    .foregroundStyle(OLEDTheme.tertiaryText)
+                                Task {
+                                    await session.addToLibrary(normalizedTrack)
+                                    await reloadAlbumAndBooklet()
+                                }
                             }
-                        }
-                        .frame(width: 24)
+                        } : nil
+                    ) {
+                        HStack(spacing: 10) {
+                            Group {
+                                if isPlayingCurrent {
+                                    Image(systemName: "waveform")
+                                        .font(.system(size: 12, weight: .bold))
+                                        .foregroundStyle(OLEDTheme.emerald)
+                                } else {
+                                    Text(verbatim: String(format: "%d", idx + 1))
+                                        .font(.caption.monospacedDigit().weight(.semibold))
+                                        .foregroundStyle(OLEDTheme.tertiaryText)
+                                }
+                            }
+                            .frame(width: 24)
 
-                        Button {
-                            HapticsManager.transportAction()
+                            Button {
+                                HapticsManager.transportAction()
+                                Task {
+                                    await session.playAlbum(
+                                        activeAlbum,
+                                        tracks: tracks,
+                                        trackIndex: idx + 1,
+                                        source: activeSource
+                                    )
+                                }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(track.name)
+                                            .font(.subheadline.weight(isPlayingCurrent ? .bold : .medium))
+                                            .foregroundStyle(OLEDTheme.primaryText)
+                                            .lineLimit(1)
+
+                                        if showSavedBadge {
+                                            Text(AMRLocalization.string("album.track_in_lib_badge", en: "✓ In Library", ru: "✓ В медиатеке"))
+                                                .font(.system(size: 9.5, weight: .bold))
+                                                .foregroundStyle(OLEDTheme.emerald)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(OLEDTheme.emerald.opacity(0.14), in: Capsule())
+                                                .fixedSize(horizontal: true, vertical: false)
+                                        }
+                                    }
+
+                                    Text(track.artist.isEmpty ? activeAlbum.artist : track.artist)
+                                        .font(.caption)
+                                        .foregroundStyle(isPlayingCurrent ? OLEDTheme.emerald : OLEDTheme.secondaryText)
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .buttonStyle(.plain)
+
+                            Text(track.formattedDuration)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(OLEDTheme.tertiaryText)
+
+                            Button {
+                                HapticsManager.tap()
+                                var enriched = normalizedTrack
+                                if enriched.artworkUrl.isEmpty { enriched.artworkUrl = activeAlbum.artwork }
+                                actionTrack = enriched
+                            } label: {
+                                Image(systemName: "ellipsis")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(OLEDTheme.secondaryText)
+                                    .frame(width: 38, height: 40)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(AMRLocalization.string("track.actions.title", en: "Track Actions", ru: "Действия с треком"))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                    }
+                    .amrTrackContextMenu(
+                        track: normalizedTrack,
+                        session: session,
+                        onPlayNow: {
                             Task {
                                 await session.playAlbum(
                                     activeAlbum,
@@ -617,88 +673,14 @@ public struct AlbumDetailView: View {
                                     source: activeSource
                                 )
                             }
-                        } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text(track.name)
-                                        .font(.subheadline.weight(isPlayingCurrent ? .bold : .medium))
-                                        .foregroundStyle(OLEDTheme.primaryText)
-                                        .lineLimit(1)
-
-                                    if showSavedBadge {
-                                        Text(AMRLocalization.string("album.track_in_lib_badge", en: "✓ In Library", ru: "✓ В медиатеке"))
-                                            .font(.system(size: 9.5, weight: .bold))
-                                            .foregroundStyle(OLEDTheme.emerald)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(OLEDTheme.emerald.opacity(0.14), in: Capsule())
-                                            .fixedSize(horizontal: true, vertical: false)
-                                    }
-                                }
-
-                                Text(track.artist.isEmpty ? activeAlbum.artist : track.artist)
-                                    .font(.caption)
-                                    .foregroundStyle(isPlayingCurrent ? OLEDTheme.emerald : OLEDTheme.secondaryText)
-                                    .lineLimit(1)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .buttonStyle(.plain)
-
-                        Text(track.formattedDuration)
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(OLEDTheme.tertiaryText)
-
-                        if canModifyLibrary {
-                            if trackIsSaved || activeSource == "library" || isCompleteInLibrary {
-                                Button {
-                                    HapticsManager.tap()
-                                    trackPendingRemoval = normalizedTrack
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .font(.system(size: 13, weight: .medium))
-                                        .foregroundStyle(OLEDTheme.tertiaryText)
-                                        .frame(width: 36, height: 40)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(AMRLocalization.string("track.action.remove_lib", en: "Remove Track from Library", ru: "Удалить трек из медиатеки"))
-                            } else {
-                                Button {
-                                    HapticsManager.tap()
-                                    Task {
-                                        await session.addToLibrary(normalizedTrack)
-                                        await reloadAlbumAndBooklet()
-                                    }
-                                } label: {
-                                    Image(systemName: "plus.circle")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(OLEDTheme.secondaryText)
-                                        .frame(width: 36, height: 40)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(AMRLocalization.string("track.action.add_lib", en: "Add Track to Library", ru: "Добавить трек в медиатеку"))
-                            }
-                        }
-
-                        Button {
-                            HapticsManager.tap()
+                        },
+                        onLaunchSonicBridge: onLaunchSonicBridge,
+                        onMoreActions: {
                             var enriched = normalizedTrack
                             if enriched.artworkUrl.isEmpty { enriched.artworkUrl = activeAlbum.artwork }
                             actionTrack = enriched
-                        } label: {
-                            Image(systemName: "ellipsis")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(OLEDTheme.secondaryText)
-                                .frame(width: 38, height: 40)
-                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(AMRLocalization.string("track.actions.title", en: "Track Actions", ru: "Действия с треком"))
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
+                    )
 
                     if idx < tracks.count - 1 {
                         Divider().background(OLEDTheme.hairlineBorder)

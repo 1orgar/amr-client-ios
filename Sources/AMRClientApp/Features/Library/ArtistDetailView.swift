@@ -20,7 +20,6 @@ public struct ArtistDetailView: View {
     @State private var loadErrorText: String?
     @State private var selectedAlbum: AlbumInfo?
     @State private var actionTrack: TrackInfo?
-    @State private var showRemoveArtistConfirm = false
     @State private var albumPendingDelete: AlbumInfo?
 
     private var isWide: Bool { horizontalSizeClass == .regular }
@@ -216,24 +215,6 @@ public struct ArtistDetailView: View {
         }
         .confirmationDialog(
             AMRLocalization.format(
-                "artist.confirm_delete",
-                en: "Remove all tracks by “%@” from your Apple Music Library?",
-                ru: "Удалить все треки «%@» из медиатеки Apple Music?",
-                displayName
-            ),
-            isPresented: $showRemoveArtistConfirm,
-            titleVisibility: .visible
-        ) {
-            Button(AMRLocalization.string("artist.remove_from_lib", en: "Remove from Library", ru: "Удалить из медиатеки"), role: .destructive) {
-                Task {
-                    await session.removeArtistFromLibrary(artist: displayName, id: detail?.id ?? artist.id)
-                    dismiss()
-                }
-            }
-            Button(AMRLocalization.string("common.cancel", en: "Cancel", ru: "Отмена"), role: .cancel) {}
-        }
-        .confirmationDialog(
-            AMRLocalization.format(
                 "album.confirm_delete",
                 en: "Remove “%@” from your Apple Music Library?",
                 ru: "Удалить «%@» из медиатеки Apple Music?",
@@ -348,39 +329,19 @@ public struct ArtistDetailView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - PWA Header (`#library-artist-detail-pane`)
+    // MARK: - Compact Artist Header
 
     private var pwaArtistHeader: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(
-                    isCatalogView
-                        ? AMRLocalization.string("artist.eyebrow.catalog", en: "APPLE MUSIC ARTIST", ru: "АРТИСТ APPLE MUSIC")
-                        : AMRLocalization.string("artist.eyebrow.library", en: "LIBRARY ARTIST", ru: "АРТИСТ В МЕДИАТЕКЕ")
-                )
-                .font(.system(size: 11, weight: .bold))
-                .tracking(0.9)
-                .foregroundStyle(isCatalogView ? OLEDTheme.cyanICE : OLEDTheme.secondaryText)
+        let avatarSize: CGFloat = 128
 
-                Text(displayName)
-                    .font(.system(size: 23, weight: .bold))
-                    .foregroundStyle(OLEDTheme.primaryText)
-                    .lineLimit(2)
-
-                if !statsText.isEmpty {
-                    Text(statsText)
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(OLEDTheme.secondaryText)
-                }
-            }
-
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 14) {
                 Group {
                     if let artworkPath, !artworkPath.isEmpty {
                         ArtworkImageView(
                             artworkPath: artworkPath,
                             transport: session.currentTransport,
-                            cornerRadius: 48,
+                            cornerRadius: avatarSize / 2,
                             fallbackSymbol: "music.mic"
                         )
                     } else {
@@ -395,132 +356,135 @@ public struct ArtistDetailView: View {
                                 )
                                 .overlay(Circle().stroke(OLEDTheme.hairlineBorder, lineWidth: 1))
                             Text(String(displayName.prefix(1)).uppercased())
-                                .font(.title.bold())
+                                .font(.largeTitle.bold())
                                 .foregroundStyle(OLEDTheme.primaryText)
                         }
                     }
                 }
-                .frame(width: 96, height: 96)
+                .frame(width: avatarSize, height: avatarSize)
                 .clipShape(Circle())
                 .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
                 .shadow(color: .black.opacity(0.32), radius: 12, y: 5)
 
-                WrappingPillsLayout(spacing: 8) {
-                    if !songs.isEmpty {
-                        // Solid White Play Pill
-                        Button {
-                            HapticsManager.transportAction()
-                            Task {
-                                await session.playTrackWindow(
-                                    tracks: songs,
-                                    at: 0,
-                                    shuffle: false,
-                                    queueName: displayName
-                                )
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "play.fill")
-                                    .font(.system(size: 12, weight: .bold))
-                                Text(AMRLocalization.string("common.play", en: "Play", ru: "Слушать"))
-                                    .font(.system(size: 13.5, weight: .bold))
-                            }
-                            .foregroundStyle(Color.black)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 9)
-                            .background(Color.white, in: Capsule())
-                            .singleLineNoWrap(fixedHorizontal: true)
-                        }
-                        .buttonStyle(.plain)
+                VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(
+                            isCatalogView
+                                ? AMRLocalization.string("artist.eyebrow.catalog", en: "APPLE MUSIC ARTIST", ru: "АРТИСТ APPLE MUSIC")
+                                : AMRLocalization.string("artist.eyebrow.library", en: "LIBRARY ARTIST", ru: "АРТИСТ В МЕДИАТЕКЕ")
+                        )
+                        .font(.system(size: 10.5, weight: .bold))
+                        .tracking(0.9)
+                        .foregroundStyle(isCatalogView ? OLEDTheme.cyanICE : OLEDTheme.secondaryText)
 
-                        // Shuffle Pill
-                        Button {
-                            HapticsManager.transportAction()
-                            Task {
-                                await session.playTrackWindow(
-                                    tracks: songs,
-                                    at: 0,
-                                    shuffle: true,
-                                    queueName: displayName
-                                )
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "shuffle")
-                                    .font(.system(size: 12, weight: .semibold))
-                                Text(AMRLocalization.string("common.shuffle", en: "Shuffle", ru: "Перемешать"))
-                                    .font(.system(size: 13.5, weight: .semibold))
-                            }
+                        Text(displayName)
+                            .font(.system(size: 20, weight: .bold))
                             .foregroundStyle(OLEDTheme.primaryText)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .background(OLEDTheme.surfaceCard, in: Capsule())
-                            .overlay(Capsule().stroke(OLEDTheme.hairlineBorder, lineWidth: 1))
-                            .singleLineNoWrap(fixedHorizontal: true)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.88)
+
+                        if !statsText.isEmpty {
+                            Text(statsText)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(OLEDTheme.secondaryText)
+                                .lineLimit(1)
                         }
-                        .buttonStyle(.plain)
                     }
 
-                    // Artist Radio Pill (`#btn-radio-artist-detail`)
+                    Spacer(minLength: 8)
+
+                    if !songs.isEmpty {
+                        HStack(spacing: 10) {
+                            Button {
+                                HapticsManager.transportAction()
+                                Task {
+                                    await session.playTrackWindow(
+                                        tracks: songs,
+                                        at: 0,
+                                        shuffle: false,
+                                        queueName: displayName
+                                    )
+                                }
+                            } label: {
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 16, weight: .bold))
+                                    .foregroundStyle(Color.black)
+                                    .frame(maxWidth: 116)
+                                    .frame(height: 42)
+                                    .background(Color.white, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(AMRLocalization.string("common.play", en: "Play", ru: "Слушать"))
+
+                            Button {
+                                HapticsManager.transportAction()
+                                Task {
+                                    await session.playTrackWindow(
+                                        tracks: songs,
+                                        at: 0,
+                                        shuffle: true,
+                                        queueName: displayName
+                                    )
+                                }
+                            } label: {
+                                Image(systemName: "shuffle")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(OLEDTheme.primaryText)
+                                    .frame(maxWidth: 116)
+                                    .frame(height: 42)
+                                    .background(OLEDTheme.surfaceCard, in: Capsule())
+                                    .overlay(Capsule().stroke(OLEDTheme.hairlineBorder, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(AMRLocalization.string("common.shuffle", en: "Shuffle", ru: "Перемешать"))
+
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(height: avatarSize)
+            }
+
+            // Secondary Row: Radio & Library Toggle
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
                     Button {
                         HapticsManager.transportAction()
                         Task { await session.createRadioFromArtist(displayName, id: detail?.id ?? artist.id) }
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 5) {
                             Image(systemName: "dot.radiowaves.left.and.right")
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(OLEDTheme.cyanICE)
                             Text(AMRLocalization.string("artist.radio_short", en: "Radio", ru: "Радио"))
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundStyle(OLEDTheme.primaryText)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(OLEDTheme.secondaryText)
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .background(OLEDTheme.surfaceCard, in: Capsule())
-                        .overlay(Capsule().stroke(OLEDTheme.hairlineBorder, lineWidth: 1))
+                        .padding(.horizontal, 12)
+                        .frame(height: 34)
+                        .background(Color.white.opacity(0.05), in: Capsule())
+                        .overlay(Capsule().stroke(OLEDTheme.hairlineBorder, lineWidth: 0.8))
                         .singleLineNoWrap(fixedHorizontal: true)
                     }
                     .buttonStyle(.plain)
 
-                    // Switch Library <-> Apple Music Catalog Pill
                     if isCatalogView && isArtistInLibrary {
                         Button {
                             HapticsManager.tap()
                             activeSource = "library"
                         } label: {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 5) {
                                 Image(systemName: "books.vertical")
-                                    .font(.system(size: 12, weight: .semibold))
+                                    .font(.system(size: 11.5, weight: .semibold))
                                 Text(AMRLocalization.string("artist.in_library_btn", en: "In Library", ru: "В медиатеке"))
-                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .font(.system(size: 12.5, weight: .semibold))
                             }
-                            .foregroundStyle(OLEDTheme.primaryText)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .background(OLEDTheme.surfaceCard, in: Capsule())
-                            .overlay(Capsule().stroke(OLEDTheme.hairlineBorder, lineWidth: 1))
-                            .singleLineNoWrap(fixedHorizontal: true)
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    // Crimson Remove Artist Pill
-                    if canModifyLibrary && isArtistInLibrary {
-                        Button {
-                            HapticsManager.tap()
-                            showRemoveArtistConfirm = true
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 12, weight: .semibold))
-                                Text(AMRLocalization.string("artist.remove_from_lib", en: "Remove from Library", ru: "Удалить из медиатеки"))
-                                    .font(.system(size: 13.5, weight: .semibold))
-                            }
-                            .foregroundStyle(OLEDTheme.crimsonLive)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .background(OLEDTheme.crimsonLive.opacity(0.12), in: Capsule())
-                            .overlay(Capsule().stroke(OLEDTheme.crimsonLive.opacity(0.32), lineWidth: 1))
+                            .foregroundStyle(OLEDTheme.secondaryText)
+                            .padding(.horizontal, 12)
+                            .frame(height: 34)
+                            .background(Color.white.opacity(0.05), in: Capsule())
+                            .overlay(Capsule().stroke(OLEDTheme.hairlineBorder, lineWidth: 0.8))
                             .singleLineNoWrap(fixedHorizontal: true)
                         }
                         .buttonStyle(.plain)
@@ -582,20 +546,11 @@ public struct ArtistDetailView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .contextMenu {
-                        Button {
-                            Task { await session.playAlbum(album, source: isCatalogView ? "catalog" : "library") }
-                        } label: {
-                            Label(AMRLocalization.string("album.play", en: "Play Album", ru: "Слушать альбом"), systemImage: "play.fill")
-                        }
-                        if canModifyLibrary && (!isCatalogView || album.inLibrary == true) {
-                            Button(role: .destructive) {
-                                albumPendingDelete = album
-                            } label: {
-                                Label(AMRLocalization.string("album.remove_from_lib", en: "Remove from Library", ru: "Удалить из медиатеки"), systemImage: "trash")
-                            }
-                        }
-                    }
+                    .amrAlbumContextMenu(
+                        album: album,
+                        session: session,
+                        onOpenAlbum: { selectedAlbum = album }
+                    )
                 }
             }
         }

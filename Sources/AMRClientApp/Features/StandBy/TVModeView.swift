@@ -11,10 +11,56 @@ public struct TVModeView: View {
     public let onExpandToFullTV: (() -> Void)?
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @AppStorage("amr.standby.visualMode") private var storedVisualModeRaw: String = StandByVisualMode.rta.rawValue
+    @AppStorage("amr.standby.oledProtection") private var oledProtectionEnabled: Bool = true
     @State private var activeDrawer: StandByDrawer?
     @State private var showSignalPath = false
     @State private var presentedBooklet: BookletInfo?
     @State private var showTrackActions = false
+    @State private var oledOrbitStep: Int = 0
+    @State private var lastInteractionAt: Date = Date()
+    @State private var isAutoDimmed: Bool = false
+    @State private var isTopChromeVisible: Bool = true
+    @State private var isDisplayMenuOpen: Bool = false
+
+    private enum StandByVisualMode: String, CaseIterable {
+        case rta
+        case minimal
+
+        var icon: String {
+            switch self {
+            case .rta: return "chart.bar.fill"
+            case .minimal: return "moon.stars"
+            }
+        }
+
+        var displayName: String {
+            switch self {
+            case .rta: return AMRLocalization.string("standby.viz.rta", en: "32-Band RTA", ru: "32-полосный RTA")
+            case .minimal: return AMRLocalization.string("standby.viz.minimal", en: "Minimal OLED", ru: "Минимализм OLED")
+            }
+        }
+    }
+
+    private var visualMode: StandByVisualMode {
+        StandByVisualMode(rawValue: storedVisualModeRaw) ?? .rta
+    }
+
+    private var oledPixelShift: CGSize {
+        guard oledProtectionEnabled else { return .zero }
+        let angle = Double(oledOrbitStep % 24) * (.pi / 12.0)
+        return CGSize(width: cos(angle) * 4.0, height: sin(angle * 2.0) * 3.0)
+    }
+
+    private func registerStandByInteraction() {
+        lastInteractionAt = Date()
+        if isAutoDimmed || !isTopChromeVisible {
+            withAnimation(.easeOut(duration: 0.25)) {
+                isAutoDimmed = false
+                isTopChromeVisible = true
+            }
+        }
+    }
     @State private var isDraggingVolume = false
     @State private var localVolumeDraft: Double = 0
     @State private var isDraggingScrubber = false
@@ -156,19 +202,29 @@ public struct TVModeView: View {
         ZStack {
             OLEDTheme.pureBlack.ignoresSafeArea()
             AmbientBackdropView(ambientRGB: session.ambientRGB, style: .tvAtmospheric)
+                .opacity(visualMode == .minimal ? 0.35 : 1.0)
 
-            // Bottom subtle translucent 32-band RTA spectrometer backdrop (isolated so rtaLevels never re-renders TVModeView)
-            LiveStandbyRTABackdropView(
-                session: session,
-                isCompactMobileLandscape: isCompactMobileLandscape,
-                isPaused: isStageCoveredOrInactive
-            )
-
-            if isCompactMobileLandscape {
-                compactMobileLandscapeStage
-            } else {
-                fullStandbyLandscapeStage
+            // Isolated live visualization backdrop (32-band RTA / Minimal OLED)
+            if visualMode == .rta {
+                LiveStandbyRTABackdropView(
+                    session: session,
+                    isCompactMobileLandscape: isCompactMobileLandscape,
+                    isPaused: isStageCoveredOrInactive
+                )
+                .amrObserveSpectralRTA(session: session)
             }
+
+            Group {
+                if isCompactMobileLandscape {
+                    compactMobileLandscapeStage
+                } else {
+                    fullStandbyLandscapeStage
+                }
+            }
+            .offset(oledPixelShift)
+            .opacity(isAutoDimmed ? 0.68 : 1.0)
+            .animation(.easeInOut(duration: 1.8), value: oledOrbitStep)
+            .animation(.easeInOut(duration: 0.6), value: isAutoDimmed)
 
             if let activeDrawer {
                 drawerOverlay(activeDrawer)
@@ -198,10 +254,52 @@ public struct TVModeView: View {
             }
         }
         .statusBarHidden(true)
+        .simultaneousGesture(
+            TapGesture().onEnded {
+                registerStandByInteraction()
+            }
+        )
+        .task {
+            // Tandem OLED burn-in protection (pixel orbit every 60s + 5-min auto-dim) & 6s top-chrome auto-hide
+            var tickCount = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled else { break }
+                tickCount += 1
+                let idleSeconds = Date().timeIntervalSince(lastInteractionAt)
+                if activeDrawer == nil && !showSignalPath && presentedBooklet == nil && !showTrackActions && !showTVLibraryConfigSheet && !isDisplayMenuOpen {
+                    if idleSeconds >= 6 && isTopChromeVisible {
+                        withAnimation(.easeInOut(duration: 0.45)) {
+                            isTopChromeVisible = false
+                        }
+                    }
+                } else if !isTopChromeVisible {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        isTopChromeVisible = true
+                    }
+                }
+                if oledProtectionEnabled {
+                    if tickCount % 30 == 0 {
+                        oledOrbitStep &+= 1
+                    }
+                    if activeDrawer == nil && idleSeconds >= 300 {
+                        if !isAutoDimmed {
+                            isAutoDimmed = true
+                        }
+                    }
+                } else if isAutoDimmed {
+                    isAutoDimmed = false
+                }
+            }
+        }
         .amrKeepScreenAwake(when: shouldKeepScreenAwake)
-        .amrObserveSpectralRTA(session: session)
         .amrModalToastOverlay(session: session)
-        .sheet(isPresented: $showSignalPath) {
+        .sheet(
+            isPresented: Binding(
+                get: { !isCompactMobileLandscape && showSignalPath },
+                set: { showSignalPath = $0 }
+            )
+        ) {
             SignalPathSheetView(session: session)
                 .pwaSignalPathSheetPresentation()
         }
@@ -426,20 +524,95 @@ public struct TVModeView: View {
             Spacer()
 
             HStack(spacing: 10) {
-                if let wled = session.wledSettings, wled.enabled,
-                   (session.isDemoMode || (session.deviceAuth?.allowLibraryModification ?? true)) {
-                    standbyWLEDMenuPill(wled: wled, compact: false)
+                let displayMenuNodes: [AMRStableMenuNode] = {
+                    var sections: [AMRStableMenuNode] = [
+                        .section(
+                            title: AMRLocalization.string("standby.viz.menu_title", en: "Visualization", ru: "Визуализация"),
+                            children: StandByVisualMode.allCases.map { mode in
+                                .item(
+                                    id: "viz:\(mode.rawValue)",
+                                    title: mode.displayName,
+                                    systemImage: mode.icon,
+                                    isSelected: mode == visualMode
+                                )
+                            }
+                        )
+                    ]
+
+                    if let wled = session.wledSettings, wled.enabled,
+                       (session.isDemoMode || (session.deviceAuth?.allowLibraryModification ?? true)) {
+                        sections.append(
+                            .submenu(
+                                title: AMRLocalization.string("wled.menu_a11y", en: "WLED Ambilight", ru: "Подсветка WLED"),
+                                systemImage: wled.normalizedMode == "off" ? "lightbulb.slash" : "lightbulb.led.fill",
+                                children: WLEDMode.allCases.map { mode in
+                                    .item(
+                                        id: "wled:\(mode.rawValue)",
+                                        title: mode.localizedTitle,
+                                        isSelected: mode.rawValue == wled.normalizedMode
+                                    )
+                                }
+                            )
+                        )
+                    }
+
+                    sections.append(
+                        .section(
+                            title: AMRLocalization.string("standby.oled.section", en: "Tandem OLED Shield", ru: "Защита OLED"),
+                            children: [
+                                .item(
+                                    id: "oled:toggle",
+                                    title: AMRLocalization.string("standby.oled.toggle", en: "Pixel Shift & Auto-Dim", ru: "Сдвиг пикселей и автозатемнение"),
+                                    systemImage: oledProtectionEnabled ? "checkmark.shield.fill" : "shield",
+                                    isSelected: oledProtectionEnabled
+                                )
+                            ]
+                        )
+                    )
+                    return sections
+                }()
+
+                AMRStableNativeMenuButton(
+                    nodes: displayMenuNodes,
+                    accessibilityLabel: AMRLocalization.string("standby.display_settings", en: "Display & Ambilight Settings", ru: "Настройки экрана и подсветки"),
+                    onPresentationChanged: { isOpen in
+                        isDisplayMenuOpen = isOpen
+                        registerStandByInteraction()
+                    },
+                    onSelect: { actionId in
+                        registerStandByInteraction()
+                        if actionId.hasPrefix("viz:") {
+                            let raw = String(actionId.dropFirst(4))
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                storedVisualModeRaw = raw
+                            }
+                        } else if actionId.hasPrefix("wled:") {
+                            let mode = String(actionId.dropFirst(5))
+                            Task { await session.updateWLEDSettings(mode: mode) }
+                        } else if actionId == "oled:toggle" {
+                            oledProtectionEnabled.toggle()
+                        }
+                    }
+                ) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 40, height: 40)
+                        .background(Color(red: 26 / 255, green: 26 / 255, blue: 36 / 255).opacity(0.86), in: Circle())
+                        .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 1))
                 }
 
                 if session.isAICuratorEnabled {
                     standbyAIPillButton {
                         HapticsManager.tap()
+                        registerStandByInteraction()
                         withAnimation(.easeOut(duration: 0.2)) { activeDrawer = .aiMood }
                     }
                 }
 
                 Button {
                     HapticsManager.tap()
+                    registerStandByInteraction()
                     withAnimation(.easeOut(duration: 0.2)) { activeDrawer = .queue }
                 } label: {
                     HStack(spacing: 7) {
@@ -468,6 +641,7 @@ public struct TVModeView: View {
                     icon: "square.grid.2x2",
                     title: AMRLocalization.string("tab.library", en: "Library", ru: "Медиатека")
                 ) {
+                    registerStandByInteraction()
                     withAnimation(.easeOut(duration: 0.2)) { activeDrawer = .library }
                 }
 
@@ -489,18 +663,10 @@ public struct TVModeView: View {
                     }
                 }
             }
+            .opacity(isTopChromeVisible ? 1 : 0)
+            .allowsHitTesting(isTopChromeVisible)
+            .animation(.easeInOut(duration: 0.35), value: isTopChromeVisible)
         }
-    }
-
-    private func standbyWLEDMenuPill(wled: WLEDSettings, compact: Bool) -> some View {
-        WLEDModeMenuButton(
-            normalizedMode: wled.normalizedMode,
-            idleSleeping: wled.idleSleeping,
-            style: .standbyPill(compact: compact)
-        ) { chosenMode in
-            Task { await session.updateWLEDSettings(mode: chosenMode) }
-        }
-        .equatable()
     }
 
     private func standbyAIPillButton(action: @escaping () -> Void) -> some View {
@@ -561,6 +727,7 @@ public struct TVModeView: View {
 
         return HStack(spacing: compact ? 6 : 8) {
             Button {
+                guard !isCompactMobileLandscape else { return }
                 HapticsManager.tap()
                 showSignalPath = true
             } label: {
@@ -602,6 +769,7 @@ public struct TVModeView: View {
                     return sa.verdictTitle.uppercased()
                 }()
                 Button {
+                    guard !isCompactMobileLandscape else { return }
                     HapticsManager.tap()
                     showSignalPath = true
                 } label: {
@@ -626,6 +794,7 @@ public struct TVModeView: View {
                 if let dr = sa.ttDrScore {
                     let drColor: Color = dr >= 12 ? OLEDTheme.emerald : (dr >= 8 ? Color(red: 255 / 255, green: 214 / 255, blue: 10 / 255) : OLEDTheme.crimsonLive)
                     Button {
+                        guard !isCompactMobileLandscape else { return }
                         HapticsManager.tap()
                         showSignalPath = true
                     } label: {
@@ -643,6 +812,7 @@ public struct TVModeView: View {
                 }
             }
         }
+        .allowsHitTesting(!isCompactMobileLandscape)
     }
 
     // MARK: - Compact Mobile Landscape (iPhone Landscape Fallback)
@@ -1046,8 +1216,6 @@ public struct TVModeView: View {
         let isExtAmp = session.playerStatus.isExternalAmpActive
         let isInteractive = session.isExternalAmpVolumeInteractive
         let isMuted = session.playerStatus.ampMuted == true || (!isExtAmp && displayVol <= 0.5)
-        let ampOn = session.playerStatus.ampPoweredOn != false
-        let ampWarming = session.playerStatus.isAmpWarmingUp
         let progress = CGFloat(min(1, max(0, displayVol / maxVol)))
         let restTrackHeight: CGFloat = compact ? 6 : 7
         let activeTrackHeight: CGFloat = compact ? 9 : 11
@@ -1056,27 +1224,6 @@ public struct TVModeView: View {
         let levelText = "\(Int(displayVol.rounded()))%"
 
         return HStack(spacing: compact ? 4 : 8) {
-            if isExtAmp {
-                Button {
-                    HapticsManager.transportAction()
-                    Task { await session.toggleAmpPower() }
-                } label: {
-                    let powerTint: Color = ampWarming ? OLEDTheme.amberWarn : (ampOn && session.playerStatus.ampConnected == true ? OLEDTheme.emerald : OLEDTheme.secondaryText)
-                    Image(systemName: "power")
-                        .font(.system(size: compact ? 13 : 15, weight: .bold))
-                        .foregroundStyle(powerTint)
-                        .frame(width: compact ? 28 : 34, height: compact ? 28 : 34)
-                        .background(powerTint.opacity(0.16), in: Circle())
-                        .overlay(Circle().stroke(powerTint.opacity(0.38), lineWidth: 1))
-                        .frame(minWidth: 40, minHeight: 42)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(session.playerStatus.ampConnected != true)
-                .opacity(session.playerStatus.ampConnected == true ? 1.0 : 0.45)
-                .accessibilityLabel(AMRLocalization.string("amp.power_btn", en: "Amplifier Power", ru: "Питание усилителя"))
-            }
-
             HStack(spacing: compact ? 4 : 8) {
                 Button {
                     HapticsManager.tap()

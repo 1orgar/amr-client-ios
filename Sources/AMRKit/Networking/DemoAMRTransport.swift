@@ -783,14 +783,39 @@ public actor DemoAMRTransport: AMRTransportProtocol {
             return try .encoding(status, action: action)
 
         case "add_to_library":
-            let targetName = params["name"]?.stringValue
-            if let idx = demoTracks.firstIndex(where: { $0.name == targetName || $0.id == params["id"]?.stringValue }) {
+            let targetName = params["name"]?.stringValue ?? ""
+            let targetArtist = params["artist"]?.stringValue ?? ""
+            let targetAlbum = params["album"]?.stringValue ?? ""
+            let targetId = params["id"]?.stringValue ?? ""
+            var addedTrack: TrackInfo
+            if let idx = demoTracks.firstIndex(where: { $0.name == targetName || (!targetId.isEmpty && $0.id == targetId) }) {
                 demoTracks[idx].isLocal = true
+                demoTracks[idx].inLibrary = true
                 if idx == currentTrackIndex { status.track = demoTracks[idx] }
+                addedTrack = demoTracks[idx]
+            } else {
+                addedTrack = TrackInfo(
+                    id: targetId,
+                    numericId: params["track_id"]?.intValue,
+                    name: targetName,
+                    artist: targetArtist,
+                    album: targetAlbum,
+                    isLocal: true,
+                    inLibrary: true,
+                    catalogId: targetId.isEmpty ? nil : targetId
+                )
             }
+            eventContinuation.yield(.trackAddedToLibrary(addedTrack))
             eventContinuation.yield(.statusUpdated(status))
             eventContinuation.yield(.libraryUpdated)
-            return AMRRPCEnvelope(action: action)
+            return try .encoding([
+                "status": AnyCodable.string("ok"),
+                "type": AnyCodable.string("track"),
+                "id": AnyCodable.string(addedTrack.catalogId ?? addedTrack.id),
+                "name": AnyCodable.string(addedTrack.name),
+                "artist": AnyCodable.string(addedTrack.artist),
+                "album": AnyCodable.string(addedTrack.album)
+            ], action: action)
 
         case "remove_from_library":
             let targetType = (params["type"]?.stringValue ?? "track").lowercased()

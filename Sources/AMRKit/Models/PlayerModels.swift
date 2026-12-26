@@ -268,8 +268,8 @@ public struct TrackInfo: Codable, Sendable, Identifiable, Equatable, Hashable {
         if let lhsPid, let rhsPid {
             return lhsPid == rhsPid
         }
-        if let lhsNum = numericId, let rhsNum = other.numericId, lhsNum >= 5_000_000, rhsNum >= 5_000_000 {
-            return lhsNum == rhsNum
+        if let lhsNum = numericId, let rhsNum = other.numericId, lhsNum >= 5_000_000, lhsNum == rhsNum {
+            return true
         }
         let lhsName = Self.normalizedMatchToken(name)
         let rhsName = Self.normalizedMatchToken(other.name)
@@ -280,7 +280,7 @@ public struct TrackInfo: Codable, Sendable, Identifiable, Equatable, Hashable {
         let lhsArtist = Self.normalizedMatchToken(artist)
         let rhsArtist = Self.normalizedMatchToken(other.artist)
         if !lhsArtist.isEmpty, !rhsArtist.isEmpty {
-            return lhsArtist == rhsArtist
+            return lhsArtist == rhsArtist || lhsArtist.contains(rhsArtist) || rhsArtist.contains(lhsArtist)
         }
         return true
     }
@@ -1061,10 +1061,7 @@ public struct PlayerStatus: Codable, Sendable, Equatable {
             || devRateHz > (srcHz > 0 ? srcHz : 44_100) + 500
             || ((audioDeviceBitDepth ?? 0) > 16 && !isHardwareMatched)
         )
-        let isStdRateDspConversion = isDspActive && !isLossy && (
-            (dspMode == "sdm_dop" && (srcHz == 0 || srcHz <= 48_500))
-            || (dspMode != "sdm_dop" && dspOutHz > max(srcHz, 48_000))
-        )
+        let isStdRateDspConversion = isDspActive && !isLossy && !isInsufficientDsd && (srcHz == 0 || srcHz <= 48_500)
 
         if let spec = spectralAnalysis, spec.isEnabled && spec.verdict != "analyzing" {
             let v = spec.verdict.lowercased()

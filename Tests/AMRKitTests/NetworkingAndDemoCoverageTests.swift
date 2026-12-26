@@ -395,6 +395,8 @@ struct NetworkingAndDemoCoverageTests {
                     case .trackChanged: return "track_changed"
                     case .queueUpdated: return "queue"
                     case .libraryUpdated: return "library_updated"
+                    case .libraryChanged: return "library_changed"
+                    case .trackAddedToLibrary: return "track_added_to_library"
                     case .playlistsUpdated: return "playlists_updated"
                     case .playlistsLoaded: return "playlists_loaded"
                     case .playlistTracksLoaded: return "playlist_tracks"
@@ -512,6 +514,9 @@ struct NetworkingAndDemoCoverageTests {
             #"{"event":"track_changed","data":{"player_state":"playing","position":0,"duration":210,"volume":40,"shuffle":false,"repeat":"off","playlist":"Mix","is_radio":false,"audio_quality":"Lossless","is_music_app_running":true,"is_ducked":false,"lock_volume_100":true}}"#,
             #"{"event":"queue_updated","data":{"current":null,"upcoming":[],"history":[],"queue_revision":2}}"#,
             #"{"event":"library_updated","data":{}}"#,
+            #"{"event":"library_changed","data":{"status":"ok","type":"track","deleted_count":1,"id":"t1","name":"Song 1","artist":"Art","album":"Alb"}}"#,
+            #"{"event":"library_changed","data":{"status":"ok","type":""}}"#,
+            #"{"event":"track_added_to_library","data":{"status":"ok","type":"track","id":"cat-55","track_id":55,"name":"New Track","artist":"New Art","album":"New Alb","artwork":"/api/art/55"}}"#,
             #"{"event":"playlists_updated","data":{}}"#,
             #"{"event":"playlists_result","data":{"playlists":[{"name":"P1","track_count":2}]}}"#,
             #"{"event":"albums_result","data":{"albums":[{"id":"a1","name":"A1","artist":"Art"}]}}"#,

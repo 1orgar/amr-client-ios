@@ -1,18 +1,46 @@
 <div align="center">
-  <img src="https://raw.githubusercontent.com/1orgar/amr-client-ios/main/docs/images/amr-client-ios-social-preview.png" alt="AMR Client iOS & iPadOS 1.0.4" width="100%">
+  <img src="https://raw.githubusercontent.com/1orgar/amr-client-ios/main/docs/images/amr-client-ios-social-preview.png" alt="AMR Client iOS & iPadOS 1.0.5" width="100%">
 </div>
 
-# AMR Client for iOS, iPadOS & watchOS 1.0.4
+# AMR Client for iOS, iPadOS & watchOS 1.0.5
 
 > *Native SwiftUI & Liquid Glass companion for [Audio & Music Remote (`1orgar/amr`)](https://github.com/1orgar/amr) on iPhone, iPad, and Apple Watch.*
 
-**v1.0.4** (Build `13`) introduces the brand-new **native Apple Watch companion app** (`watchOS 26.0+`) alongside full parity with **AMR Mac 3.1.0 ("Schumann")**: 120Hz Drag-and-Drop queue reordering, Stop After Current Track, external amplifier power/warm-up/TCP diagnostics & `±1%` fine volume controls, `SDM-Link v1` Direct ALSA DMA & UPnP Native DSD512 telemetry, custom Mac-configured per-DAC Signal Path stage display, unified Apple Music & Library Artist pages, Roon-style interactive Digital Booklet credits, remote Mac OTA server update notifications & 1-tap installation, and full EN/RU localization across **iOS 26.0+, iPadOS 26.0+, and watchOS 26.0+**.
+**v1.0.5** (Build `14`) delivers a major **UI/UX refinement & audiophile workflow update** across iPhone, iPad, and Apple Watch: a decluttered pure-OLED interface with compact PWA-proportioned Album/Playlist/Artist headers, swipe-to-queue & long-press context menus, a full **Sleep Timer** with fade-out and automatic external amplifier Standby, a streamlined **3-tab Signal Path** with **Instant DSP/PEQ A/B & Blind Test**, jitter-free native UIKit dropdown menus immune to live FFT/RTA updates, expanded **Control Center**, **Home Screen**, **Siri Shortcuts**, **iPad Magic Keyboard**, and **Apple Watch Complications + Double Tap** integration — backed by **97 unit tests (91.17% `AMRKit` line coverage)** and automated **XCUITest UI/UX verification**.
 
 🌐 **Website:** [https://amraudio.app](https://amraudio.app) · 🖥 **Mac Server:** [`1orgar/amr`](https://github.com/1orgar/amr)
 
 ---
 
-## ✨ What's New in v1.0.4
+## ✨ What's New in v1.0.5
+
+### 🎨 1. Streamlined Pure-OLED UI/UX & iOS 26 Fluidity
+* **Compact Magazine-Style Detail Headers (`Album`, `Playlist`, `Artist`)**: Enlarged square/circular artwork (`136×136 pt`) paired with full-height right-aligned metadata and PWA-proportioned icon-only **`▶` / `🔀`** pills, with quiet secondary chips (`Next`, `Queue`, `+ Library`, `Booklet` / `Radio`) tucked neatly below and deletion moved cleanly to list swipe & context menus.
+* **Decluttered Lists, Toolbars & Track Actions**: Removed repetitive inline `🗑` / `⊕` / `✕` icons from track and queue rows (now driven by fluid left/right swipe actions and long-press context menus), consolidated the iPhone Queue toolbar into Sleep Timer (`🌙`) + native `•••` menu, redesigned **Track Actions** with a top quick-action tile bar and two tidy cards, folded **`DR`** into the Now Playing quality badge, moved external amplifier power strictly inside **Signal Path**, and removed the Stereo Master toggle from iOS Signal Path.
+* **iOS 26 Zoom Transitions & Optional `− / +` Volume Setting**: Expanding the floating Mini-Player into full-screen Now Playing uses native iOS 26 `.zoom` transitions; fine `±1%` volume step buttons are now a clean local iOS client setting (**System & Device → Show Volume `− / +` Buttons**, off by default for a wider slider).
+* **Refined StandBy / TV Mode**: Consolidated Visualization (`32-Band RTA` / `Minimal OLED`), WLED Ambilight, and **Tandem OLED Shield** (pixel orbit + 5-min auto-dim) into one display menu button, with 6-second top-bar auto-hide (pausing while menus are open) and no accidental tap-to-switch or mobile-landscape Signal Path popups.
+
+### 🎛 2. 3-Tab Signal Path, Instant A/B & Blind Test, Zero-Flicker Native Menus
+* **Structured 3-Tab Signal Path (`Path & Output` · `DSP & Room` · `Analysis`)**: Cleaner navigation with the primary **DSP Preset** selector first and progressive disclosure for **Mastering & Late Night DRC**, **Instant DSP A/B/Bypass + Blind Test**, and **Room Auto-PEQ A/B/Flat**.
+* **Zero-Flicker Native UIKit Menus (`AMRStableNativeMenuButton`)**: Replaced SwiftUI `Menu` popups inside live telemetry screens (all 7 Signal Path pickers + StandBy Display/WLED menu) with equatable UIKit `UIButton` menus that never flicker, reset scroll, or swallow taps during 20 Hz FFT/RTA updates — and scoped live 20 Hz RTA polling strictly to the active `Analysis` tab / `32-Band RTA` mode.
+
+### 🌙 3. Audiophile Sleep Timer, Gestures & Hardware Shortcuts
+* **Sleep Timer (`SleepTimerSheetView`)**: Supports 15/30/45/60-minute countdowns, **End of Current Track**, and **End of Current Album**, with optional 30-second gentle volume fade-out (with automatic restore) and automatic **External Amplifier Standby**.
+* **Scroll-Safe Swipe Actions & Long-Press Context Menus**: Swipe right to **Play Next / Add to Queue** or swipe left to **Add / Remove from Library** across lists and albums, plus rich long-press context menus on track and album cards (including bulk album **Play Next** / **Add to Queue**).
+* **iPad Magic Keyboard Shortcuts**: `Space`, `⌘←/→`, `⌘↑/↓`, `⌘F`, `⌘T`, `⌘S`, `⌘B`, `⌘L`, `⌘D`, `Esc`.
+
+### ⌚️ 4. Expanded System Integration: Watch Complications, Control Center & Siri Shortcuts
+* **Apple Watch Complications (`AMRWatchWidgets`) & Double Tap**: New `watchOS` WidgetKit complications (Corner, Circular, Rectangular, Inline) plus native `.handGestureShortcut(.primaryAction)` Double Tap Play/Pause in `WatchNowPlayingView`.
+* **Control Center, Live Home Widget & Parameterized Shortcuts**: Added 4 new Control Center toggles (Voice Ducking, Stop After Track, External Amp Power, Cycle DSP Preset), live-snapshot `AMRHomeQuickWidget`, and parameterized AppIntents (`Set Amplifier Power`, `Set Volume`, `Select DSP Preset`, `Play Playlist`) with full EN/RU Siri phrases.
+
+### 🔒 5. Lock Screen & WatchConnectivity Fixes, Real-Time Library Sync & 91%+ Test Coverage
+* **Lock Screen Play (`▶`) vs Stop (`■`) & Swift 6 Watch Sync Fixes**: Fixed paused/stopped playback showing a Stop square on the iOS Lock Screen by disabling `stopCommand`, separating audio session keepalive states, and setting `MPNowPlayingInfoCenter.playbackState` explicitly; isolated `WCSession.sendMessage` callbacks inside `nonisolated` `AMRWatchCompanionBridge.requestSyncPayloadFromPhone()` to prevent Swift 6 `@MainActor` runtime executor traps on paired Apple Watch launches.
+* **Latest AMR Server / PWA Parity**: Real-time `track_added_to_library` and structured `library_changed` push synchronization with optimistic rollback, `BUILT-IN MAC AUDIO` DAC badge, adaptive 48 kHz DSD grid detection, `← Booklet` return navigation, and `CloudSyncStatus` provider/error diagnostics.
+* **Verified Quality**: **97 Swift Testing unit tests** (**91.17%** `AMRKit` line coverage) + **7 automated `AMRClientUITests` UI/UX end-to-end tests**, zero Swift 6 compiler warnings across all 6 targets.
+
+---
+
+## ✨ Highlights from v1.0.4
 
 ### ⌚️ 1. Native Apple Watch Companion App (`AMRWatchApp`, watchOS 26.0+)
 * **Zero-Touch iPhone Pairing (`WatchConnectivity`)**: Automatically syncs your active AMR Mac server, saved servers, and ephemeral single-use LAN invite tokens from iPhone — plus standalone Bonjour (`_amr._tcp`) discovery, manual IP entry, and built-in **Demo Mode** right on your wrist.

@@ -213,4 +213,146 @@ struct AuditRegressionTests {
 
         await demo.disconnect()
     }
+
+    @Test("TrackInfo.matchesTrack falls through mismatched numeric IDs and matches artist substrings")
+    func trackMatchingNumericFallthroughAndArtistSubstring() {
+        let libraryTrack = TrackInfo(
+            id: "lib-1",
+            numericId: 6_100_001,
+            name: "Time",
+            artist: "Pink Floyd",
+            album: "The Dark Side of the Moon"
+        )
+        let catalogTrack = TrackInfo(
+            id: "cat-1",
+            numericId: 9_800_999,
+            name: "Time",
+            artist: "Pink Floyd feat. Clare Torry",
+            album: "The Dark Side of the Moon"
+        )
+        #expect(libraryTrack.matchesTrack(catalogTrack))
+        #expect(catalogTrack.matchesTrack(libraryTrack))
+    }
+
+    @Test("CloudSyncStatus decodes server last_error and provider metadata")
+    func cloudSyncStatusDecodesLastErrorAndProvider() throws {
+        let json = """
+        {
+            "enabled": true,
+            "is_syncing": false,
+            "icloud_signed_in": true,
+            "provider": "icloud_drive",
+            "last_error": "Quota exceeded",
+            "custom_presets_count": 4,
+            "room_profiles_count": 2
+        }
+        """
+        let decoded = try JSONDecoder().decode(CloudSyncStatus.self, from: Data(json.utf8))
+        #expect(decoded.enabled == true)
+        #expect(decoded.provider == "icloud_drive")
+        #expect(decoded.message == "Quota exceeded")
+        #expect(decoded.status == "error")
+        #expect(decoded.customPresetsCount == 4)
+        #expect(decoded.roomProfilesCount == 2)
+    }
+
+    @Test("AMRSessionStore preserves optimistic added tracks across refresh and prunes on removal")
+    @MainActor
+    func optimisticLibraryAddAndRemovalPruning() async throws {
+        let store = AMRSessionStore(
+            deviceName: "Test iPhone",
+            deviceType: .mobile,
+            identityStore: .inMemory(),
+            hostProfileStore: .inMemory(),
+            libraryCacheStore: LibraryCacheStore(baseDirectoryURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        )
+        await store.startDemoMode()
+
+        let addedTrack = TrackInfo(
+            id: "new-cat-999",
+            name: "Echoes (Live at Pompeii)",
+            artist: "Pink Floyd",
+            album: "Live at Pompeii",
+            isLocal: false,
+            inLibrary: false,
+            catalogId: "new-cat-999"
+        )
+        #expect(store.isTrackInLibrary(addedTrack) == false)
+
+        await store.addToLibrary(addedTrack)
+        // Optimistic entry survives refreshLibrarySections(force: true) even when server hasn't synced yet
+        #expect(store.isTrackInLibrary(addedTrack) == true)
+        #expect(store.songs.contains(where: { $0.matchesTrack(addedTrack) }))
+
+        // Removing the track prunes optimistic entry + songs + recentTracks
+        await store.removeFromLibrary(addedTrack)
+        #expect(store.songs.contains(where: { $0.matchesTrack(addedTrack) }) == false)
+
+        await store.exitDemoMode()
+    }
+
+    @Test("AMRWidgetSnapshot formats compact Hi-Res/DSD badges and deduplicates signatures")
+    func widgetSnapshotCompactBadgesAndDedup() {
+        let dsdSnap = AMRWidgetSnapshot(trackTitle: "Time", artist: "Pink Floyd", isPlaying: true, qualityLabel: "Native DSD256", isHiRes: true, isDSD: true)
+        #expect(dsdSnap.compactFormatBadge == "DSD256")
+
+        let pcmSnap = AMRWidgetSnapshot(trackTitle: "Time", artist: "Pink Floyd", isPlaying: true, qualityLabel: "ALAC 24/192 kHz", isHiRes: true)
+        #expect(pcmSnap.compactFormatBadge == "24/192")
+
+        let nosSnap = AMRWidgetSnapshot(trackTitle: "Time", artist: "Pink Floyd", isPlaying: true, qualityLabel: "HQ NOS 768 kHz", isHiRes: true)
+        #expect(nosSnap.compactFormatBadge == "768k")
+
+        var copyWithLaterDate = dsdSnap
+        copyWithLaterDate.updatedAt = Date().addingTimeInterval(60)
+        #expect(dsdSnap.dedupSignature == copyWithLaterDate.dedupSignature)
+    }
+
+    @Test("AMRSessionStore Sleep Timer lifecycle (countdown, end of track, end of album, cancel)")
+    @MainActor
+    func sleepTimerLifecycleAndIntents() async {
+        let store = AMRSessionStore(
+            deviceName: "Test iPhone",
+            deviceType: .mobile,
+            identityStore: .inMemory(),
+            hostProfileStore: .inMemory(),
+            libraryCacheStore: LibraryCacheStore(baseDirectoryURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        )
+        await store.startDemoMode()
+
+        // 1. Countdown mode
+        store.startSleepTimer(minutes: 15)
+        #expect(store.sleepTimerMode.isActive)
+        #expect(store.sleepTimerRemainingSec == 900)
+        store.cancelSleepTimer()
+        #expect(store.sleepTimerMode == .off)
+        #expect(store.sleepTimerRemainingSec == nil)
+
+        // 2. End of Track mode arms server stopAfterCurrent and clears on cancel
+        await store.startSleepTimerEndOfTrack()
+        #expect(store.sleepTimerMode == .endOfTrack)
+        #expect(store.stopAfterCurrent == true)
+        store.cancelSleepTimer()
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(store.sleepTimerMode == .off)
+
+        // 3. End of Album mode
+        store.startSleepTimerEndOfAlbum()
+        if case .endOfAlbum = store.sleepTimerMode {
+            // expected
+        } else {
+            Issue.record("Expected .endOfAlbum sleep timer mode")
+        }
+        store.cancelSleepTimer()
+
+        // 4. Parameterized intent helpers execute cleanly in Demo Mode
+        await store.executeSetVolumeIntent(volume: 42)
+        #expect(store.playerStatus.effectiveVolume == 42)
+
+        await store.executeBackgroundIntentCommand(.toggleStopAfterCurrent)
+        #expect(store.stopAfterCurrent == true)
+        await store.executeBackgroundIntentCommand(.toggleStopAfterCurrent)
+        #expect(store.stopAfterCurrent == false)
+
+        await store.exitDemoMode()
+    }
 }

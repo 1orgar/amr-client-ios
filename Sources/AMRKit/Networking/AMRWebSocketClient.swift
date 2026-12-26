@@ -850,8 +850,14 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
             if let queue = try? decoder.decode(PlaybackQueueInfo.self, from: data) {
                 eventContinuation.yield(.queueUpdated(queue))
             }
-        case "library_updated", "library_changed":
+        case "library_updated":
             eventContinuation.yield(.libraryUpdated)
+        case "library_changed":
+            if let change = try? decoder.decode(LibraryChangeEvent.self, from: data), !change.type.isEmpty {
+                eventContinuation.yield(.libraryChanged(change))
+            } else {
+                eventContinuation.yield(.libraryUpdated)
+            }
         case "playlists_updated":
             eventContinuation.yield(.playlistsUpdated)
         case "playlists_result":
@@ -989,6 +995,29 @@ public actor AMRWebSocketClient: AMRTransportProtocol {
             if let dict = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any],
                let powered = (dict["powered_on"] as? Bool) ?? (dict["amp_powered_on"] as? Bool) ?? (dict["on"] as? Bool) {
                 eventContinuation.yield(.ampPowerUpdated(poweredOn: powered))
+            }
+        case "track_added_to_library":
+            if let dict = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any] {
+                let rawName = (dict["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let rawId = (dict["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !rawName.isEmpty || !rawId.isEmpty {
+                    let artist = (dict["artist"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let album = (dict["album"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let numericId = (dict["track_id"] as? NSNumber)?.intValue ?? (dict["numeric_id"] as? NSNumber)?.intValue
+                    let artwork = (dict["artwork"] as? String) ?? ""
+                    let track = TrackInfo(
+                        id: rawId,
+                        numericId: numericId,
+                        name: rawName,
+                        artist: artist,
+                        album: album,
+                        artworkUrl: artwork,
+                        isLocal: true,
+                        inLibrary: true,
+                        catalogId: rawId.isEmpty ? nil : rawId
+                    )
+                    eventContinuation.yield(.trackAddedToLibrary(track))
+                }
             }
         case "normalization_policy":
             if let dict = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any] {

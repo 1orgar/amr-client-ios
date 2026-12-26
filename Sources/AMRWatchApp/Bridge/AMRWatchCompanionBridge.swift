@@ -107,32 +107,7 @@ final class AMRWatchCompanionBridge: NSObject {
         isSyncingWithPhone = true
         defer { isSyncingWithPhone = false }
 
-        let payload: AMRWatchSyncPayload? = await withCheckedContinuation { cont in
-            final class ResumeOnce: @unchecked Sendable {
-                private let lock = NSLock()
-                private var done = false
-                func take() -> Bool {
-                    lock.lock()
-                    defer { lock.unlock() }
-                    if done { return false }
-                    done = true
-                    return true
-                }
-            }
-            let once = ResumeOnce()
-            wc.sendMessage(
-                [AMRWatchSyncPayload.requestSyncCommandKey: AMRWatchSyncPayload.requestSyncCommandValue],
-                replyHandler: { dict in
-                    guard once.take() else { return }
-                    let decoded = AMRWatchSyncPayload.fromWatchConnectivityDictionary(dict)
-                    cont.resume(returning: decoded)
-                },
-                errorHandler: { _ in
-                    guard once.take() else { return }
-                    cont.resume(returning: nil)
-                }
-            )
-        }
+        let payload: AMRWatchSyncPayload? = await Self.requestSyncPayloadFromPhone()
 
         if let payload {
             let didConnect = await applyPayload(payload, forceAutoConnect: autoConnect)
@@ -152,6 +127,43 @@ final class AMRWatchCompanionBridge: NSObject {
                     ru: "Не удалось получить данные с iPhone. Откройте AMR на iPhone и повторите."
                 )
             }
+        }
+    }
+
+    /// Runs `WCSession.sendMessage` in a `nonisolated` context so Swift 6 does not
+    /// synthesize `@MainActor` runtime isolation checks (`_swift_task_checkIsolatedSwift`)
+    /// on WatchConnectivity's background-queue `replyHandler` / `errorHandler` closures.
+    nonisolated private static func requestSyncPayloadFromPhone() async -> AMRWatchSyncPayload? {
+        await withCheckedContinuation { cont in
+            final class ResumeOnce: @unchecked Sendable {
+                private let lock = NSLock()
+                private var done = false
+                func take() -> Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    if done { return false }
+                    done = true
+                    return true
+                }
+            }
+            let once = ResumeOnce()
+            let session = WCSession.default
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 6) {
+                guard once.take() else { return }
+                cont.resume(returning: nil)
+            }
+            session.sendMessage(
+                [AMRWatchSyncPayload.requestSyncCommandKey: AMRWatchSyncPayload.requestSyncCommandValue],
+                replyHandler: { dict in
+                    guard once.take() else { return }
+                    let decoded = AMRWatchSyncPayload.fromWatchConnectivityDictionary(dict)
+                    cont.resume(returning: decoded)
+                },
+                errorHandler: { _ in
+                    guard once.take() else { return }
+                    cont.resume(returning: nil)
+                }
+            )
         }
     }
 

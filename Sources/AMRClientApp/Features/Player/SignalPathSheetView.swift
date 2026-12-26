@@ -10,12 +10,48 @@ public struct SignalPathSheetView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Bindable var session: AMRSessionStore
 
+    private enum SignalPathTab: String, CaseIterable, Identifiable {
+        case path
+        case dsp
+        case analysis
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .path:
+                return AMRLocalization.string("signal.tab.path", en: "Path & Output", ru: "Тракт и Выход")
+            case .dsp:
+                return AMRLocalization.string("signal.tab.dsp", en: "DSP & Room", ru: "DSP и Комната")
+            case .analysis:
+                return AMRLocalization.string("signal.tab.analysis", en: "Analysis", ru: "Анализ")
+            }
+        }
+    }
+
+    @State private var selectedTab: SignalPathTab = .path
     @State private var calibrator = RoomMicrophoneCalibrator()
     @State private var showAudioFileImporter = false
     @State private var showRenameProfileAlert = false
     @State private var renameProfileDraft = ""
     @State private var showDeleteProfileConfirm = false
     @State private var sheetContainerWidth: CGFloat = 0
+
+    // DSP A / B / Bypass Quick Compare & Blind Test State
+    @State private var dspSlotAPresetId: String = ""
+    @State private var dspSlotBPresetId: String = ""
+    @State private var isBlindCompareActive: Bool = false
+    @State private var blindSwapAB: Bool = false
+    @State private var blindRevealedSlot: String? = nil
+
+    // Auto-PEQ Quick Profile A / B Compare State
+    @State private var roomSlotAProfileId: String = ""
+    @State private var roomSlotBProfileId: String = ""
+
+    // Progressive Disclosure State (keeps DSP & Room tab calm by default)
+    @State private var showDspABCompare: Bool = false
+    @State private var showMasteringAndDRC: Bool = false
+    @State private var showRoomABCompare: Bool = false
 
     public init(session: AMRSessionStore) {
         self.session = session
@@ -79,7 +115,7 @@ public struct SignalPathSheetView: View {
         if policy == "forcedualgriddop" || policy == "force_dual_grid_dop" {
             return true
         }
-        return (policy.isEmpty || policy == "adaptivedualgrid") && isTrueNativeDsd
+        return (policy.isEmpty || policy == "adaptivedualgrid" || policy == "adaptive_dual_grid") && isTrueNativeDsd
     }
 
     private var dsdGridBaseHz: Int {
@@ -142,23 +178,50 @@ public struct SignalPathSheetView: View {
         let useTwoColumns = horizontalSizeClass == .regular && sheetContainerWidth >= 820
 
         NavigationStack {
-            ScrollView {
-                Group {
-                    if useTwoColumns {
-                        HStack(alignment: .top, spacing: 18) {
+            VStack(spacing: 0) {
+                signalPathTabHeaderBar
+                Divider().background(OLEDTheme.hairlineBorder)
+
+                ScrollView {
+                    Group {
+                        switch selectedTab {
+                        case .path:
                             leftPipelineColumn
-                                .frame(maxWidth: .infinity)
-                            rightTelemetryColumn
-                                .frame(maxWidth: .infinity)
-                        }
-                    } else {
-                        VStack(spacing: 16) {
-                            leftPipelineColumn
-                            rightTelemetryColumn
+                        case .dsp:
+                            if useTwoColumns {
+                                HStack(alignment: .top, spacing: 18) {
+                                    dspControlStack
+                                        .frame(maxWidth: .infinity)
+                                    roomAutoPEQCard
+                                        .frame(maxWidth: .infinity)
+                                }
+                            } else {
+                                VStack(spacing: 16) {
+                                    dspControlStack
+                                    roomAutoPEQCard
+                                }
+                            }
+                        case .analysis:
+                            Group {
+                                if useTwoColumns {
+                                    HStack(alignment: .top, spacing: 18) {
+                                        SignalPathSpectralVerifierSection(session: session)
+                                            .frame(maxWidth: .infinity)
+                                        SignalPathMasteringDynamicsSection(session: session)
+                                            .frame(maxWidth: .infinity)
+                                    }
+                                } else {
+                                    VStack(spacing: 16) {
+                                        SignalPathSpectralVerifierSection(session: session)
+                                        SignalPathMasteringDynamicsSection(session: session)
+                                    }
+                                }
+                            }
+                            .amrObserveSpectralRTA(session: session)
                         }
                     }
+                    .padding(16)
                 }
-                .padding(16)
             }
             .onGeometryChange(for: CGFloat.self) { proxy in
                 proxy.size.width
@@ -184,8 +247,14 @@ public struct SignalPathSheetView: View {
         .amrModalToastOverlay(session: session)
         .task {
             await session.loadSignalPathTopology(force: true)
+            seedABCompareSlotsIfNeeded()
         }
-        .amrObserveSpectralRTA(session: session)
+        .onChange(of: session.dspSettings?.presets.count ?? 0) { _, _ in
+            seedABCompareSlotsIfNeeded()
+        }
+        .onChange(of: session.roomAcousticState?.profiles.count ?? 0) { _, _ in
+            seedABCompareSlotsIfNeeded()
+        }
         .onDisappear {
             if calibrator.isRunning {
                 calibrator.cancelCalibration(using: session)
@@ -233,6 +302,523 @@ public struct SignalPathSheetView: View {
             }
             Button(AMRLocalization.string("common.cancel", en: "Cancel", ru: "Отмена"), role: .cancel) {}
         }
+    }
+
+    // MARK: - Top Tab Bar & Live Chain Overview
+
+    private var signalPathTabHeaderBar: some View {
+        let formatLabel = liveSignalRateLabel
+        let dspMode = (session.dspSettings?.mode ?? session.playerStatus.dspMode ?? "passthrough").lowercased()
+        let isDspOn = (dspMode == "sdm_dop" || dspMode == "hq_nos_pcm") && (session.dspSettings?.isRunning ?? true)
+        let isRoomOn = session.roomAcousticState?.enabled == true
+        let isDrcOn = session.lateNightDRC?.enabled == true
+
+        return VStack(spacing: 8) {
+            Picker("", selection: $selectedTab) {
+                ForEach(SignalPathTab.allCases) { tab in
+                    Text(tab.title).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            HStack(spacing: 6) {
+                specPill(
+                    formatLabel,
+                    fg: isDspOn ? OLEDTheme.violetDSP : OLEDTheme.emerald,
+                    bg: (isDspOn ? OLEDTheme.violetDSP : OLEDTheme.emerald).opacity(0.15),
+                    mono: true
+                )
+                if isRoomOn {
+                    specPill("AUTO-PEQ", fg: OLEDTheme.emerald, bg: OLEDTheme.emerald.opacity(0.14), mono: true)
+                }
+                if isDrcOn {
+                    specPill("DRC", fg: OLEDTheme.amberWarn, bg: OLEDTheme.amberWarn.opacity(0.14), mono: true)
+                }
+                if session.playerStatus.isExternalAmpActive {
+                    let ampOn = session.playerStatus.ampPoweredOn != false && session.playerStatus.ampConnected == true
+                    specPill(
+                        ampOn ? "AMP ON" : "AMP STBY",
+                        fg: ampOn ? OLEDTheme.emerald : OLEDTheme.amberWarn,
+                        bg: (ampOn ? OLEDTheme.emerald : OLEDTheme.amberWarn).opacity(0.14),
+                        mono: true
+                    )
+                }
+                Spacer(minLength: 4)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(OLEDTheme.canvasBackground)
+    }
+
+    // MARK: - DSP & Room Tab: Primary Preset First + Progressive Disclosure for A/B & Mastering
+
+    private var dspControlStack: some View {
+        VStack(spacing: 14) {
+            dspPresetAndMasteringCard
+            dspABCompareCard
+        }
+    }
+
+    private func seedABCompareSlotsIfNeeded() {
+        if let dsp = session.dspSettings {
+            let selectable = dsp.presets.filter { session.canSelectDSPPreset($0) }
+            let nonPassthrough = selectable.filter { $0.mode.lowercased() != "passthrough" }
+            if dspSlotAPresetId.isEmpty || !selectable.contains(where: { $0.id == dspSlotAPresetId }) {
+                dspSlotAPresetId = nonPassthrough.first(where: { $0.mode.lowercased() == "hq_nos_pcm" })?.id
+                    ?? nonPassthrough.first?.id
+                    ?? selectable.first?.id
+                    ?? ""
+            }
+            if dspSlotBPresetId.isEmpty || !selectable.contains(where: { $0.id == dspSlotBPresetId }) || dspSlotBPresetId == dspSlotAPresetId {
+                dspSlotBPresetId = nonPassthrough.first(where: { $0.id != dspSlotAPresetId && $0.mode.lowercased() == "sdm_dop" })?.id
+                    ?? nonPassthrough.first(where: { $0.id != dspSlotAPresetId })?.id
+                    ?? selectable.first(where: { $0.id != dspSlotAPresetId })?.id
+                    ?? dspSlotAPresetId
+            }
+        }
+        if let room = session.roomAcousticState, !room.profiles.isEmpty {
+            if roomSlotAProfileId.isEmpty || !room.profiles.contains(where: { $0.id == roomSlotAProfileId }) {
+                roomSlotAProfileId = room.activeProfile?.id ?? room.profiles.first?.id ?? ""
+            }
+            if roomSlotBProfileId.isEmpty || !room.profiles.contains(where: { $0.id == roomSlotBProfileId }) || roomSlotBProfileId == roomSlotAProfileId {
+                roomSlotBProfileId = room.profiles.first(where: { $0.id != roomSlotAProfileId })?.id ?? roomSlotAProfileId
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var dspABCompareCard: some View {
+        if let dsp = session.dspSettings, !dsp.presets.isEmpty {
+            let selectable = dsp.presets.filter { session.canSelectDSPPreset($0) }
+            let canCompare = canSelectDSP && !dsp.isBlockedNetworkDevice && (dsp.usbDacAvailable || isNetworkDspOutput) && selectable.count >= 2
+            let passthroughPreset = selectable.first(where: { $0.mode.lowercased() == "passthrough" })
+            let effectiveAId = isBlindCompareActive && blindSwapAB ? dspSlotBPresetId : dspSlotAPresetId
+            let effectiveBId = isBlindCompareActive && blindSwapAB ? dspSlotAPresetId : dspSlotBPresetId
+            let presetA = selectable.first(where: { $0.id == effectiveAId })
+            let presetB = selectable.first(where: { $0.id == effectiveBId })
+            let currentId = dsp.configuredPresetId.isEmpty ? dsp.activePresetId : dsp.configuredPresetId
+            let isAActive = (presetA?.id == currentId)
+            let isBActive = (presetB?.id == currentId) && !isAActive
+            let isBypassActive = (passthroughPreset?.id == currentId) || dsp.mode.lowercased() == "passthrough"
+
+            VStack(alignment: .leading, spacing: 10) {
+                Button {
+                    HapticsManager.selection()
+                    withAnimation(.snappy(duration: 0.22)) {
+                        showDspABCompare.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.left.arrow.right")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(OLEDTheme.violetDSP)
+                        Text(AMRLocalization.string("dsp.ab.header", en: "INSTANT A / B COMPARE", ru: "МГНОВЕННОЕ СРАВНЕНИЕ A / B"))
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(OLEDTheme.violetDSP)
+                        if isBlindCompareActive {
+                            specPill(
+                                AMRLocalization.string("dsp.ab.blind_on", en: "Blind ON", ru: "Слепой ВКЛ"),
+                                fg: OLEDTheme.amberWarn,
+                                bg: OLEDTheme.amberWarn.opacity(0.14),
+                                mono: true
+                            )
+                        }
+                        Spacer()
+                        Image(systemName: showDspABCompare ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(OLEDTheme.tertiaryText)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if showDspABCompare {
+                HStack(spacing: 8) {
+                    Spacer()
+                    Button {
+                        HapticsManager.selection()
+                        if isBlindCompareActive {
+                            isBlindCompareActive = false
+                            blindRevealedSlot = nil
+                        } else {
+                            blindSwapAB = Bool.random()
+                            blindRevealedSlot = nil
+                            isBlindCompareActive = true
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: isBlindCompareActive ? "eye.slash.fill" : "eye")
+                                .font(.system(size: 10, weight: .bold))
+                            Text(
+                                isBlindCompareActive
+                                    ? AMRLocalization.string("dsp.ab.blind_on", en: "Blind ON", ru: "Слепой ВКЛ")
+                                    : AMRLocalization.string("dsp.ab.blind", en: "Blind Test", ru: "Слепой тест")
+                            )
+                            .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundStyle(isBlindCompareActive ? OLEDTheme.amberWarn : OLEDTheme.secondaryText)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            (isBlindCompareActive ? OLEDTheme.amberWarn : Color.white).opacity(0.12),
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canCompare)
+                }
+
+                HStack(spacing: 8) {
+                    abCompareButton(
+                        badge: isBlindCompareActive ? "? A" : "A",
+                        subtitle: isBlindCompareActive ? AMRLocalization.string("dsp.ab.hidden", en: "Hidden", ru: "Скрыто") : (presetA?.name ?? "—"),
+                        isActive: isAActive,
+                        tint: OLEDTheme.cyanICE
+                    ) {
+                        if let presetA {
+                            HapticsManager.transportAction()
+                            Task { await session.selectDSPPreset(presetA) }
+                        }
+                    }
+                    .disabled(!canCompare || presetA == nil)
+
+                    abCompareButton(
+                        badge: isBlindCompareActive ? "? B" : "B",
+                        subtitle: isBlindCompareActive ? AMRLocalization.string("dsp.ab.hidden", en: "Hidden", ru: "Скрыто") : (presetB?.name ?? "—"),
+                        isActive: isBActive,
+                        tint: OLEDTheme.violetDSP
+                    ) {
+                        if let presetB {
+                            HapticsManager.transportAction()
+                            Task { await session.selectDSPPreset(presetB) }
+                        }
+                    }
+                    .disabled(!canCompare || presetB == nil)
+
+                    abCompareButton(
+                        badge: "0 dB",
+                        subtitle: AMRLocalization.string("dsp.ab.bypass", en: "Bypass", ru: "Байпас"),
+                        isActive: isBypassActive,
+                        tint: OLEDTheme.emerald
+                    ) {
+                        if let passthroughPreset {
+                            HapticsManager.transportAction()
+                            Task { await session.selectDSPPreset(passthroughPreset) }
+                        }
+                    }
+                    .disabled(!canCompare || passthroughPreset == nil)
+                }
+
+                if isBlindCompareActive {
+                    HStack(spacing: 8) {
+                        if let revealed = blindRevealedSlot {
+                            Text(verbatim: revealed)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(OLEDTheme.emerald)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Text(AMRLocalization.string("dsp.ab.blind_hint", en: "Listen to ? A and ? B, then tap Reveal to see which preset you chose.", ru: "Послушайте ? A и ? B, затем нажмите «Раскрыть», чтобы узнать выбранный пресет."))
+                                .font(.caption2)
+                                .foregroundStyle(OLEDTheme.tertiaryText)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 6)
+                        Button {
+                            HapticsManager.selection()
+                            let labelA = presetA?.name ?? "—"
+                            let labelB = presetB?.name ?? "—"
+                            let activeTag = isAActive ? "A" : (isBActive ? "B" : "Bypass")
+                            blindRevealedSlot = "A = \(labelA) • B = \(labelB) (\(activeTag))"
+                        } label: {
+                            Text(AMRLocalization.string("dsp.ab.reveal", en: "Reveal", ru: "Раскрыть"))
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(Color.black)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(OLEDTheme.amberWarn, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } else if canCompare {
+                    let slotANodes: [AMRStableMenuNode] = selectable.map { preset in
+                        .item(id: preset.id, title: preset.name, isSelected: preset.id == dspSlotAPresetId)
+                    }
+                    let slotBNodes: [AMRStableMenuNode] = selectable.map { preset in
+                        .item(id: preset.id, title: preset.name, isSelected: preset.id == dspSlotBPresetId)
+                    }
+                    HStack(spacing: 8) {
+                        AMRStableNativeMenuButton(
+                            nodes: slotANodes,
+                            onSelect: { chosenId in
+                                dspSlotAPresetId = chosenId
+                            }
+                        ) {
+                            HStack(spacing: 4) {
+                                Text("A:")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(OLEDTheme.cyanICE)
+                                Text(presetA?.name ?? "—")
+                                    .font(.caption2)
+                                    .foregroundStyle(OLEDTheme.secondaryText)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundStyle(OLEDTheme.tertiaryText)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .frame(maxWidth: .infinity)
+                            .background(OLEDTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8))
+                        }
+
+                        AMRStableNativeMenuButton(
+                            nodes: slotBNodes,
+                            onSelect: { chosenId in
+                                dspSlotBPresetId = chosenId
+                            }
+                        ) {
+                            HStack(spacing: 4) {
+                                Text("B:")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(OLEDTheme.violetDSP)
+                                Text(presetB?.name ?? "—")
+                                    .font(.caption2)
+                                    .foregroundStyle(OLEDTheme.secondaryText)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundStyle(OLEDTheme.tertiaryText)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .frame(maxWidth: .infinity)
+                            .background(OLEDTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
+                }
+            }
+            .padding(14)
+            .background(OLEDTheme.surfaceCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(showDspABCompare ? OLEDTheme.violetDSP.opacity(0.28) : OLEDTheme.hairlineBorder, lineWidth: 1)
+            )
+            .opacity(canCompare ? 1.0 : 0.55)
+        }
+    }
+
+    private func abCompareButton(
+        badge: String,
+        subtitle: String,
+        isActive: Bool,
+        tint: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                Text(verbatim: badge)
+                    .font(.system(size: 13, weight: .heavy, design: .monospaced))
+                    .foregroundStyle(isActive ? Color.black : tint)
+                Text(verbatim: subtitle)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(isActive ? Color.black.opacity(0.82) : OLEDTheme.secondaryText)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 9)
+            .padding(.horizontal, 6)
+            .background(
+                isActive ? tint : tint.opacity(0.12),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(tint.opacity(isActive ? 0.9 : 0.32), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var dspPresetAndMasteringCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(AMRLocalization.string("signal.dsp_card.header", en: "64-BIT DSP, MASTERING & DRC", ru: "64-БИТ DSP, МАСТЕРИНГ И DRC"))
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundStyle(OLEDTheme.secondaryText)
+
+            if let dsp = session.dspSettings, !dsp.presets.isEmpty {
+                let canUsePresetPicker = canSelectDSP && !dsp.isBlockedNetworkDevice && (dsp.usbDacAvailable || isNetworkDspOutput)
+                let isUnsavedOrCustomActive = dsp.activePresetId == "unsaved_custom"
+                    || !dsp.presets.contains { $0.id == dsp.activePresetId || $0.name == dsp.activePresetName }
+                let selectorDisplayText = isUnsavedOrCustomActive ? "✏️ \(dsp.activePresetName)" : dsp.activePresetName
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(AMRLocalization.string("signal.dsp_preset", en: "DSP Preset", ru: "Пресет DSP"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(OLEDTheme.secondaryText)
+
+                    let presetNodes: [AMRStableMenuNode] = dsp.presets.map { preset in
+                        let eligible = session.canSelectDSPPreset(preset)
+                        let labelTitle = preset.isBuiltIn ? preset.name : "★ \(preset.name)"
+                        let selected = preset.id == dsp.activePresetId || preset.name == dsp.activePresetName
+                        return .item(
+                            id: preset.id,
+                            title: labelTitle,
+                            isSelected: selected,
+                            isDisabled: !eligible
+                        )
+                    }
+                    AMRStableNativeMenuButton(
+                        nodes: presetNodes,
+                        isDisabled: !canUsePresetPicker,
+                        onSelect: { chosenId in
+                            if let preset = dsp.presets.first(where: { $0.id == chosenId }) {
+                                Task { await session.selectDSPPreset(preset) }
+                            }
+                        }
+                    ) {
+                        selectorLabel(text: selectorDisplayText)
+                    }
+                    .opacity(canUsePresetPicker ? 1.0 : 0.55)
+
+                    if dsp.isBlockedNetworkDevice {
+                        Text(
+                            AMRLocalization.string(
+                                "dsp.blocked_network_device",
+                                en: "This network streamer operates in native PCM/DLNA mode — 64-bit DSD & HQ NOS modulation is unavailable.",
+                                ru: "Этот сетевой стример работает в режиме PCM/DLNA — 64-битная модуляция DSD и HQ NOS недоступна."
+                            )
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(OLEDTheme.amberWarn)
+                        .fixedSize(horizontal: false, vertical: true)
+                    } else if !dsp.usbDacAvailable && !isNetworkDspOutput {
+                        if !dsp.unselectedUsbDacName.isEmpty {
+                            Text(
+                                AMRLocalization.format(
+                                    "dsp.unselected_usb_dac",
+                                    en: "External DAC “%@” is connected, but not selected as Default Output — select it below to unlock DSD & HQ NOS.",
+                                    ru: "Внешний ЦАП «%@» подключён, но не выбран устройством вывода — выберите его ниже для разблокировки DSD и HQ NOS.",
+                                    dsp.unselectedUsbDacName
+                                )
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(OLEDTheme.amberWarn)
+                            .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Text(
+                                AMRLocalization.string(
+                                    "dsp.no_external_dac",
+                                    en: "No external USB DAC or Native-DSD UPnP/SDM-Link endpoint selected.",
+                                    ru: "Не выбран внешний USB ЦАП или сетевой эндпоинт с поддержкой Native DSD / SDM-Link."
+                                )
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(OLEDTheme.tertiaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                    } else if !dsp.activePresetSubtitle.isEmpty {
+                        Text(dsp.activePresetSubtitle)
+                            .font(.caption2)
+                            .foregroundStyle(OLEDTheme.tertiaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            if session.masteringRestoration != nil || session.lateNightDRC != nil {
+                let activeTags: [String] = {
+                    var tags: [String] = []
+                    if session.masteringRestoration?.declipEnabled == true { tags.append("DE-CLIP") }
+                    if session.masteringRestoration?.deesserEnabled == true { tags.append("DE-ESS") }
+                    if session.lateNightDRC?.enabled == true { tags.append("DRC") }
+                    return tags
+                }()
+
+                Divider().background(OLEDTheme.hairlineBorder)
+
+                Button {
+                    HapticsManager.selection()
+                    withAnimation(.snappy(duration: 0.22)) {
+                        showMasteringAndDRC.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(AMRLocalization.string("signal.mastering_drc_group", en: "Mastering & Late Night DRC", ru: "Мастеринг и Ночной режим (DRC)"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(OLEDTheme.primaryText)
+                        Spacer(minLength: 6)
+                        if activeTags.isEmpty {
+                            specPill(
+                                AMRLocalization.string("signal.badge_bit_perfect", en: "100% Bit-Perfect", ru: "100% Bit-Perfect"),
+                                fg: OLEDTheme.emerald,
+                                bg: OLEDTheme.emerald.opacity(0.12),
+                                mono: true
+                            )
+                        } else {
+                            specPill(
+                                activeTags.joined(separator: " · "),
+                                fg: OLEDTheme.amberWarn,
+                                bg: OLEDTheme.amberWarn.opacity(0.15),
+                                mono: true
+                            )
+                        }
+                        Image(systemName: showMasteringAndDRC ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(OLEDTheme.tertiaryText)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if showMasteringAndDRC {
+                    if let mastering = session.masteringRestoration {
+                        let bitPerfectBadge = AMRLocalization.string("signal.badge_bit_perfect", en: "100% Bit-Perfect", ru: "100% Bit-Perfect")
+                        masteringPickerRow(
+                            title: AMRLocalization.string("signal.declipper", en: "⚡️ De-Clipper Restoration", ru: "⚡️ Реставратор клиппинга (De-Clipper)"),
+                            badge: mastering.declipEnabled ? mastering.declipMode.uppercased() : bitPerfectBadge,
+                            badgeActive: mastering.declipEnabled,
+                            currentId: mastering.declipMode,
+                            options: mastering.declipModes,
+                            isEnabled: canSelectDSP
+                        ) { chosenId in
+                            Task { await session.setMasteringDeclipMode(chosenId) }
+                        }
+
+                        masteringPickerRow(
+                            title: AMRLocalization.string("signal.deesser", en: "💎 Weiss De-Esser", ru: "💎 Де-эссер (Weiss De-Esser)"),
+                            badge: mastering.deesserEnabled ? mastering.deesserMode.uppercased() : bitPerfectBadge,
+                            badgeActive: mastering.deesserEnabled,
+                            currentId: mastering.deesserMode,
+                            options: mastering.deesserModes,
+                            isEnabled: canSelectDSP
+                        ) { chosenId in
+                            Task { await session.setMasteringDeesserMode(chosenId) }
+                        }
+                    }
+
+                    if let drc = session.lateNightDRC {
+                        let bitPerfectBadge = AMRLocalization.string("signal.badge_bit_perfect", en: "100% Bit-Perfect", ru: "100% Bit-Perfect")
+                        masteringPickerRow(
+                            title: AMRLocalization.string("signal.drc", en: "🌙 Late Night Mode (DRC)", ru: "🌙 Ночной режим (DRC)"),
+                            badge: drc.enabled ? drc.mode.uppercased() : bitPerfectBadge,
+                            badgeActive: drc.enabled,
+                            currentId: drc.mode,
+                            options: drc.modes,
+                            isEnabled: canControlLateNight
+                        ) { chosenId in
+                            Task { await session.setLateNightDRCMode(chosenId) }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(OLEDTheme.surfaceCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(OLEDTheme.hairlineBorder, lineWidth: 1)
+        )
     }
 
     // MARK: - Left Column: Audio Pipeline Nodes
@@ -428,8 +1014,8 @@ public struct SignalPathSheetView: View {
             if isAtmos {
                 return AMRLocalization.string(
                     "signal.desc.atmos",
-                    en: "Apple Music is streaming lossy E-AC-3 Dolby Atmos downmixed to 48 kHz stereo. Enable Stereo Master Enforcement for lossless ALAC.",
-                    ru: "Apple Music отдаёт сжатый E-AC-3 Dolby Atmos с даунмиксом в 48 кГц стерео. Включите режим Stereo Master для чистого Lossless ALAC."
+                    en: "Apple Music is streaming lossy E-AC-3 Dolby Atmos downmixed to 48 kHz stereo. Disable Dolby Atmos in AMR / Apple Music on Mac for lossless ALAC.",
+                    ru: "Apple Music отдаёт сжатый E-AC-3 Dolby Atmos с даунмиксом в 48 кГц стерео. Отключите Dolby Atmos в AMR / Apple Music на Mac для чистого Lossless ALAC."
                 )
             }
             if isSpectralFake {
@@ -812,142 +1398,41 @@ public struct SignalPathSheetView: View {
                 Divider().background(OLEDTheme.hairlineBorder).padding(.vertical, 4)
             }
 
-            if let dsp = session.dspSettings, !dsp.presets.isEmpty {
-                let canUsePresetPicker = canSelectDSP && !dsp.isBlockedNetworkDevice && (dsp.usbDacAvailable || isNetworkDspOutput)
-                let isUnsavedOrCustomActive = dsp.activePresetId == "unsaved_custom"
-                    || !dsp.presets.contains { $0.id == dsp.activePresetId || $0.name == dsp.activePresetName }
-                let selectorDisplayText = isUnsavedOrCustomActive ? "✏️ \(dsp.activePresetName)" : dsp.activePresetName
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(AMRLocalization.string("signal.dsp_preset", en: "DSP Preset", ru: "Пресет DSP"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(OLEDTheme.secondaryText)
-
-                    Menu {
-                        ForEach(dsp.presets) { preset in
-                            let eligible = session.canSelectDSPPreset(preset)
-                            let labelTitle = preset.isBuiltIn ? preset.name : "★ \(preset.name)"
-                            Button {
-                                HapticsManager.selection()
-                                Task { await session.selectDSPPreset(preset) }
-                            } label: {
-                                if preset.id == dsp.activePresetId || preset.name == dsp.activePresetName {
-                                    Label(labelTitle, systemImage: "checkmark")
-                                } else {
-                                    Text(verbatim: labelTitle)
-                                }
-                            }
-                            .disabled(!eligible)
-                        }
-                    } label: {
-                        selectorLabel(text: selectorDisplayText)
-                    }
-                    .disabled(!canUsePresetPicker)
-                    .opacity(canUsePresetPicker ? 1.0 : 0.55)
-
-                    if dsp.isBlockedNetworkDevice {
-                        Text(
-                            AMRLocalization.string(
-                                "dsp.blocked_network_device",
-                                en: "This network streamer operates in native PCM/DLNA mode — 64-bit DSD & HQ NOS modulation is unavailable.",
-                                ru: "Этот сетевой стример работает в режиме PCM/DLNA — 64-битная модуляция DSD и HQ NOS недоступна."
-                            )
+            Button {
+                HapticsManager.selection()
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    selectedTab = .dsp
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(OLEDTheme.violetDSP)
+                    Text(
+                        AMRLocalization.format(
+                            "signal.open_dsp_tab",
+                            en: "DSP, A/B & Room Auto-PEQ (%@)",
+                            ru: "DSP, A/B и Room Auto-PEQ (%@)",
+                            session.dspSettings?.activePresetName ?? "Bit-Perfect"
                         )
-                        .font(.caption2)
-                        .foregroundStyle(OLEDTheme.amberWarn)
-                        .fixedSize(horizontal: false, vertical: true)
-                    } else if !dsp.usbDacAvailable && !isNetworkDspOutput {
-                        if !dsp.unselectedUsbDacName.isEmpty {
-                            Text(
-                                AMRLocalization.format(
-                                    "dsp.unselected_usb_dac",
-                                    en: "External DAC “%@” is connected, but not selected as Default Output — select it below to unlock DSD & HQ NOS.",
-                                    ru: "Внешний ЦАП «%@» подключён, но не выбран устройством вывода — выберите его ниже для разблокировки DSD и HQ NOS.",
-                                    dsp.unselectedUsbDacName
-                                )
-                            )
-                            .font(.caption2)
-                            .foregroundStyle(OLEDTheme.amberWarn)
-                            .fixedSize(horizontal: false, vertical: true)
-                        } else {
-                            Text(
-                                AMRLocalization.string(
-                                    "dsp.no_external_dac",
-                                    en: "No external USB DAC or Native-DSD UPnP/SDM-Link endpoint selected.",
-                                    ru: "Не выбран внешний USB ЦАП или сетевой эндпоинт с поддержкой Native DSD / SDM-Link."
-                                )
-                            )
-                            .font(.caption2)
-                            .foregroundStyle(OLEDTheme.tertiaryText)
-                            .fixedSize(horizontal: false, vertical: true)
-                        }
-                    } else if !dsp.activePresetSubtitle.isEmpty {
-                        Text(dsp.activePresetSubtitle)
-                            .font(.caption2)
-                            .foregroundStyle(OLEDTheme.tertiaryText)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    )
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(OLEDTheme.primaryText)
+                    .lineLimit(1)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(OLEDTheme.tertiaryText)
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(OLEDTheme.violetDSP.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .stroke(OLEDTheme.violetDSP.opacity(0.28), lineWidth: 1)
+                )
             }
-
-            if canSelectDAC {
-                Toggle(isOn: Binding(
-                    get: { session.playerStatus.isStereoMasterEnforced ?? false },
-                    set: { enabled in
-                        HapticsManager.selection()
-                        Task { await session.setStereoMasterEnforcement(enabled) }
-                    }
-                )) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(AMRLocalization.string("signal.stereo_master.title", en: "Stereo Master Enforcement", ru: "Принудительный Stereo Master"))
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(OLEDTheme.primaryText)
-                        Text(AMRLocalization.string("signal.stereo_master.sub", en: "Avoid 48 kHz Dolby Atmos downmix on stereo DACs", ru: "Избегать даунмикса Dolby Atmos 48 кГц на стерео-ЦАП"))
-                            .font(.caption2)
-                            .foregroundStyle(OLEDTheme.tertiaryText)
-                    }
-                }
-                .tint(OLEDTheme.emerald)
-                .padding(.vertical, 2)
-            }
-
-            if let mastering = session.masteringRestoration {
-                let bitPerfectBadge = AMRLocalization.string("signal.badge_bit_perfect", en: "100% Bit-Perfect", ru: "100% Bit-Perfect")
-                masteringPickerRow(
-                    title: AMRLocalization.string("signal.declipper", en: "⚡️ De-Clipper Restoration", ru: "⚡️ Реставратор клиппинга (De-Clipper)"),
-                    badge: mastering.declipEnabled ? mastering.declipMode.uppercased() : bitPerfectBadge,
-                    badgeActive: mastering.declipEnabled,
-                    currentId: mastering.declipMode,
-                    options: mastering.declipModes,
-                    isEnabled: canSelectDSP
-                ) { chosenId in
-                    Task { await session.setMasteringDeclipMode(chosenId) }
-                }
-
-                masteringPickerRow(
-                    title: AMRLocalization.string("signal.deesser", en: "💎 Weiss De-Esser", ru: "💎 Де-эссер (Weiss De-Esser)"),
-                    badge: mastering.deesserEnabled ? mastering.deesserMode.uppercased() : bitPerfectBadge,
-                    badgeActive: mastering.deesserEnabled,
-                    currentId: mastering.deesserMode,
-                    options: mastering.deesserModes,
-                    isEnabled: canSelectDSP
-                ) { chosenId in
-                    Task { await session.setMasteringDeesserMode(chosenId) }
-                }
-            }
-
-            if let drc = session.lateNightDRC {
-                let bitPerfectBadge = AMRLocalization.string("signal.badge_bit_perfect", en: "100% Bit-Perfect", ru: "100% Bit-Perfect")
-                masteringPickerRow(
-                    title: AMRLocalization.string("signal.drc", en: "🌙 Late Night Mode (DRC)", ru: "🌙 Ночной режим (DRC)"),
-                    badge: drc.enabled ? drc.mode.uppercased() : bitPerfectBadge,
-                    badgeActive: drc.enabled,
-                    currentId: drc.mode,
-                    options: drc.modes,
-                    isEnabled: canControlLateNight
-                ) { chosenId in
-                    Task { await session.setLateNightDRCMode(chosenId) }
-                }
-            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -977,6 +1462,12 @@ public struct SignalPathSheetView: View {
             && (session.dspSettings?.isRunning ?? true)
             && !isBlockedNet
 
+        let isBuiltInMacAudio: Bool = !isDLNA
+            && !isSdmLink
+            && overrideName.isEmpty
+            && (session.audioDevices?.currentDevice?.transportType?.lowercased() == "builtin"
+                || session.dspSettings?.activeOutputTransport.lowercased() == "builtin")
+
         let nodeBadge: String = {
             if isSdmLink {
                 return "SDM-LINK \(sdmModeLabel)"
@@ -988,6 +1479,9 @@ public struct SignalPathSheetView: View {
                 return isBluOS
                     ? AMRLocalization.string("signal.node.net_streamer", en: "NETWORK STREAMER", ru: "СЕТЕВОЙ СТРИМЕР")
                     : AMRLocalization.string("signal.node.net_dac", en: "NETWORK DAC", ru: "СЕТЕВОЙ ЦАП")
+            }
+            if isBuiltInMacAudio {
+                return AMRLocalization.string("signal.node.builtin_mac", en: "BUILT-IN MAC AUDIO", ru: "ВСТРОЕННЫЙ АУДИОВЫХОД")
             }
             return AMRLocalization.string("signal.node.dac", en: "OUTPUT DAC", ru: "ВЫХОДНОЙ ЦАП")
         }()
@@ -1062,7 +1556,7 @@ public struct SignalPathSheetView: View {
                 let container = (session.playerStatus.upnpDsdContainer ?? session.dspSettings?.upnpDsdContainer ?? "dff").lowercased()
                 if dspMode == "sdm_dop" {
                     let rawHz = session.dspSettings?.outputSampleRate ?? session.playerStatus.dspOutputSampleRate ?? 0
-                    let effHz = rawHz >= 2_822_400 ? rawHz : (dsdRate * 44_100)
+                    let effHz = rawHz >= 2_822_400 ? rawHz : (dsdRate * dsdGridBaseHz)
                     return AMRLocalization.format(
                         "signal.upnp.dac_native_dsd",
                         en: "UPnP Native DSD (.%@ • 1-bit / %.2f MHz) • AMR NAA / MPD",
@@ -1112,30 +1606,25 @@ public struct SignalPathSheetView: View {
 
             if let devices = session.audioDevices?.devices, !devices.isEmpty, canSelectDAC {
                 let activeUid = session.audioDevices?.currentDevice?.uid
-                Menu {
-                    ForEach(devices) { dev in
-                        Button {
-                            HapticsManager.selection()
+                let deviceNodes: [AMRStableMenuNode] = devices.map { dev in
+                    let isSelected = (activeUid != nil) ? (activeUid == dev.uid) : dev.isDefault
+                    let subtitle = dev.localizedCapabilitySubtitle
+                    return .item(
+                        id: dev.uid,
+                        title: dev.localizedPickerDisplayTitle,
+                        subtitle: subtitle.isEmpty ? nil : subtitle,
+                        isSelected: isSelected
+                    )
+                }
+                AMRStableNativeMenuButton(
+                    nodes: deviceNodes,
+                    accessibilityLabel: AMRLocalization.string("signal.switch_dac", en: "Switch Output Device", ru: "Сменить устройство вывода"),
+                    onSelect: { chosenUid in
+                        if let dev = devices.first(where: { $0.uid == chosenUid }) {
                             Task { await session.selectAudioDevice(dev) }
-                        } label: {
-                            let isSelected = (activeUid != nil) ? (activeUid == dev.uid) : dev.isDefault
-                            let subtitle = dev.localizedCapabilitySubtitle
-                            if isSelected {
-                                if !subtitle.isEmpty {
-                                    Text(verbatim: "✓ \(dev.localizedPickerDisplayTitle)")
-                                    Text(verbatim: subtitle)
-                                } else {
-                                    Label(dev.localizedPickerDisplayTitle, systemImage: "checkmark")
-                                }
-                            } else if !subtitle.isEmpty {
-                                Text(verbatim: dev.localizedPickerDisplayTitle)
-                                Text(verbatim: subtitle)
-                            } else {
-                                Text(verbatim: dev.localizedPickerDisplayTitle)
-                            }
                         }
                     }
-                } label: {
+                ) {
                     HStack {
                         Image(systemName: "hifispeaker.2")
                             .font(.caption)
@@ -1373,19 +1862,15 @@ public struct SignalPathSheetView: View {
         }
     }
 
-    // MARK: - Right Column: Room Auto-PEQ, Spectral FFT & EBU R128
-
-    private var rightTelemetryColumn: some View {
-        VStack(spacing: 14) {
-            roomAutoPEQCard
-            SignalPathSpectralVerifierSection(session: session)
-            SignalPathMasteringDynamicsSection(session: session)
-        }
-    }
+    // MARK: - Room Auto-PEQ 64-Bit Card (with Instant A/B Compare)
 
     @ViewBuilder
     private var roomAutoPEQCard: some View {
         let room = session.roomAcousticState ?? RoomAcousticState()
+        let roomProfA = room.profiles.first(where: { $0.id == roomSlotAProfileId }) ?? room.profiles.first
+        let roomProfB = room.profiles.first(where: { $0.id == roomSlotBProfileId }) ?? (room.profiles.count > 1 ? room.profiles[1] : nil)
+        let canToggleRoom = canSelectDSP || canMeasureRoom
+
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(AMRLocalization.string("signal.room_peq.header", en: "ROOM FR • AUTO-PEQ 64-BIT", ru: "АЧХ КОМНАТЫ • AUTO-PEQ 64-BIT"))
@@ -1435,47 +1920,133 @@ public struct SignalPathSheetView: View {
                 .opacity((canSelectDSP || canMeasureRoom) ? 1.0 : 0.55)
 
                 if !room.profiles.isEmpty {
-                    Menu {
-                        ForEach(room.profiles) { prof in
-                            Button {
-                                HapticsManager.selection()
-                                Task { await session.selectRoomProfile(id: prof.id) }
-                            } label: {
-                                if prof.id == room.activeProfileId {
-                                    Label(prof.name, systemImage: "checkmark")
-                                } else {
-                                    Text(prof.name)
-                                }
-                            }
+                    let profileNodes: [AMRStableMenuNode] = room.profiles.map { prof in
+                        .item(id: prof.id, title: prof.name, isSelected: prof.id == room.activeProfileId)
+                    }
+                    AMRStableNativeMenuButton(
+                        nodes: profileNodes,
+                        isDisabled: !(canSelectDSP || canMeasureRoom),
+                        onSelect: { chosenId in
+                            Task { await session.selectRoomProfile(id: chosenId) }
                         }
-                    } label: {
+                    ) {
                         selectorLabel(
                             text: room.activeProfile?.name
                                 ?? AMRLocalization.string("room.default_profile_name", en: "Room Profile", ru: "Профиль комнаты")
                         )
                     }
-                    .disabled(!(canSelectDSP || canMeasureRoom))
 
                     if canMeasureRoom, let activeProf = room.activeProfile {
-                        Menu {
-                            Button {
-                                renameProfileDraft = activeProf.name
-                                showRenameProfileAlert = true
-                            } label: {
-                                Label(AMRLocalization.string("common.rename", en: "Rename Profile", ru: "Переименовать"), systemImage: "pencil")
+                        let actionNodes: [AMRStableMenuNode] = [
+                            .item(
+                                id: "rename",
+                                title: AMRLocalization.string("common.rename", en: "Rename Profile", ru: "Переименовать"),
+                                systemImage: "pencil"
+                            ),
+                            .item(
+                                id: "delete",
+                                title: AMRLocalization.string("room.delete_profile", en: "Delete Profile", ru: "Удалить профиль"),
+                                systemImage: "trash",
+                                isDestructive: true
+                            )
+                        ]
+                        AMRStableNativeMenuButton(
+                            nodes: actionNodes,
+                            onSelect: { actionId in
+                                if actionId == "rename" {
+                                    renameProfileDraft = activeProf.name
+                                    showRenameProfileAlert = true
+                                } else if actionId == "delete" {
+                                    showDeleteProfileConfirm = true
+                                }
                             }
-                            Button(role: .destructive) {
-                                showDeleteProfileConfirm = true
-                            } label: {
-                                Label(AMRLocalization.string("room.delete_profile", en: "Delete Profile", ru: "Удалить профиль"), systemImage: "trash")
-                            }
-                        } label: {
+                        ) {
                             Image(systemName: "ellipsis.circle")
                                 .font(.system(size: 16, weight: .semibold))
                                 .foregroundStyle(OLEDTheme.secondaryText)
                                 .frame(width: 32, height: 32)
                                 .background(OLEDTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8))
                         }
+                    }
+                }
+            }
+
+            if !room.profiles.isEmpty {
+                Button {
+                    HapticsManager.selection()
+                    withAnimation(.snappy(duration: 0.22)) {
+                        showRoomABCompare.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.left.arrow.right")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(OLEDTheme.emerald)
+                        Text(AMRLocalization.string("room.ab.toggle", en: "Compare PEQ A / B / Flat", ru: "Сравнить PEQ A / B / Байпас"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(OLEDTheme.secondaryText)
+                        Spacer()
+                        Image(systemName: showRoomABCompare ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(OLEDTheme.tertiaryText)
+                    }
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if showRoomABCompare {
+                    HStack(spacing: 6) {
+                        abCompareButton(
+                            badge: "PEQ A",
+                            subtitle: roomProfA?.name ?? "—",
+                            isActive: room.enabled && room.activeProfile?.id == roomProfA?.id,
+                            tint: OLEDTheme.emerald
+                        ) {
+                            if let prof = roomProfA {
+                                HapticsManager.transportAction()
+                                Task {
+                                    if room.activeProfile?.id != prof.id {
+                                        await session.selectRoomProfile(id: prof.id)
+                                    }
+                                    if !room.enabled {
+                                        await session.toggleRoomCorrection(true)
+                                    }
+                                }
+                            }
+                        }
+                        .disabled(!canToggleRoom || roomProfA == nil)
+
+                        if let roomProfB, roomProfB.id != roomProfA?.id {
+                            abCompareButton(
+                                badge: "PEQ B",
+                                subtitle: roomProfB.name,
+                                isActive: room.enabled && room.activeProfile?.id == roomProfB.id,
+                                tint: OLEDTheme.cyanICE
+                            ) {
+                                HapticsManager.transportAction()
+                                Task {
+                                    if room.activeProfile?.id != roomProfB.id {
+                                        await session.selectRoomProfile(id: roomProfB.id)
+                                    }
+                                    if !room.enabled {
+                                        await session.toggleRoomCorrection(true)
+                                    }
+                                }
+                            }
+                            .disabled(!canToggleRoom)
+                        }
+
+                        abCompareButton(
+                            badge: "FLAT",
+                            subtitle: AMRLocalization.string("dsp.ab.bypass", en: "Bypass", ru: "Байпас"),
+                            isActive: !room.enabled,
+                            tint: OLEDTheme.amberWarn
+                        ) {
+                            HapticsManager.transportAction()
+                            Task { await session.toggleRoomCorrection(false) }
+                        }
+                        .disabled(!canToggleRoom)
                     }
                 }
             }
@@ -1694,24 +2265,17 @@ public struct SignalPathSheetView: View {
             }
 
             if !options.isEmpty {
-                Menu {
-                    ForEach(options) { opt in
-                        Button {
-                            HapticsManager.selection()
-                            onSelect(opt.id)
-                        } label: {
-                            if opt.id == currentId {
-                                Label(opt.title, systemImage: "checkmark")
-                            } else {
-                                Text(opt.title)
-                            }
-                        }
-                    }
-                } label: {
+                let optionNodes: [AMRStableMenuNode] = options.map { opt in
+                    .item(id: opt.id, title: opt.title, isSelected: opt.id == currentId)
+                }
+                AMRStableNativeMenuButton(
+                    nodes: optionNodes,
+                    isDisabled: !isEnabled,
+                    onSelect: onSelect
+                ) {
                     let selectedTitle = options.first(where: { $0.id == currentId })?.title ?? currentId
                     selectorLabel(text: selectedTitle)
                 }
-                .disabled(!isEnabled)
                 .opacity(isEnabled ? 1.0 : 0.55)
             }
         }

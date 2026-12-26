@@ -771,6 +771,14 @@ public struct CloudSyncStatus: Codable, Sendable, Equatable {
     public var status: String
     public var lastSyncAt: TimeInterval?
     public var message: String?
+    public var provider: String?
+    public var customFolderPath: String?
+    public var syncDirectory: String?
+    public var syncFile: String?
+    public var customPresetsCount: Int?
+    public var loudnessTracksCount: Int?
+    public var dynamicsTracksCount: Int?
+    public var roomProfilesCount: Int?
 
     enum CodingKeys: String, CodingKey {
         case enabled
@@ -780,13 +788,43 @@ public struct CloudSyncStatus: Codable, Sendable, Equatable {
         case isSyncing = "is_syncing"
         case iCloudSignedIn = "icloud_signed_in"
         case message
+        case lastError = "last_error"
+        case provider
+        case customFolderPath = "custom_folder_path"
+        case syncDirectory = "sync_directory"
+        case syncFile = "sync_file"
+        case customPresetsCount = "custom_presets_count"
+        case loudnessTracksCount = "loudness_tracks_count"
+        case dynamicsTracksCount = "dynamics_tracks_count"
+        case roomProfilesCount = "room_profiles_count"
     }
 
-    public init(enabled: Bool = false, status: String = "disabled", lastSyncAt: TimeInterval? = nil, message: String? = nil) {
+    public init(
+        enabled: Bool = false,
+        status: String = "disabled",
+        lastSyncAt: TimeInterval? = nil,
+        message: String? = nil,
+        provider: String? = nil,
+        customFolderPath: String? = nil,
+        syncDirectory: String? = nil,
+        syncFile: String? = nil,
+        customPresetsCount: Int? = nil,
+        loudnessTracksCount: Int? = nil,
+        dynamicsTracksCount: Int? = nil,
+        roomProfilesCount: Int? = nil
+    ) {
         self.enabled = enabled
         self.status = status
         self.lastSyncAt = lastSyncAt
         self.message = message
+        self.provider = provider
+        self.customFolderPath = customFolderPath
+        self.syncDirectory = syncDirectory
+        self.syncFile = syncFile
+        self.customPresetsCount = customPresetsCount
+        self.loudnessTracksCount = loudnessTracksCount
+        self.dynamicsTracksCount = dynamicsTracksCount
+        self.roomProfilesCount = roomProfilesCount
     }
 
     public init(from decoder: Decoder) throws {
@@ -795,12 +833,17 @@ public struct CloudSyncStatus: Codable, Sendable, Equatable {
         let isSyncing = container.decodeFlexibleBoolIfPresent(forKey: .isSyncing) ?? false
         let iCloudSignedIn = container.decodeFlexibleBoolIfPresent(forKey: .iCloudSignedIn)
         self.enabled = isEnabled
+        let lastErr = container.decodeFlexibleStringIfPresent(forKey: .lastError)
+        let explicitMsg = container.decodeFlexibleStringIfPresent(forKey: .message)
+        self.message = (explicitMsg?.isEmpty == false ? explicitMsg : nil) ?? (lastErr?.isEmpty == false ? lastErr : nil)
         if let explicitStatus = container.decodeFlexibleStringIfPresent(forKey: .status), !explicitStatus.isEmpty {
             self.status = explicitStatus
         } else if !isEnabled {
             self.status = "disabled"
         } else if isSyncing {
             self.status = "syncing"
+        } else if self.message != nil {
+            self.status = "error"
         } else if iCloudSignedIn == false {
             self.status = "not_signed_in"
         } else {
@@ -808,7 +851,14 @@ public struct CloudSyncStatus: Codable, Sendable, Equatable {
         }
         self.lastSyncAt = container.decodeFlexibleDoubleIfPresent(forKey: .lastSyncAt)
             ?? container.decodeFlexibleDoubleIfPresent(forKey: .lastSyncTimestamp)
-        self.message = container.decodeFlexibleStringIfPresent(forKey: .message)
+        self.provider = container.decodeFlexibleStringIfPresent(forKey: .provider)
+        self.customFolderPath = container.decodeFlexibleStringIfPresent(forKey: .customFolderPath)
+        self.syncDirectory = container.decodeFlexibleStringIfPresent(forKey: .syncDirectory)
+        self.syncFile = container.decodeFlexibleStringIfPresent(forKey: .syncFile)
+        self.customPresetsCount = container.decodeFlexibleIntIfPresent(forKey: .customPresetsCount)
+        self.loudnessTracksCount = container.decodeFlexibleIntIfPresent(forKey: .loudnessTracksCount)
+        self.dynamicsTracksCount = container.decodeFlexibleIntIfPresent(forKey: .dynamicsTracksCount)
+        self.roomProfilesCount = container.decodeFlexibleIntIfPresent(forKey: .roomProfilesCount)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -817,5 +867,13 @@ public struct CloudSyncStatus: Codable, Sendable, Equatable {
         try container.encode(status, forKey: .status)
         try container.encodeIfPresent(lastSyncAt, forKey: .lastSyncAt)
         try container.encodeIfPresent(message, forKey: .message)
+        try container.encodeIfPresent(provider, forKey: .provider)
+        try container.encodeIfPresent(customFolderPath, forKey: .customFolderPath)
+        try container.encodeIfPresent(syncDirectory, forKey: .syncDirectory)
+        try container.encodeIfPresent(syncFile, forKey: .syncFile)
+        try container.encodeIfPresent(customPresetsCount, forKey: .customPresetsCount)
+        try container.encodeIfPresent(loudnessTracksCount, forKey: .loudnessTracksCount)
+        try container.encodeIfPresent(dynamicsTracksCount, forKey: .dynamicsTracksCount)
+        try container.encodeIfPresent(roomProfilesCount, forKey: .roomProfilesCount)
     }
 }

@@ -2,6 +2,18 @@ import CoreGraphics
 import Foundation
 import Observation
 
+public enum AMRSleepTimerMode: Equatable, Sendable {
+    case off
+    case countdown(endDate: Date, originalMinutes: Int)
+    case endOfTrack
+    case endOfAlbum(albumSignature: String)
+
+    public var isActive: Bool {
+        if case .off = self { return false }
+        return true
+    }
+}
+
 /// Central `@MainActor` coordinator managing host lifecycle, authentication,
 /// offline per-host library caching, PLL scrubber state, and App Store Demo Mode.
 @MainActor
@@ -107,17 +119,87 @@ public final class AMRSessionStore {
     private var trackBoundaryWatchdogTask: Task<Void, Never>?
     private var transientStopRecoveryTask: Task<Void, Never>?
 
+    // MARK: - Sleep Timer State
+    public private(set) var sleepTimerMode: AMRSleepTimerMode = .off
+    public private(set) var sleepTimerRemainingSec: Int? = nil
+    public var sleepTimerFadeOutEnabled: Bool = true
+    public var sleepTimerAmpStandbyEnabled: Bool = false
+    private var sleepTimerTask: Task<Void, Never>?
+    private var sleepTimerPreFadeVolume: Int? = nil
+    private var lastWidgetSnapshotSignature: String = ""
+    private var lastWidgetArtworkSignature: String = ""
+
     public func requestNowPlayingPresentation() {
         playerPresentationRequestToken &+= 1
     }
 
     private func notifySystemMediaChanged() {
+        syncWidgetSnapshotIfNeeded()
         guard onSystemMediaSyncRequested != nil, !isSystemMediaSyncScheduled else { return }
         isSystemMediaSyncScheduled = true
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.isSystemMediaSyncScheduled = false
             self.onSystemMediaSyncRequested?(self)
+        }
+    }
+
+    public func syncWidgetSnapshotIfNeeded() {
+        let track = playerStatus.track
+        let quality = playerStatus.pwaQualityBadgeText
+        let artPath = track?.resolvedArtworkPath ?? ""
+        let artSig = track?.canonicalTrackSignature ?? artPath
+        let activePresetName: String = {
+            if let dsp = dspSettings,
+               let preset = dsp.presets.first(where: { $0.id == dsp.activePresetId || $0.id == dsp.configuredPresetId }) {
+                return preset.name
+            }
+            return ""
+        }()
+        let isDSDActive = (playerStatus.dspMode?.lowercased() == "sdm_dop") || (dspSettings?.mode.lowercased() == "sdm_dop")
+        let isHiResActive = isDSDActive
+            || (playerStatus.sourceSampleRate ?? 0) > 48_000
+            || playerStatus.audioQuality.localizedCaseInsensitiveContains("Hi-Res")
+            || (playerStatus.dspMode?.lowercased() == "hq_nos_pcm")
+        let isSdmActive = (dspSettings?.isSdmLink == true)
+            || (audioDevices?.currentDevice?.isSDMLink == true)
+        let snapshot = AMRWidgetSnapshot(
+            trackTitle: track?.name ?? "",
+            artist: track?.artist ?? "",
+            album: track?.album ?? "",
+            isPlaying: playerStatus.isPlaying,
+            qualityLabel: quality,
+            isHiRes: isHiResActive,
+            isDSD: isDSDActive,
+            isSDMLink: isSdmActive,
+            volume: playerStatus.effectiveVolume,
+            isExternalAmpActive: playerStatus.isExternalAmpActive,
+            ampPoweredOn: playerStatus.ampPoweredOn != false,
+            stopAfterCurrent: stopAfterCurrent,
+            lateNightEnabled: lateNightDRC?.enabled == true,
+            isDucked: isDuckingActive,
+            dspMode: dspSettings?.mode ?? playerStatus.dspMode ?? "passthrough",
+            dspPresetName: activePresetName,
+            hostName: activeHostProfile?.displayName ?? (isDemoMode ? "Demo Mac" : ""),
+            artworkSignature: artSig,
+            updatedAt: Date()
+        )
+        let sig = snapshot.dedupSignature
+        if sig != lastWidgetSnapshotSignature {
+            lastWidgetSnapshotSignature = sig
+            AMRWidgetSnapshotStore.save(snapshot, reloadTimelines: true)
+        }
+        if artSig != lastWidgetArtworkSignature {
+            lastWidgetArtworkSignature = artSig
+            if artPath.isEmpty {
+                AMRWidgetSnapshotStore.saveArtworkData(nil, reloadTimelines: true)
+            } else {
+                Task.detached(priority: .utility) { [weak self] in
+                    guard let self else { return }
+                    let rawData = await self.resolveRawArtworkData(for: artPath)
+                    AMRWidgetSnapshotStore.saveArtworkData(rawData, reloadTimelines: true)
+                }
+            }
         }
     }
 
@@ -189,6 +271,14 @@ public final class AMRSessionStore {
     }
     private var activeOptimisticLaunch: OptimisticPlaybackLaunch?
     private var optimisticLaunchTask: Task<Void, Never>?
+
+    private struct OptimisticAddedTrackEntry {
+        let track: TrackInfo
+        let addedAt: Date
+    }
+    private var optimisticAddedTracks: [OptimisticAddedTrackEntry] = []
+    private static let optimisticAddedTrackTTL: TimeInterval = 300
+    private static let maxOptimisticAddedTracks = 100
 
     public init(
         deviceName: String = "iPhone",
@@ -796,6 +886,9 @@ public final class AMRSessionStore {
             case .playPersonalStation: await playMyPersonalStation()
             case .toggleLateNightDRC: await toggleLateNightDRCQuick()
             case .toggleVoiceDucking: await toggleVoiceDucking()
+            case .toggleStopAfterCurrent: await toggleStopAfterCurrent()
+            case .toggleAmpPower: await toggleAmpPower()
+            case .cycleDSPPreset: await cycleDSPPresetQuick()
             }
             return
         }
@@ -819,7 +912,7 @@ public final class AMRSessionStore {
                 case .toggleVoiceDucking:
                     let nextDuck = !isDuckingActive
                     return ("set_ducking", ["enabled": .bool(nextDuck), "reduction": .double(80.0)], false)
-                case .toggleFavorite, .playPersonalStation, .toggleLateNightDRC:
+                case .toggleFavorite, .playPersonalStation, .toggleLateNightDRC, .toggleStopAfterCurrent, .toggleAmpPower, .cycleDSPPreset:
                     return nil
                 }
             }()
@@ -912,7 +1005,96 @@ public final class AMRSessionStore {
             await toggleLateNightDRCQuick(awaitAck: true)
         case .toggleVoiceDucking:
             await toggleVoiceDucking()
+        case .toggleStopAfterCurrent:
+            await toggleStopAfterCurrent()
+        case .toggleAmpPower:
+            await toggleAmpPower()
+        case .cycleDSPPreset:
+            await cycleDSPPresetQuick()
         }
+    }
+
+    public func executeSetAmpPowerIntent(poweredOn: Bool) async {
+        await loadPersistedHostAndIdentityIfNeeded()
+        if !isDemoMode {
+            await ensureReadyForBackgroundIntent()
+        }
+        await toggleAmpPower(on: poweredOn)
+    }
+
+    public func executeSetVolumeIntent(volume: Int) async {
+        await loadPersistedHostAndIdentityIfNeeded()
+        let clamped = max(0, min(playerStatus.effectiveMaxVolume, volume))
+        if !isDemoMode {
+            await ensureReadyForBackgroundIntent()
+        }
+        await setVolume(Double(clamped))
+    }
+
+    public func executeSelectDSPPresetIntent(option: AMRDSPPresetIntentOption) async {
+        await loadPersistedHostAndIdentityIfNeeded()
+        if !isDemoMode {
+            await ensureReadyForBackgroundIntent()
+        }
+        if option == .cycle {
+            await cycleDSPPresetQuick()
+            return
+        }
+        guard let presets = dspSettings?.presets, !presets.isEmpty else {
+            if option == .passthrough {
+                await selectDSPPreset(name: "builtin_passthrough")
+            }
+            return
+        }
+        let target: DSPPresetSummary? = {
+            switch option {
+            case .passthrough:
+                return presets.first { $0.mode.lowercased() == "passthrough" }
+            case .hqNos:
+                return presets.first { $0.mode.lowercased() == "hq_nos_pcm" && canSelectDSPPreset($0) }
+            case .dsd128:
+                return presets.first { $0.mode.lowercased() == "sdm_dop" && $0.dsdRate == 128 && canSelectDSPPreset($0) }
+            case .dsd256:
+                return presets.first { $0.mode.lowercased() == "sdm_dop" && $0.dsdRate == 256 && canSelectDSPPreset($0) }
+            case .dsd512:
+                return presets.first { $0.mode.lowercased() == "sdm_dop" && $0.dsdRate == 512 && canSelectDSPPreset($0) }
+            case .cycle:
+                return nil
+            }
+        }()
+        if let target {
+            await selectDSPPreset(target)
+        }
+    }
+
+    public func executePlayPlaylistIntent(named rawName: String) async {
+        let query = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return }
+        await loadPersistedHostAndIdentityIfNeeded()
+        if !isDemoMode {
+            await ensureReadyForBackgroundIntent()
+        }
+        if playlists.isEmpty {
+            await refreshPlaylists(force: false)
+        }
+        if let exact = playlists.first(where: { $0.name.caseInsensitiveCompare(query) == .orderedSame })
+            ?? playlists.first(where: { $0.name.localizedCaseInsensitiveContains(query) }) {
+            await playPlaylist(exact)
+        }
+    }
+
+    public func cycleDSPPresetQuick() async {
+        guard let dsp = dspSettings else { return }
+        let selectable = dsp.presets.filter { canSelectDSPPreset($0) }
+        guard selectable.count >= 2 else { return }
+        let currentId = dsp.configuredPresetId.isEmpty ? dsp.activePresetId : dsp.configuredPresetId
+        let nextIndex: Int = {
+            if let idx = selectable.firstIndex(where: { $0.id == currentId }) {
+                return (idx + 1) % selectable.count
+            }
+            return 0
+        }()
+        await selectDSPPreset(selectable[nextIndex])
     }
 
     /// Ensures the transport is bootstrapped and connected when woken in the background by a Lock Screen,
@@ -1228,6 +1410,15 @@ public final class AMRSessionStore {
         case .deviceAuthUpdated(let auth):
             self.deviceAuth = auth
             notifySystemMediaChanged()
+            if auth.removed == true || !auth.authorized {
+                optimisticLaunchTask?.cancel()
+                optimisticLaunchTask = nil
+                activeOptimisticLaunch = nil
+                if playerStatus.ampWarmingUp == true {
+                    playerStatus.ampWarmingUp = false
+                    playerStatus.ampWarmupRemainingSec = nil
+                }
+            }
             if auth.removed == true {
                 self.hasEstablishedSessionForActiveHost = false
                 clearInitialConnectWindow()
@@ -1279,7 +1470,18 @@ public final class AMRSessionStore {
             applyQueueSnapshot(updatedQueue)
 
         case .libraryUpdated:
-            await refreshLibrarySections()
+            await refreshLibrarySections(force: true)
+
+        case .libraryChanged(let change):
+            applyLibraryChangeBroadcast(change)
+            if change.type.lowercased() == "playlist" {
+                await refreshPlaylists(force: true)
+            } else {
+                await refreshLibrarySections(force: true)
+            }
+
+        case .trackAddedToLibrary(let track):
+            recordOptimisticAddedTrack(track)
 
         case .playlistsUpdated:
             await refreshPlaylists()
@@ -1740,6 +1942,7 @@ public final class AMRSessionStore {
         if !hasReceivedInitialPlayerStatus {
             hasReceivedInitialPlayerStatus = true
         }
+        evaluateSleepTimerOnStatusUpdate(previousStatus: previousStatus, currentStatus: merged, didTrackChange: didTrackChange)
         if pendingForegroundLandingCheck {
             pendingForegroundLandingCheck = false
             foregroundLandingCheckToken &+= 1
@@ -2436,11 +2639,11 @@ public final class AMRSessionStore {
             anyCatalogSectionDecoded = true
         }
         if let sg = decodedSongs {
-            self.songs = sg.songs
+            self.songs = mergeOptimisticAddedTracks(into: sg.songs, pruneMatched: true)
             anyCatalogSectionDecoded = true
         }
         if let rc = decodedRecent {
-            self.recentTracks = rc.songs
+            self.recentTracks = mergeOptimisticAddedTracks(into: rc.songs, pruneMatched: false)
             self.recentAlbums = rc.albums
             anyCatalogSectionDecoded = true
         }
@@ -2482,9 +2685,11 @@ public final class AMRSessionStore {
 
         if let ar = try? await artistsEnv?.decodeOffMainThread(ArtistsResponse.self) { self.artists = ar.artists }
         if let al = try? await albumsEnv?.decodeOffMainThread(AlbumsResponse.self) { self.albums = al.albums }
-        if let sg = try? await songsEnv?.decodeOffMainThread(SongsResponse.self) { self.songs = sg.songs }
+        if let sg = try? await songsEnv?.decodeOffMainThread(SongsResponse.self) {
+            self.songs = mergeOptimisticAddedTracks(into: sg.songs, pruneMatched: true)
+        }
         if let rc = try? await recentEnv?.decodeOffMainThread(LibraryRecentResponse.self) {
-            self.recentTracks = rc.songs
+            self.recentTracks = mergeOptimisticAddedTracks(into: rc.songs, pruneMatched: false)
             self.recentAlbums = rc.albums
         }
         await persistLibrarySnapshotIfConnected()
@@ -2517,9 +2722,15 @@ public final class AMRSessionStore {
     }
 
     private func clearTransientCatalogState() {
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        sleepTimerPreFadeVolume = nil
+        sleepTimerMode = .off
+        sleepTimerRemainingSec = nil
         queue = PlaybackQueueInfo()
         playlists = []
         playlistTracksByKey.removeAll()
+        optimisticAddedTracks.removeAll()
         artists = []
         albums = []
         songs = []
@@ -3410,6 +3621,36 @@ public final class AMRSessionStore {
         }
     }
 
+    public func enqueueAlbumNext(_ album: AlbumInfo) async {
+        let resolvedTracks = await resolveTracksForAlbumEnqueue(album)
+        guard !resolvedTracks.isEmpty else { return }
+        await playTracksNext(resolvedTracks, title: album.name)
+    }
+
+    public func enqueueAlbumLast(_ album: AlbumInfo) async {
+        let resolvedTracks = await resolveTracksForAlbumEnqueue(album)
+        guard !resolvedTracks.isEmpty else { return }
+        await addTracksToQueue(resolvedTracks, title: album.name)
+    }
+
+    private func resolveTracksForAlbumEnqueue(_ album: AlbumInfo) async -> [TrackInfo] {
+        let rawTracks: [TrackInfo]
+        if let existing = album.tracks, !existing.isEmpty {
+            rawTracks = existing
+        } else if let fetched = try? await fetchAlbumDetail(for: album), let loaded = fetched.tracks, !loaded.isEmpty {
+            rawTracks = loaded
+        } else {
+            return []
+        }
+        return rawTracks.map { t in
+            var copy = t
+            if copy.artist.isEmpty { copy.artist = album.artist }
+            if copy.album.isEmpty { copy.album = album.name }
+            if copy.artworkUrl.isEmpty { copy.artworkUrl = album.artwork }
+            return copy
+        }
+    }
+
     /// Synchronously mutates `queue.upcomingTracks` AND claims an in-flight mutation revision slot on the exact drop frame
     /// so `setQueueDragActive(false)` never clobbers the user's drop with a stale `deferredQueueDuringDrag` snapshot.
     public func commitQueueMoveOptimistically(from sourceIndex: Int, to destinationIndex: Int) {
@@ -3535,13 +3776,32 @@ public final class AMRSessionStore {
 
     public func saveQueueToPlaylist(name: String, tracks: [TrackInfo]) async {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, let transport = activeTransport else { return }
         var params: [String: AnyCodable] = ["name": .string(trimmed)]
         if !tracks.isEmpty {
             params["tracks"] = .array(tracks.map(Self.trackPayload))
+            params["track_count"] = .int(tracks.count)
         }
-        await sendBestEffort(action: "save_queue_to_playlist", params: params)
-        await refreshPlaylists(force: true)
+        do {
+            let env = try await transport.request(action: "save_queue_to_playlist", params: params, timeout: .seconds(15))
+            if let ack = try? env.decode(LibraryMutationAck.self) {
+                if ack.isError {
+                    toastMessage = ack.message ?? AMRLocalization.string(
+                        "library.add_failed",
+                        en: "Failed to add to library",
+                        ru: "Не удалось добавить в медиатеку"
+                    )
+                    return
+                }
+                let resolvedName = (ack.playlist?.isEmpty == false ? ack.playlist : nil)
+                    ?? (ack.name?.isEmpty == false ? ack.name : nil)
+                    ?? trimmed
+                toastMessage = AMRLocalization.format("library.added_playlist", en: "Added playlist “%@”", ru: "Плейлист «%@» добавлен", resolvedName)
+            }
+            await refreshPlaylists(force: true)
+        } catch {
+            toastMessage = error.localizedDescription
+        }
     }
 
     public func playPlaylist(
@@ -4298,6 +4558,216 @@ public final class AMRSessionStore {
         return result
     }
 
+    private struct LibraryMutationAck: Decodable {
+        let status: String?
+        let message: String?
+        let deletedCount: Int?
+        let name: String?
+        let playlist: String?
+
+        enum CodingKeys: String, CodingKey {
+            case status, message, name, playlist
+            case deletedCount = "deleted_count"
+        }
+
+        var isError: Bool {
+            status?.lowercased() == "error"
+        }
+    }
+
+    private func pruneExpiredOptimisticAddedTracks(now: Date = Date()) {
+        optimisticAddedTracks.removeAll { now.timeIntervalSince($0.addedAt) > Self.optimisticAddedTrackTTL }
+    }
+
+    private func recordOptimisticAddedTrack(_ rawTrack: TrackInfo) {
+        let trimmedName = rawTrack.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedId = rawTrack.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty || !trimmedId.isEmpty else { return }
+
+        var normalized = rawTrack
+        normalized.isLocal = true
+        normalized.inLibrary = true
+
+        let now = Date()
+        pruneExpiredOptimisticAddedTracks(now: now)
+        optimisticAddedTracks.removeAll { $0.track.matchesTrack(normalized) }
+        optimisticAddedTracks.insert(OptimisticAddedTrackEntry(track: normalized, addedAt: now), at: 0)
+        if optimisticAddedTracks.count > Self.maxOptimisticAddedTracks {
+            optimisticAddedTracks = Array(optimisticAddedTracks.prefix(Self.maxOptimisticAddedTracks))
+        }
+
+        if !songs.contains(where: { $0.matchesTrack(normalized) }) {
+            songs.insert(normalized, at: 0)
+        }
+        if !recentTracks.contains(where: { $0.matchesTrack(normalized) }) {
+            recentTracks.insert(normalized, at: 0)
+        }
+        if var current = playerStatus.track, current.matchesTrack(normalized) {
+            current.inLibrary = true
+            current.isLocal = true
+            playerStatus.track = current
+        }
+        for key in playlistTracksByKey.keys {
+            guard var list = playlistTracksByKey[key] else { continue }
+            var changed = false
+            for idx in list.indices where list[idx].matchesTrack(normalized) {
+                list[idx].inLibrary = true
+                list[idx].isLocal = true
+                changed = true
+            }
+            if changed {
+                playlistTracksByKey[key] = list
+            }
+        }
+    }
+
+    private func removeOptimisticAddedTrack(_ target: TrackInfo, pruneCollections: Bool) {
+        optimisticAddedTracks.removeAll { $0.track.matchesTrack(target) }
+        if pruneCollections {
+            songs.removeAll { $0.matchesTrack(target) }
+            recentTracks.removeAll { $0.matchesTrack(target) }
+        }
+        if var current = playerStatus.track, current.matchesTrack(target) {
+            current.inLibrary = false
+            current.isLocal = false
+            playerStatus.track = current
+        }
+        for key in playlistTracksByKey.keys {
+            guard var list = playlistTracksByKey[key] else { continue }
+            var changed = false
+            for idx in list.indices where list[idx].matchesTrack(target) {
+                list[idx].inLibrary = false
+                list[idx].isLocal = false
+                changed = true
+            }
+            if changed {
+                playlistTracksByKey[key] = list
+            }
+        }
+    }
+
+    private func mergeOptimisticAddedTracks(into serverTracks: [TrackInfo], pruneMatched: Bool) -> [TrackInfo] {
+        pruneExpiredOptimisticAddedTracks()
+        guard !optimisticAddedTracks.isEmpty else { return serverTracks }
+        if pruneMatched {
+            optimisticAddedTracks.removeAll { entry in
+                serverTracks.contains(where: { $0.matchesTrack(entry.track) })
+            }
+        }
+        let missing = optimisticAddedTracks
+            .map(\.track)
+            .filter { opt in !serverTracks.contains(where: { $0.matchesTrack(opt) }) }
+        guard !missing.isEmpty else { return serverTracks }
+        return missing + serverTracks
+    }
+
+    private func pruneTracksMatchingAlbum(name: String, artist: String) {
+        let targetName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetName.isEmpty else { return }
+        let matchesTrackAlbum: (TrackInfo) -> Bool = { track in
+            guard track.album.caseInsensitiveCompare(targetName) == .orderedSame else { return false }
+            if targetArtist.isEmpty || track.artist.isEmpty { return true }
+            return track.artist.caseInsensitiveCompare(targetArtist) == .orderedSame
+                || track.artist.localizedCaseInsensitiveContains(targetArtist)
+                || targetArtist.localizedCaseInsensitiveContains(track.artist)
+        }
+        optimisticAddedTracks.removeAll { matchesTrackAlbum($0.track) }
+        songs.removeAll(where: matchesTrackAlbum)
+        recentTracks.removeAll(where: matchesTrackAlbum)
+        if var current = playerStatus.track, matchesTrackAlbum(current) {
+            current.inLibrary = false
+            current.isLocal = false
+            playerStatus.track = current
+        }
+        for key in playlistTracksByKey.keys {
+            guard var list = playlistTracksByKey[key] else { continue }
+            var changed = false
+            for idx in list.indices where matchesTrackAlbum(list[idx]) {
+                list[idx].inLibrary = false
+                list[idx].isLocal = false
+                changed = true
+            }
+            if changed {
+                playlistTracksByKey[key] = list
+            }
+        }
+    }
+
+    private func pruneItemsMatchingArtist(_ rawArtist: String) {
+        let trimmed = rawArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let matchesArtistName: (String) -> Bool = { candidate in
+            candidate.caseInsensitiveCompare(trimmed) == .orderedSame
+        }
+        artists.removeAll { matchesArtistName($0.name) }
+        albums.removeAll { matchesArtistName($0.artist) }
+        recentAlbums.removeAll { matchesArtistName($0.artist) }
+        optimisticAddedTracks.removeAll { matchesArtistName($0.track.artist) }
+        songs.removeAll { matchesArtistName($0.artist) }
+        recentTracks.removeAll { matchesArtistName($0.artist) }
+        if var current = playerStatus.track, matchesArtistName(current.artist) {
+            current.inLibrary = false
+            current.isLocal = false
+            playerStatus.track = current
+        }
+        for key in playlistTracksByKey.keys {
+            guard var list = playlistTracksByKey[key] else { continue }
+            var changed = false
+            for idx in list.indices where matchesArtistName(list[idx].artist) {
+                list[idx].inLibrary = false
+                list[idx].isLocal = false
+                changed = true
+            }
+            if changed {
+                playlistTracksByKey[key] = list
+            }
+        }
+    }
+
+    private func applyLibraryChangeBroadcast(_ change: LibraryChangeEvent) {
+        guard change.status?.lowercased() != "error" else { return }
+        switch change.type.lowercased() {
+        case "track":
+            let stub = TrackInfo(
+                id: change.id ?? "",
+                name: change.name ?? "",
+                artist: change.artist ?? "",
+                album: change.album ?? "",
+                catalogId: change.catalogId ?? change.id
+            )
+            if !stub.name.isEmpty || !stub.id.isEmpty {
+                removeOptimisticAddedTrack(stub, pruneCollections: true)
+            }
+        case "album":
+            let albumName = change.name ?? change.album ?? ""
+            let albumArtist = change.artist ?? ""
+            let albumId = change.id ?? ""
+            let matchesAlbum: (AlbumInfo) -> Bool = { item in
+                (!albumId.isEmpty && item.id == albumId)
+                    || (!albumName.isEmpty
+                        && item.name.caseInsensitiveCompare(albumName) == .orderedSame
+                        && (albumArtist.isEmpty || item.artist.caseInsensitiveCompare(albumArtist) == .orderedSame))
+            }
+            albums.removeAll(where: matchesAlbum)
+            recentAlbums.removeAll(where: matchesAlbum)
+            pruneTracksMatchingAlbum(name: albumName, artist: albumArtist)
+        case "artist":
+            let artistName = change.artist ?? change.name ?? ""
+            pruneItemsMatchingArtist(artistName)
+        case "playlist":
+            let targetIds = Set([change.id, change.catalogId].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+            let targetNames = [change.name, change.localName].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            playlists.removeAll { pl in
+                if let pid = pl.id, targetIds.contains(pid) { return true }
+                if let cid = pl.catalogId, targetIds.contains(cid) { return true }
+                return targetNames.contains { pl.name.caseInsensitiveCompare($0) == .orderedSame }
+            }
+        default:
+            break
+        }
+    }
+
     public func addToLibrary(_ track: TrackInfo) async {
         var params: [String: AnyCodable] = [
             "id": .string(track.catalogId ?? track.id),
@@ -4305,34 +4775,72 @@ public final class AMRSessionStore {
             "artist": .string(track.artist),
             "album": .string(track.album)
         ]
+        if let numId = track.numericId, numId > 0 {
+            params["track_id"] = .int(numId)
+        }
         if let url = track.url, !url.isEmpty {
             params["url"] = .string(url)
         }
-        if var current = playerStatus.track, current.matchesTrack(track) {
-            current.inLibrary = true
-            playerStatus.track = current
+
+        let wasAlreadyInSongs = songs.contains { $0.matchesTrack(track) }
+        recordOptimisticAddedTrack(track)
+
+        guard let transport = activeTransport else { return }
+        do {
+            let env = try await transport.request(action: "add_to_library", params: params, timeout: .seconds(12))
+            if let ack = try? env.decode(LibraryMutationAck.self), ack.isError {
+                removeOptimisticAddedTrack(track, pruneCollections: !wasAlreadyInSongs)
+                toastMessage = ack.message ?? AMRLocalization.string(
+                    "library.add_failed",
+                    en: "Failed to add to library",
+                    ru: "Не удалось добавить в медиатеку"
+                )
+                return
+            }
+            toastMessage = AMRLocalization.format("library.added_track", en: "Added “%@” to Library", ru: "«%@» добавлено в медиатеку", track.name)
+            await refreshLibrarySections(force: true)
+        } catch {
+            removeOptimisticAddedTrack(track, pruneCollections: !wasAlreadyInSongs)
+            toastMessage = AMRLocalization.string(
+                "library.add_failed",
+                en: "Failed to add to library",
+                ru: "Не удалось добавить в медиатеку"
+            )
         }
-        await sendBestEffort(action: "add_to_library", params: params)
-        toastMessage = AMRLocalization.format("library.added_track", en: "Added “%@” to Library", ru: "«%@» добавлено в медиатеку", track.name)
-        await refreshLibrarySections(force: true)
     }
 
     public func removeFromLibrary(_ track: TrackInfo) async {
-        await sendBestEffort(
-            action: "remove_from_library",
-            params: [
-                "type": .string("track"),
-                "id": .string(track.catalogId ?? track.id),
-                "name": .string(track.name),
-                "artist": .string(track.artist),
-                "album": .string(track.album)
-            ]
-        )
-        toastMessage = AMRLocalization.format("library.removed_track", en: "Removed “%@” from Library", ru: "«%@» удалено из медиатеки", track.name)
-        await refreshLibrarySections(force: true)
+        guard let transport = activeTransport else { return }
+        var params: [String: AnyCodable] = [
+            "type": .string("track"),
+            "id": .string(track.catalogId ?? track.id),
+            "name": .string(track.name),
+            "artist": .string(track.artist),
+            "album": .string(track.album)
+        ]
+        if let numId = track.numericId, numId > 0 {
+            params["track_id"] = .int(numId)
+        }
+        do {
+            let env = try await transport.request(action: "remove_from_library", params: params, timeout: .seconds(12))
+            if let ack = try? env.decode(LibraryMutationAck.self), ack.isError || ack.deletedCount == 0 {
+                toastMessage = ack.message ?? AMRLocalization.string(
+                    "library.remove_failed",
+                    en: "Could not remove from Library",
+                    ru: "Не удалось удалить из медиатеки"
+                )
+                return
+            }
+            removeOptimisticAddedTrack(track, pruneCollections: true)
+            toastMessage = AMRLocalization.format("library.removed_track", en: "Removed “%@” from Library", ru: "«%@» удалено из медиатеки", track.name)
+            await refreshLibrarySections(force: true)
+        } catch {
+            toastMessage = error.localizedDescription
+        }
     }
 
     public func addAlbumToLibrary(_ album: AlbumInfo, tracks: [TrackInfo]? = nil) async {
+        guard let transport = activeTransport else { return }
         let isPartialLibrarySlice = (album.isLibraryView == true && album.isCompleteInLibrary == false)
         let resolvedTracks = isPartialLibrarySlice ? [] : (tracks ?? album.tracks ?? [])
         let targetId = (album.catalogAlbumId?.isEmpty == false ? album.catalogAlbumId : nil) ?? album.id
@@ -4350,34 +4858,62 @@ public final class AMRSessionStore {
         if !resolvedTracks.isEmpty {
             params["tracks"] = .array(resolvedTracks.map(Self.trackPayload))
         }
-        await sendBestEffort(action: "add_playlist_to_library", params: params)
-        toastMessage = AMRLocalization.format("library.added_album", en: "Added album “%@” to Library", ru: "Альбом «%@» добавлен в медиатеку", album.name)
-        await refreshLibrarySections(force: true)
+        do {
+            let env = try await transport.request(action: "add_playlist_to_library", params: params, timeout: .seconds(15))
+            if let ack = try? env.decode(LibraryMutationAck.self), ack.isError {
+                toastMessage = ack.message ?? AMRLocalization.string(
+                    "library.add_failed",
+                    en: "Failed to add to library",
+                    ru: "Не удалось добавить в медиатеку"
+                )
+                return
+            }
+            toastMessage = AMRLocalization.format("library.added_album", en: "Added album “%@” to Library", ru: "Альбом «%@» добавлен в медиатеку", album.name)
+            await refreshLibrarySections(force: true)
+        } catch {
+            toastMessage = error.localizedDescription
+        }
     }
 
     public func removeAlbumFromLibrary(_ album: AlbumInfo) async {
-        await sendBestEffort(
-            action: "remove_from_library",
-            params: [
-                "type": .string("album"),
-                "id": .string(album.id),
-                "album_id": .string(album.id),
-                "name": .string(album.name),
-                "artist": .string(album.artist)
-            ]
-        )
-        let matchesAlbum: (AlbumInfo) -> Bool = { item in
-            (!album.id.isEmpty && item.id == album.id)
-                || (item.name.caseInsensitiveCompare(album.name) == .orderedSame
-                    && item.artist.caseInsensitiveCompare(album.artist) == .orderedSame)
+        guard let transport = activeTransport else { return }
+        do {
+            let env = try await transport.request(
+                action: "remove_from_library",
+                params: [
+                    "type": .string("album"),
+                    "id": .string(album.id),
+                    "album_id": .string(album.id),
+                    "name": .string(album.name),
+                    "artist": .string(album.artist)
+                ],
+                timeout: .seconds(15)
+            )
+            if let ack = try? env.decode(LibraryMutationAck.self), ack.isError || ack.deletedCount == 0 {
+                toastMessage = ack.message ?? AMRLocalization.string(
+                    "library.remove_failed",
+                    en: "Could not remove from Library",
+                    ru: "Не удалось удалить из медиатеки"
+                )
+                return
+            }
+            let matchesAlbum: (AlbumInfo) -> Bool = { item in
+                (!album.id.isEmpty && item.id == album.id)
+                    || (item.name.caseInsensitiveCompare(album.name) == .orderedSame
+                        && item.artist.caseInsensitiveCompare(album.artist) == .orderedSame)
+            }
+            albums.removeAll(where: matchesAlbum)
+            recentAlbums.removeAll(where: matchesAlbum)
+            pruneTracksMatchingAlbum(name: album.name, artist: album.artist)
+            toastMessage = AMRLocalization.format("library.removed_album", en: "Removed album “%@”", ru: "Альбом «%@» удалён из медиатеки", album.name)
+            await refreshLibrarySections(force: true)
+        } catch {
+            toastMessage = error.localizedDescription
         }
-        albums.removeAll(where: matchesAlbum)
-        recentAlbums.removeAll(where: matchesAlbum)
-        toastMessage = AMRLocalization.format("library.removed_album", en: "Removed album “%@”", ru: "Альбом «%@» удалён из медиатеки", album.name)
-        await refreshLibrarySections(force: true)
     }
 
     public func addCatalogPlaylistToLibrary(_ playlist: PlaylistInfo, tracks: [TrackInfo]? = nil) async {
+        guard let transport = activeTransport else { return }
         var params: [String: AnyCodable] = [
             "name": .string(playlist.name),
             "is_album": .bool(false)
@@ -4391,10 +4927,25 @@ public final class AMRSessionStore {
         }
         if let tracks, !tracks.isEmpty {
             params["tracks"] = .array(tracks.map(Self.trackPayload))
+            params["track_count"] = .int(tracks.count)
+        } else if playlist.trackCount > 0 {
+            params["track_count"] = .int(playlist.trackCount)
         }
-        await sendBestEffort(action: "add_playlist_to_library", params: params)
-        toastMessage = AMRLocalization.format("library.added_playlist", en: "Added playlist “%@”", ru: "Плейлист «%@» добавлен", playlist.name)
-        await refreshPlaylists(force: true)
+        do {
+            let env = try await transport.request(action: "add_playlist_to_library", params: params, timeout: .seconds(15))
+            if let ack = try? env.decode(LibraryMutationAck.self), ack.isError {
+                toastMessage = ack.message ?? AMRLocalization.string(
+                    "library.add_failed",
+                    en: "Failed to add to library",
+                    ru: "Не удалось добавить в медиатеку"
+                )
+                return
+            }
+            toastMessage = AMRLocalization.format("library.added_playlist", en: "Added playlist “%@”", ru: "Плейлист «%@» добавлен", playlist.name)
+            await refreshPlaylists(force: true)
+        } catch {
+            toastMessage = error.localizedDescription
+        }
     }
 
     public func removePlaylistFromLibrary(_ playlist: PlaylistInfo) async {
@@ -4406,23 +4957,39 @@ public final class AMRSessionStore {
             )
             return
         }
+        guard let transport = activeTransport else { return }
         var params: [String: AnyCodable] = [
             "type": .string("playlist"),
             "name": .string(playlist.name)
         ]
-        if let id = playlist.id, !id.isEmpty {
-            params["id"] = .string(id)
-            params["playlist_id"] = .string(id)
+        if let resolvedId = (playlist.catalogId?.isEmpty == false ? playlist.catalogId : nil) ?? playlist.id, !resolvedId.isEmpty {
+            params["id"] = .string(resolvedId)
+            params["playlist_id"] = .string(resolvedId)
         }
-        await sendBestEffort(action: "remove_from_library", params: params)
-        playlists.removeAll { $0.stableId == playlist.stableId || $0.name.caseInsensitiveCompare(playlist.name) == .orderedSame }
-        toastMessage = AMRLocalization.format("library.removed_playlist", en: "Removed playlist “%@”", ru: "Плейлист «%@» удалён", playlist.name)
-        await refreshPlaylists(force: true)
+        if let cid = playlist.catalogId, !cid.isEmpty {
+            params["catalog_id"] = .string(cid)
+        }
+        do {
+            let env = try await transport.request(action: "remove_from_library", params: params, timeout: .seconds(15))
+            if let ack = try? env.decode(LibraryMutationAck.self), ack.isError {
+                toastMessage = ack.message ?? AMRLocalization.string(
+                    "library.remove_failed",
+                    en: "Could not remove from Library",
+                    ru: "Не удалось удалить из медиатеки"
+                )
+                return
+            }
+            playlists.removeAll { $0.stableId == playlist.stableId || $0.name.caseInsensitiveCompare(playlist.name) == .orderedSame }
+            toastMessage = AMRLocalization.format("library.removed_playlist", en: "Removed playlist “%@”", ru: "Плейлист «%@» удалён", playlist.name)
+            await refreshPlaylists(force: true)
+        } catch {
+            toastMessage = error.localizedDescription
+        }
     }
 
     public func removeArtistFromLibrary(artist: String, id: String? = nil) async {
         let trimmed = artist.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, let transport = activeTransport else { return }
         var params: [String: AnyCodable] = [
             "type": .string("artist"),
             "artist": .string(trimmed),
@@ -4431,16 +4998,34 @@ public final class AMRSessionStore {
         if let id, !id.isEmpty {
             params["id"] = .string(id)
         }
-        await sendBestEffort(action: "remove_from_library", params: params)
-        artists.removeAll { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }
-        albums.removeAll { $0.artist.caseInsensitiveCompare(trimmed) == .orderedSame }
-        toastMessage = AMRLocalization.format("library.removed_artist", en: "Removed artist “%@” from Library", ru: "Артист «%@» удалён из медиатеки", trimmed)
-        await refreshLibrarySections(force: true)
+        do {
+            let env = try await transport.request(action: "remove_from_library", params: params, timeout: .seconds(15))
+            if let ack = try? env.decode(LibraryMutationAck.self), ack.isError || ack.deletedCount == 0 {
+                toastMessage = ack.message ?? AMRLocalization.string(
+                    "library.remove_failed",
+                    en: "Could not remove from Library",
+                    ru: "Не удалось удалить из медиатеки"
+                )
+                return
+            }
+            pruneItemsMatchingArtist(trimmed)
+            toastMessage = AMRLocalization.format("library.removed_artist", en: "Removed artist “%@” from Library", ru: "Артист «%@» удалён из медиатеки", trimmed)
+            await refreshLibrarySections(force: true)
+        } catch {
+            toastMessage = error.localizedDescription
+        }
     }
 
     public func isTrackInLibrary(_ track: TrackInfo) -> Bool {
         if track.isLikelyInLibrary { return true }
-        return songs.contains { $0.matchesTrack(track) }
+        let now = Date()
+        if optimisticAddedTracks.contains(where: { now.timeIntervalSince($0.addedAt) <= Self.optimisticAddedTrackTTL && $0.track.matchesTrack(track) }) {
+            return true
+        }
+        if songs.contains(where: { $0.matchesTrack(track) }) {
+            return true
+        }
+        return recentTracks.contains(where: { $0.matchesTrack(track) })
     }
 
     public func isAlbumInLibrary(_ album: AlbumInfo) -> Bool {
@@ -4673,15 +5258,160 @@ public final class AMRSessionStore {
 
     /// Saves a generated AI or Sonic Bridge track list into the user's Music library playlists.
     public func savePlaylistToLibrary(name: String, tracks: [TrackInfo]) async {
-        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !tracks.isEmpty else { return }
-        await sendBestEffort(
-            action: "add_playlist_to_library",
-            params: [
-                "name": .string(name),
-                "tracks": .array(tracks.map(Self.trackPayload))
-            ]
-        )
-        await refreshPlaylists(force: true)
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !tracks.isEmpty, let transport = activeTransport else { return }
+        var params: [String: AnyCodable] = [
+            "name": .string(trimmed),
+            "tracks": .array(tracks.map(Self.trackPayload)),
+            "track_count": .int(tracks.count)
+        ]
+        if let firstArt = tracks.first(where: { !$0.resolvedArtworkPath.isEmpty })?.resolvedArtworkPath {
+            params["artwork"] = .string(firstArt)
+        }
+        do {
+            let env = try await transport.request(action: "add_playlist_to_library", params: params, timeout: .seconds(15))
+            if let ack = try? env.decode(LibraryMutationAck.self), ack.isError {
+                toastMessage = ack.message ?? AMRLocalization.string(
+                    "library.add_failed",
+                    en: "Failed to add to library",
+                    ru: "Не удалось добавить в медиатеку"
+                )
+                return
+            }
+            toastMessage = AMRLocalization.format("library.added_playlist", en: "Added playlist “%@”", ru: "Плейлист «%@» добавлен", trimmed)
+            await refreshPlaylists(force: true)
+        } catch {
+            toastMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Sleep Timer Engine (Countdown, End-of-Track, End-of-Album, 30s Fade-Out & Amp Auto-Standby)
+
+    public func startSleepTimer(minutes: Int) {
+        let clampedMinutes = max(1, min(240, minutes))
+        sleepTimerTask?.cancel()
+        sleepTimerPreFadeVolume = nil
+        let endDate = Date().addingTimeInterval(TimeInterval(clampedMinutes * 60))
+        sleepTimerMode = .countdown(endDate: endDate, originalMinutes: clampedMinutes)
+        sleepTimerRemainingSec = clampedMinutes * 60
+        toastMessage = AMRLocalization.format("sleep.started_min", en: "Sleep timer set for %d min", ru: "Таймер сна: %d мин", clampedMinutes)
+        sleepTimerTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled else { return }
+                guard case .countdown(let targetEnd, _) = self.sleepTimerMode else { return }
+                let remaining = Int(ceil(targetEnd.timeIntervalSinceNow))
+                if remaining <= 0 {
+                    self.sleepTimerRemainingSec = 0
+                    await self.finishSleepTimerPlayback()
+                    return
+                }
+                self.sleepTimerRemainingSec = remaining
+                if self.sleepTimerFadeOutEnabled && remaining <= 30 && self.playerStatus.isPlaying && self.playerStatus.isVolumeControlAvailable {
+                    if self.sleepTimerPreFadeVolume == nil {
+                        self.sleepTimerPreFadeVolume = self.playerStatus.effectiveVolume
+                    }
+                    if let baseVol = self.sleepTimerPreFadeVolume, baseVol > 0 {
+                        let fraction = Double(remaining) / 30.0
+                        let targetVol = max(0, Int((Double(baseVol) * fraction).rounded()))
+                        if targetVol != self.playerStatus.effectiveVolume {
+                            await self.setVolume(Double(targetVol))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    public func startSleepTimerEndOfTrack() async {
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        sleepTimerPreFadeVolume = nil
+        sleepTimerRemainingSec = nil
+        sleepTimerMode = .endOfTrack
+        if !stopAfterCurrent {
+            await toggleStopAfterCurrent(true)
+        }
+        toastMessage = AMRLocalization.string("sleep.started_track", en: "Sleep timer: End of Track", ru: "Таймер сна: после текущего трека")
+    }
+
+    public func startSleepTimerEndOfAlbum() {
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        sleepTimerPreFadeVolume = nil
+        sleepTimerRemainingSec = nil
+        let albumSig = Self.sleepAlbumSignature(for: playerStatus.track)
+        sleepTimerMode = .endOfAlbum(albumSignature: albumSig)
+        toastMessage = AMRLocalization.string("sleep.started_album", en: "Sleep timer: End of Album", ru: "Таймер сна: после текущего альбома")
+    }
+
+    public func cancelSleepTimer() {
+        let wasEndOfTrack = (sleepTimerMode == .endOfTrack)
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        if let restoreVol = sleepTimerPreFadeVolume {
+            sleepTimerPreFadeVolume = nil
+            Task { await setVolume(Double(restoreVol)) }
+        }
+        sleepTimerMode = .off
+        sleepTimerRemainingSec = nil
+        if wasEndOfTrack && stopAfterCurrent {
+            Task { await toggleStopAfterCurrent(false) }
+        }
+    }
+
+    private static func sleepAlbumSignature(for track: TrackInfo?) -> String {
+        let album = (track?.album ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let artist = (track?.artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "\(album)|\(artist)"
+    }
+
+    private func evaluateSleepTimerOnStatusUpdate(previousStatus: PlayerStatus, currentStatus: PlayerStatus, didTrackChange: Bool) {
+        switch sleepTimerMode {
+        case .off, .countdown:
+            return
+        case .endOfTrack:
+            if previousStatus.isPlaying && !currentStatus.isPlaying && currentStatus.playerState.lowercased() == "stopped" {
+                Task { @MainActor [weak self] in
+                    await self?.finishSleepTimerPlayback(alreadyStopped: true)
+                }
+            }
+        case .endOfAlbum(let targetAlbumSig):
+            let currentSig = Self.sleepAlbumSignature(for: currentStatus.track)
+            if didTrackChange && !targetAlbumSig.isEmpty && !currentSig.isEmpty && currentSig != targetAlbumSig && currentStatus.isPlaying {
+                Task { @MainActor [weak self] in
+                    await self?.finishSleepTimerPlayback(alreadyStopped: false)
+                }
+            } else if previousStatus.isPlaying && !currentStatus.isPlaying && currentStatus.playerState.lowercased() == "stopped" {
+                Task { @MainActor [weak self] in
+                    await self?.finishSleepTimerPlayback(alreadyStopped: true)
+                }
+            }
+        }
+    }
+
+    private func finishSleepTimerPlayback(alreadyStopped: Bool = false) async {
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        let restoreVol = sleepTimerPreFadeVolume
+        sleepTimerPreFadeVolume = nil
+        let shouldStandbyAmp = sleepTimerAmpStandbyEnabled
+        sleepTimerMode = .off
+        sleepTimerRemainingSec = nil
+
+        if !alreadyStopped && playerStatus.isPlaying {
+            await pause()
+        }
+        if let restoreVol, playerStatus.isVolumeControlAvailable {
+            try? await Task.sleep(for: .milliseconds(350))
+            await setVolume(Double(restoreVol))
+        }
+        if shouldStandbyAmp && playerStatus.isExternalAmpActive && playerStatus.ampConnected == true && playerStatus.ampPoweredOn != false {
+            try? await Task.sleep(for: .milliseconds(250))
+            await toggleAmpPower(on: false)
+        }
+        toastMessage = AMRLocalization.string("sleep.finished", en: "Sleep timer finished", ru: "Таймер сна завершён")
     }
 
     /// Toggles pinned state of an AI Curator prompt on the Mac server.

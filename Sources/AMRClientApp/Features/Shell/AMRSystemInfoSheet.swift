@@ -308,6 +308,7 @@ public struct AMRSystemInfoSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var session: AMRSessionStore
 
+    @AppStorage("amr.client.showVolumeStepButtons") private var showVolumeStepButtons: Bool = false
     @State private var deviceNameDraft: String = ""
     @State private var isSavingName = false
     @State private var isAuthorizingCatalog = false
@@ -1076,6 +1077,20 @@ public struct AMRSystemInfoSheet: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(OLEDTheme.primaryText)
                     Text(AMRLocalization.string("system.hw_volume_desc", en: "Step Mac or external TCP amplifier volume using side +/- buttons in the app and on the Lock Screen.", ru: "Регулировать громкость усилителя или Mac боковыми кнопками +/- в приложении и на экране блокировки."))
+                        .font(.caption)
+                        .foregroundStyle(OLEDTheme.secondaryText)
+                }
+            }
+            .tint(OLEDTheme.emerald)
+
+            Divider().background(OLEDTheme.hairlineBorder)
+
+            Toggle(isOn: $showVolumeStepButtons) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(AMRLocalization.string("client.show_vol_step_buttons", en: "Show Volume − / + Buttons", ru: "Кнопки громкости «− / +»"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(OLEDTheme.primaryText)
+                    Text(AMRLocalization.string("client.show_vol_step_buttons_desc", en: "Display fine 1% step buttons next to the player volume slider on this iOS device.", ru: "Показывать кнопки точного шага ±1% рядом со слайдером громкости в плеере на этом устройстве."))
                         .font(.caption)
                         .foregroundStyle(OLEDTheme.secondaryText)
                 }

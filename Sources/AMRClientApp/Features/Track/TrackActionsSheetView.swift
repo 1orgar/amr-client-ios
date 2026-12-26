@@ -14,13 +14,12 @@ public struct TrackActionsSheetView: View {
     @State private var resolvedAlbum: AlbumInfo?
     @State private var showAlbumSheet = false
     @State private var showArtistSheet = false
-    @State private var artistSheetSource: String = "catalog"
     @State private var showDeleteTrackConfirm = false
-    @State private var showDeleteArtistConfirm = false
     @State private var showNewPlaylistAlert = false
     @State private var newPlaylistName = ""
     @State private var availableBooklet: BookletInfo?
     @State private var presentedBooklet: BookletInfo?
+    @State private var showSleepTimer = false
     @State private var isWorking = false
 
     public init(
@@ -51,123 +50,186 @@ public struct TrackActionsSheetView: View {
         track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var artistInLibrary: Bool {
-        guard !cleanArtistName.isEmpty else { return false }
-        if inLibrary { return true }
-        return session.artists.contains { $0.name.caseInsensitiveCompare(cleanArtistName) == .orderedSame }
-    }
-
     @ViewBuilder
-    private var navigationActionRows: some View {
-        if !cleanArtistName.isEmpty {
-            actionRow(
-                icon: "music.mic",
-                tint: OLEDTheme.cyanICE,
-                title: AMRLocalization.string("track.action.go_catalog_artist", en: "Go to Artist", ru: "Перейти к артисту"),
-                subtitle: cleanArtistName
-            ) {
-                HapticsManager.tap()
-                artistSheetSource = "catalog"
-                showArtistSheet = true
-            }
-            Divider().background(OLEDTheme.hairlineBorder)
-
-            if artistInLibrary {
-                actionRow(
-                    icon: "person.crop.circle",
-                    tint: OLEDTheme.primaryText,
-                    title: AMRLocalization.string("track.action.go_artist", en: "Go to Artist in Library", ru: "Перейти к артисту в медиатеке"),
-                    subtitle: cleanArtistName
-                ) {
-                    HapticsManager.tap()
-                    artistSheetSource = "library"
-                    showArtistSheet = true
-                }
-                Divider().background(OLEDTheme.hairlineBorder)
-            }
-        }
-
-        if !cleanAlbumName.isEmpty {
-            actionRow(
-                icon: "opticaldisc",
-                tint: OLEDTheme.primaryText,
-                title: AMRLocalization.string("track.action.go_album", en: "Go to Album", ru: "Перейти к альбому"),
-                subtitle: cleanAlbumName
-            ) {
-                openAlbum()
-            }
-            Divider().background(OLEDTheme.hairlineBorder)
-        }
-    }
-
-    @ViewBuilder
-    private var playbackQueueActionRows: some View {
+    private var quickActionTilesRow: some View {
         let isCurrent = session.isCurrentTrack(track)
         let upcomingIdx = session.upcomingQueueIndex(for: track)
 
-        if isCurrent {
-            let armed = session.stopAfterCurrent
-            actionRow(
-                icon: armed ? "stop.circle.fill" : "stop.circle",
-                tint: armed ? OLEDTheme.amberWarn : OLEDTheme.primaryText,
-                title: armed
-                    ? AMRLocalization.string("track.action.cancel_stop_after", en: "Cancel Stop After Current Track", ru: "Отменить остановку после трека")
-                    : AMRLocalization.string("track.action.stop_after", en: "Stop After Current Track", ru: "Остановить после текущего трека"),
-                subtitle: armed
-                    ? AMRLocalization.string("track.action.stop_after_armed_sub", en: "Playback will stop when this song ends", ru: "Воспроизведение остановится по окончании трека")
-                    : AMRLocalization.string("track.action.stop_after_sub", en: "Finish this track and pause queue", ru: "Доиграть трек и остановить очередь")
-            ) {
-                HapticsManager.transportAction()
-                Task {
-                    await session.toggleStopAfterCurrent()
-                    dismiss()
+        HStack(spacing: 8) {
+            if isCurrent {
+                let armed = session.stopAfterCurrent
+                quickActionTile(
+                    icon: armed ? "stop.circle.fill" : "stop.circle",
+                    title: AMRLocalization.string("queue.stop_after_short", en: "Stop After", ru: "После трека"),
+                    tint: armed ? OLEDTheme.amberWarn : OLEDTheme.primaryText,
+                    highlighted: armed
+                ) {
+                    HapticsManager.transportAction()
+                    Task {
+                        await session.toggleStopAfterCurrent()
+                        dismiss()
+                    }
+                }
+
+                let sleepActive = session.sleepTimerMode.isActive
+                quickActionTile(
+                    icon: sleepActive ? "moon.zzz.fill" : "moon.zzz",
+                    title: AMRLocalization.string("sleep.short", en: "Sleep", ru: "Таймер"),
+                    tint: sleepActive ? OLEDTheme.amberWarn : OLEDTheme.cyanICE,
+                    highlighted: sleepActive
+                ) {
+                    HapticsManager.tap()
+                    showSleepTimer = true
+                }
+            } else {
+                if upcomingIdx != 0 {
+                    quickActionTile(
+                        icon: "text.line.first.and.arrowtriangle.forward",
+                        title: AMRLocalization.string("swipe.next", en: "Next", ru: "Далее"),
+                        tint: OLEDTheme.cyanICE
+                    ) {
+                        HapticsManager.transportAction()
+                        Task {
+                            await session.playNextInQueue(track)
+                            dismiss()
+                        }
+                    }
+                }
+
+                if upcomingIdx == nil {
+                    quickActionTile(
+                        icon: "text.append",
+                        title: AMRLocalization.string("swipe.queue", en: "Queue", ru: "В очередь"),
+                        tint: OLEDTheme.primaryText
+                    ) {
+                        HapticsManager.tap()
+                        Task {
+                            await session.addTrackToQueue(track)
+                            dismiss()
+                        }
+                    }
                 }
             }
-            Divider().background(OLEDTheme.hairlineBorder)
-        }
 
-        if !isCurrent && upcomingIdx != 0 {
-            actionRow(
-                icon: "text.line.first.and.arrowtriangle.forward",
-                tint: OLEDTheme.primaryText,
-                title: AMRLocalization.string("track.action.play_next", en: "Play Next", ru: "Включить далее"),
-                subtitle: AMRLocalization.string("track.action.play_next_sub", en: "Insert right after current track", ru: "Вставить сразу после текущего трека")
-            ) {
-                HapticsManager.transportAction()
-                Task {
-                    await session.playNextInQueue(track)
-                    dismiss()
+            if canModifyLibrary && !track.name.isEmpty {
+                quickActionTile(
+                    icon: inLibrary ? "trash" : "plus.circle",
+                    title: inLibrary
+                        ? AMRLocalization.string("common.delete", en: "Remove", ru: "Удалить")
+                        : AMRLocalization.string("swipe.library", en: "Library", ru: "В медиатеку"),
+                    tint: inLibrary ? OLEDTheme.crimsonLive : OLEDTheme.emerald
+                ) {
+                    HapticsManager.tap()
+                    if inLibrary {
+                        showDeleteTrackConfirm = true
+                    } else {
+                        Task {
+                            await session.addToLibrary(track)
+                            dismiss()
+                        }
+                    }
                 }
             }
-            Divider().background(OLEDTheme.hairlineBorder)
-        }
 
-        if !isCurrent && upcomingIdx == nil {
-            actionRow(
-                icon: "text.append",
-                tint: OLEDTheme.primaryText,
-                title: AMRLocalization.string("track.action.add_queue", en: "Add to Queue", ru: "Добавить в очередь"),
-                subtitle: track.name
-            ) {
-                HapticsManager.tap()
-                Task {
-                    await session.addTrackToQueue(track)
-                    dismiss()
+            if availableBooklet?.isAvailable == true {
+                quickActionTile(
+                    icon: "book.pages",
+                    title: AMRLocalization.string("booklet.short_btn", en: "Booklet", ru: "Буклет"),
+                    tint: OLEDTheme.crimsonLive
+                ) {
+                    openBooklet()
                 }
             }
-            Divider().background(OLEDTheme.hairlineBorder)
         }
+    }
 
-        if availableBooklet?.isAvailable == true {
-            actionRow(
-                icon: "book.pages",
-                tint: OLEDTheme.crimsonLive,
-                title: AMRLocalization.string("track.action.booklet", en: "Digital Booklet (PDF)", ru: "Цифровой буклет (PDF)"),
-                subtitle: AMRLocalization.string("track.action.booklet_sub", en: "Liner notes & session credits", ru: "Примечания к изданию и кредиты")
-            ) {
-                openBooklet()
+    private func quickActionTile(
+        icon: String,
+        title: String,
+        tint: Color,
+        highlighted: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(highlighted ? tint : OLEDTheme.primaryText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
-            Divider().background(OLEDTheme.hairlineBorder)
+            .frame(maxWidth: .infinity)
+            .frame(height: 62)
+            .background(
+                highlighted ? tint.opacity(0.14) : OLEDTheme.surfaceCard,
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(highlighted ? tint.opacity(0.4) : OLEDTheme.hairlineBorder, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var navigationAndPlaylistCard: some View {
+        let hasArtist = !cleanArtistName.isEmpty
+        let hasAlbum = !cleanAlbumName.isEmpty
+        let hasCreatePl = canModifyLibrary && !track.name.isEmpty
+
+        if hasArtist || hasAlbum || hasCreatePl {
+            VStack(spacing: 0) {
+                if hasArtist {
+                    actionRow(
+                        icon: "music.mic",
+                        tint: OLEDTheme.cyanICE,
+                        title: AMRLocalization.string("track.action.go_catalog_artist", en: "Go to Artist", ru: "Перейти к артисту"),
+                        subtitle: cleanArtistName
+                    ) {
+                        HapticsManager.tap()
+                        showArtistSheet = true
+                    }
+                    if hasAlbum || hasCreatePl {
+                        Divider().background(OLEDTheme.hairlineBorder)
+                    }
+                }
+
+                if hasAlbum {
+                    actionRow(
+                        icon: "opticaldisc",
+                        tint: OLEDTheme.primaryText,
+                        title: AMRLocalization.string("track.action.go_album", en: "Go to Album", ru: "Перейти к альбому"),
+                        subtitle: cleanAlbumName
+                    ) {
+                        openAlbum()
+                    }
+                    if hasCreatePl {
+                        Divider().background(OLEDTheme.hairlineBorder)
+                    }
+                }
+
+                if hasCreatePl {
+                    actionRow(
+                        icon: "music.badge.plus",
+                        tint: OLEDTheme.primaryText,
+                        title: AMRLocalization.string("track.action.new_playlist", en: "Create Playlist with Track…", ru: "Создать плейлист с треком…"),
+                        subtitle: AMRLocalization.string("track.action.new_playlist_sub", en: "Save as a new playlist in Apple Music", ru: "Сохранить новый плейлист в медиатеке")
+                    ) {
+                        HapticsManager.tap()
+                        newPlaylistName = track.name
+                        showNewPlaylistAlert = true
+                    }
+                }
+            }
+            .background(OLEDTheme.surfaceBase, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(OLEDTheme.hairlineBorder, lineWidth: 1)
+            )
         }
     }
 
@@ -227,69 +289,18 @@ public struct TrackActionsSheetView: View {
         }
     }
 
-    @ViewBuilder
-    private var libraryActionRows: some View {
-        if canModifyLibrary && !track.name.isEmpty {
-            Divider().background(OLEDTheme.hairlineBorder)
-
-            actionRow(
-                icon: "music.badge.plus",
-                tint: OLEDTheme.primaryText,
-                title: AMRLocalization.string("track.action.new_playlist", en: "Create Playlist with Track…", ru: "Создать плейлист с треком…"),
-                subtitle: AMRLocalization.string("track.action.new_playlist_sub", en: "Save as a new playlist in Apple Music", ru: "Сохранить новый плейлист в медиатеке")
-            ) {
-                HapticsManager.tap()
-                newPlaylistName = track.name
-                showNewPlaylistAlert = true
-            }
-
-            Divider().background(OLEDTheme.hairlineBorder)
-
-            actionRow(
-                icon: inLibrary ? "trash" : "plus.circle",
-                tint: inLibrary ? OLEDTheme.crimsonLive : OLEDTheme.emerald,
-                title: inLibrary
-                    ? AMRLocalization.string("track.action.remove_lib", en: "Remove Track from Library", ru: "Удалить трек из медиатеки")
-                    : AMRLocalization.string("track.action.add_lib", en: "Add Track to Library", ru: "Добавить трек в медиатеку"),
-                subtitle: track.name
-            ) {
-                HapticsManager.tap()
-                if inLibrary {
-                    showDeleteTrackConfirm = true
-                } else {
-                    Task {
-                        await session.addToLibrary(track)
-                        dismiss()
-                    }
-                }
-            }
-
-            if !cleanArtistName.isEmpty && artistInLibrary {
-                Divider().background(OLEDTheme.hairlineBorder)
-                actionRow(
-                    icon: "trash",
-                    tint: OLEDTheme.crimsonLive,
-                    title: AMRLocalization.string("track.action.remove_artist", en: "Remove Artist from Library", ru: "Удалить артиста из медиатеки"),
-                    subtitle: cleanArtistName
-                ) {
-                    HapticsManager.tap()
-                    showDeleteArtistConfirm = true
-                }
-            }
-        }
-    }
-
     public var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 14) {
                     trackBannerCard
 
+                    quickActionTilesRow
+
+                    navigationAndPlaylistCard
+
                     VStack(spacing: 0) {
-                        navigationActionRows
-                        playbackQueueActionRows
                         discoveryActionRows
-                        libraryActionRows
                     }
                     .background(OLEDTheme.surfaceBase, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     .overlay(
@@ -325,19 +336,6 @@ public struct TrackActionsSheetView: View {
                 Button(AMRLocalization.string("track.confirm_remove_btn", en: "Remove from Library", ru: "Удалить из медиатеки"), role: .destructive) {
                     Task {
                         await session.removeFromLibrary(track)
-                        dismiss()
-                    }
-                }
-                Button(AMRLocalization.string("common.cancel", en: "Cancel", ru: "Отмена"), role: .cancel) {}
-            }
-            .confirmationDialog(
-                AMRLocalization.format("artist.confirm_delete", en: "Remove all tracks by “%@” from your Apple Music Library?", ru: "Удалить все треки «%@» из медиатеки Apple Music?", cleanArtistName),
-                isPresented: $showDeleteArtistConfirm,
-                titleVisibility: .visible
-            ) {
-                Button(AMRLocalization.string("artist.remove_entity_btn", en: "Remove Artist", ru: "Удалить артиста"), role: .destructive) {
-                    Task {
-                        await session.removeArtistFromLibrary(artist: cleanArtistName)
                         dismiss()
                     }
                 }
@@ -399,7 +397,7 @@ public struct TrackActionsSheetView: View {
                     ArtistDetailView(
                         session: session,
                         artist: ArtistInfo(name: cleanArtistName, artwork: track.resolvedArtworkPath),
-                        initialSource: artistSheetSource,
+                        initialSource: "catalog",
                         onLaunchSonicBridge: onLaunchSonicBridge.map { callback in
                             { seed in
                                 showArtistSheet = false
@@ -422,7 +420,10 @@ public struct TrackActionsSheetView: View {
                 .environment(\.openInlineBooklet, nil)
                 .amrModalToastOverlay(session: session)
             }
-            .sheet(item: $presentedBooklet) { booklet in
+            .sheet(isPresented: $showSleepTimer) {
+            SleepTimerSheetView(session: session)
+        }
+        .sheet(item: $presentedBooklet) { booklet in
                 BookletSheetView(booklet: booklet, transport: session.currentTransport, session: session)
                     .environment(\.openInlineBooklet, nil)
             }

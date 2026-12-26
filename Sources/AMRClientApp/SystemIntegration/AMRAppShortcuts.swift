@@ -43,5 +43,38 @@ public struct AMRAppShortcutsProvider: AppShortcutsProvider {
             shortTitle: "Late Night DRC",
             systemImageName: "moon.stars.fill"
         )
+        AppShortcut(
+            intent: AMRToggleVoiceDuckingIntent(),
+            phrases: [
+                "Mute or duck audio in \(.applicationName)",
+                "Lower volume in \(.applicationName)"
+            ],
+            shortTitle: "Voice Ducking",
+            systemImageName: "speaker.wave.1.fill"
+        )
+        AppShortcut(
+            intent: AMRToggleStopAfterTrackIntent(),
+            phrases: [
+                "Stop after this track in \(.applicationName)"
+            ],
+            shortTitle: "Stop After Track",
+            systemImageName: "stop.circle.fill"
+        )
+        AppShortcut(
+            intent: AMRToggleAmpPowerIntent(),
+            phrases: [
+                "Toggle amplifier power in \(.applicationName)"
+            ],
+            shortTitle: "Amplifier Power",
+            systemImageName: "power"
+        )
+        AppShortcut(
+            intent: AMRCycleDSPPresetIntent(),
+            phrases: [
+                "Switch DSP preset in \(.applicationName)"
+            ],
+            shortTitle: "Cycle DSP",
+            systemImageName: "cpu"
+        )
     }
 }

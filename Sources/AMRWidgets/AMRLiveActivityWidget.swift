@@ -12,6 +12,10 @@ struct AMRWidgetsBundle: WidgetBundle {
         AMRPlayPauseControlWidget()
         AMRMyStationControlWidget()
         AMRLateNightControlWidget()
+        AMRVoiceDuckingControlWidget()
+        AMRStopAfterTrackControlWidget()
+        AMRAmpPowerControlWidget()
+        AMRDSPPresetControlWidget()
     }
 }
 

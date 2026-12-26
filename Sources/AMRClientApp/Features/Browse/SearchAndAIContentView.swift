@@ -408,11 +408,7 @@ public struct SearchAndAIContentView: View {
 
     private func chartsHeaderPills(charts: [TrackInfo], queueTitle: String) -> some View {
         HStack(spacing: 8) {
-            actionPill(
-                icon: "play.fill",
-                title: AMRLocalization.string("search.play_all", en: "Play All", ru: "Слушать"),
-                tint: OLEDTheme.crimsonLive
-            ) {
+            Button {
                 HapticsManager.transportAction()
                 Task {
                     await session.playSearchResults(
@@ -423,16 +419,28 @@ public struct SearchAndAIContentView: View {
                         query: nil
                     )
                 }
+            } label: {
+                Image(systemName: "play.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.black)
+                    .frame(width: 32, height: 32)
+                    .background(Color.white, in: Circle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel(AMRLocalization.string("search.play_all", en: "Play All", ru: "Слушать"))
 
-            actionPill(
-                icon: "text.append",
-                title: AMRLocalization.string("queue.add_short", en: "To Queue", ru: "В очередь"),
-                tint: OLEDTheme.primaryText
-            ) {
+            Button {
                 HapticsManager.tap()
                 Task { await session.appendTracksToQueue(charts) }
+            } label: {
+                Image(systemName: "text.append")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(OLEDTheme.primaryText)
+                    .frame(width: 32, height: 32)
+                    .background(Color.white.opacity(0.08), in: Circle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel(AMRLocalization.string("queue.add_short", en: "To Queue", ru: "В очередь"))
         }
         .fixedSize()
     }
@@ -780,15 +788,16 @@ public struct SearchAndAIContentView: View {
                         AMRLocalization.string("bridge.build", en: "Build Route", ru: "Построить"),
                         systemImage: "point.topleft.down.curvedto.point.bottomright.up"
                     )
-                    .font(.subheadline.weight(.semibold))
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(Color.black)
                     .singleLineNoWrap()
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
+                    .frame(height: 44)
+                    .background(Color.white, in: Capsule())
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(OLEDTheme.cyanICE)
-                .foregroundStyle(.black)
+                .buttonStyle(.plain)
                 .disabled(!canRunBridge)
+                .opacity(canRunBridge ? 1.0 : 0.45)
 
                 Button {
                     runSonicBridge(autoPlay: true)
@@ -798,14 +807,16 @@ public struct SearchAndAIContentView: View {
                         systemImage: "play.fill"
                     )
                     .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(OLEDTheme.primaryText)
                     .singleLineNoWrap()
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
+                    .frame(height: 44)
+                    .background(OLEDTheme.surfaceElevated, in: Capsule())
+                    .overlay(Capsule().stroke(OLEDTheme.hairlineBorder, lineWidth: 1))
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(OLEDTheme.crimsonLive)
-                .foregroundStyle(.white)
+                .buttonStyle(.plain)
                 .disabled(!canRunBridge)
+                .opacity(canRunBridge ? 1.0 : 0.45)
             }
 
             if !compact {
@@ -1281,27 +1292,12 @@ public struct SearchAndAIContentView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .contextMenu {
-                    Button {
-                        Task { await session.playAlbum(album) }
-                    } label: {
-                        Label(AMRLocalization.string("album.play", en: "Play Album", ru: "Слушать альбом"), systemImage: "play.fill")
-                    }
-                    if (session.deviceAuth?.allowLibraryModification ?? true) && !session.isAlbumInLibrary(album) {
-                        Button {
-                            Task { await session.addAlbumToLibrary(album) }
-                        } label: {
-                            Label(AMRLocalization.string("album.add_lib", en: "Add to Library", ru: "В медиатеку"), systemImage: "plus")
-                        }
-                    }
-                    if !album.artist.isEmpty {
-                        Button {
-                            Task { await session.createRadioFromArtist(album.artist) }
-                        } label: {
-                            Label(AMRLocalization.string("artist.radio", en: "Artist Radio", ru: "Радио по артисту"), systemImage: "dot.radiowaves.left.and.right")
-                        }
-                    }
-                }
+                .amrAlbumContextMenu(
+                    album: album,
+                    session: session,
+                    onOpenAlbum: { selectedAlbum = album },
+                    onOpenArtist: { selectedArtist = $0 }
+                )
             }
         }
     }

@@ -173,6 +173,7 @@ struct WatchNowPlayingView: View {
                             }
                         }
                         .buttonStyle(.plain)
+                        .handGestureShortcut(.primaryAction)
                         .accessibilityLabel(status.isPlaying
                             ? AMRLocalization.string("player.pause", en: "Pause", ru: "Пауза")
                             : AMRLocalization.string("player.play", en: "Play", ru: "Воспроизвести"))

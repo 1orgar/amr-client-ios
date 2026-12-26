@@ -27,6 +27,7 @@ public struct BookletContentView: View {
     public var topInset: CGFloat
     public var onRefresh: (() async -> Void)?
     public var onNavigateToSearch: ((String) -> Void)?
+    public var onTrackPlayed: (() -> Void)?
 
     private enum DisplayMode: String, CaseIterable {
         case editorial
@@ -68,7 +69,8 @@ public struct BookletContentView: View {
         headerTitle: String? = nil,
         topInset: CGFloat = 0,
         onRefresh: (() async -> Void)? = nil,
-        onNavigateToSearch: ((String) -> Void)? = nil
+        onNavigateToSearch: ((String) -> Void)? = nil,
+        onTrackPlayed: (() -> Void)? = nil
     ) {
         self.booklet = booklet
         self.transport = transport ?? session?.currentTransport
@@ -78,6 +80,7 @@ public struct BookletContentView: View {
         self.topInset = topInset
         self.onRefresh = onRefresh
         self.onNavigateToSearch = onNavigateToSearch
+        self.onTrackPlayed = onTrackPlayed
     }
 
     private var isWide: Bool { horizontalSizeClass == .regular }
@@ -173,9 +176,15 @@ public struct BookletContentView: View {
                         }
                     )
                     .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button(AMRLocalization.string("common.close", en: "Close", ru: "Закрыть")) {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button {
                                 selectedCreditArtist = nil
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "chevron.left")
+                                        .font(.system(size: 13, weight: .semibold))
+                                    Text(AMRLocalization.string("booklet.back", en: "Booklet", ru: "Буклет"))
+                                }
                             }
                         }
                     }
@@ -187,14 +196,13 @@ public struct BookletContentView: View {
         .sheet(item: $creditSearchDestination) { item in
             if let session {
                 NavigationStack {
-                    BookletCreditSearchHostView(session: session, initialQuery: item.query)
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button(AMRLocalization.string("common.close", en: "Close", ru: "Закрыть")) {
-                                    creditSearchDestination = nil
-                                }
-                            }
+                    BookletCreditSearchHostView(
+                        session: session,
+                        initialQuery: item.query,
+                        onDismiss: {
+                            creditSearchDestination = nil
                         }
+                    )
                 }
                 .environment(\.openInlineBooklet, nil)
                 .amrModalToastOverlay(session: session)
@@ -212,16 +220,26 @@ public struct BookletContentView: View {
         }
     }
 
+    private static func isGenericArtistName(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "—" else { return true }
+        let lower = trimmed.lowercased()
+        return lower == "various artists"
+            || lower == "apple music"
+            || lower == "разные артисты"
+            || lower == "разные исполнители"
+    }
+
     private func handleCreditTap(query: String, kind: CreditKind) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, session != nil else { return }
         HapticsManager.tap()
-        let lower = trimmed.lowercased()
-        let isGenericArtist = lower == "various artists" || lower == "apple music" || lower == "разные артисты" || lower == "разные исполнители"
-        if kind == .person && !isGenericArtist {
+        if kind == .person && !Self.isGenericArtistName(trimmed) {
             selectedCreditArtist = ArtistInfo(name: trimmed)
-        } else {
+        } else if kind == .label {
             openSearchQuery(Self.cleanLabelOrStudioQuery(trimmed))
+        } else {
+            openSearchQuery(trimmed)
         }
     }
 
@@ -279,23 +297,26 @@ public struct BookletContentView: View {
             Text(booklet.albumName ?? AMRLocalization.string("booklet.digital", en: "Digital Booklet", ru: "Цифровой буклет"))
                 .font(.system(size: isWide ? 28 : 22, weight: .bold))
                 .foregroundStyle(OLEDTheme.primaryText)
-            if let artist = booklet.artistName, !artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Button {
-                    handleCreditTap(query: artist, kind: .person)
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(verbatim: artist)
-                            .font(.system(size: isWide ? 18 : 15, weight: .semibold))
-                            .foregroundStyle(OLEDTheme.crimsonLive)
-                        if session != nil {
+            if let artist = booklet.artistName?.trimmingCharacters(in: .whitespacesAndNewlines), !artist.isEmpty {
+                if Self.isGenericArtistName(artist) || session == nil {
+                    Text(verbatim: artist)
+                        .font(.system(size: isWide ? 18 : 15, weight: .semibold))
+                        .foregroundStyle(OLEDTheme.secondaryText)
+                } else {
+                    Button {
+                        handleCreditTap(query: artist, kind: .person)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(verbatim: artist)
+                                .font(.system(size: isWide ? 18 : 15, weight: .semibold))
+                                .foregroundStyle(OLEDTheme.crimsonLive)
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 11, weight: .bold))
                                 .foregroundStyle(OLEDTheme.crimsonLive.opacity(0.75))
                         }
                     }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
-                .disabled(session == nil)
             }
 
             if let traits = booklet.editorial?.audioTraits, !traits.isEmpty {
@@ -466,6 +487,7 @@ public struct BookletContentView: View {
                                 Task {
                                     await session.playAlbum(stub, trackIndex: trackNum, shuffle: false)
                                 }
+                                onTrackPlayed?()
                             } label: {
                                 HStack(spacing: 6) {
                                     if session != nil {
@@ -609,16 +631,28 @@ public struct BookletContentView: View {
 
         if !production.isEmpty || !writers.isEmpty || !musicians.isEmpty || !studiosAndLabel.isEmpty {
             VStack(alignment: .leading, spacing: 14) {
-                Text(
-                    AMRLocalization.string(
-                        "booklet.matrix.title",
-                        en: "ALBUM CREDITS & STUDIO PERSONNEL",
-                        ru: "УЧАСТНИКИ ЗАПИСИ И СТУДИЙНАЯ КОМАНДА"
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(
+                        AMRLocalization.string(
+                            "booklet.matrix.title",
+                            en: "ALBUM CREDITS & STUDIO PERSONNEL",
+                            ru: "УЧАСТНИКИ ЗАПИСИ И СТУДИЙНАЯ КОМАНДА"
+                        )
                     )
-                )
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                .tracking(0.8)
-                .foregroundStyle(OLEDTheme.cyanICE)
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .tracking(0.8)
+                    .foregroundStyle(OLEDTheme.cyanICE)
+
+                    Text(
+                        AMRLocalization.string(
+                            "booklet.matrix.hint",
+                            en: "Tap any contributor, studio, or label to explore their works",
+                            ru: "Нажмите на участника, студию или лейбл для перехода к работам"
+                        )
+                    )
+                    .font(.caption)
+                    .foregroundStyle(OLEDTheme.secondaryText)
+                }
 
                 if !production.isEmpty {
                     creditMatrixGroup(
@@ -761,7 +795,7 @@ public struct BookletContentView: View {
                 return (String(name), role.isEmpty ? nil : String(role))
             }
         }
-        for sep in [" — ", " – ", ": "] {
+        for sep in ["—", "–", ":"] {
             if let range = trimmed.range(of: sep) {
                 let left = trimmed[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
                 let right = trimmed[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
@@ -774,8 +808,13 @@ public struct BookletContentView: View {
     }
 
     private static func splitComposers(_ raw: String) -> [String] {
-        let separators = CharacterSet(charactersIn: ",;/&")
-        return raw.components(separatedBy: separators)
+        let normalized = raw.replacingOccurrences(
+            of: #"(?i)(?:[,;/&]|\s+(?:and|и)\s+)"#,
+            with: "\u{001F}",
+            options: .regularExpression
+        )
+        return normalized
+            .components(separatedBy: "\u{001F}")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
     }
@@ -908,7 +947,10 @@ public struct BookletSheetView: View {
                 isLoading: isRefreshing,
                 onRefresh: session != nil ? {
                     await reloadBooklet()
-                } : nil
+                } : nil,
+                onTrackPlayed: {
+                    dismiss()
+                }
             )
             .navigationTitle(AMRLocalization.string("booklet.title", en: "Digital Booklet", ru: "Цифровой буклет"))
             .navigationBarTitleDisplayMode(.inline)
@@ -945,13 +987,21 @@ public struct BookletSheetView: View {
 private struct BookletCreditSearchHostView: View {
     @Bindable var session: AMRSessionStore
     let initialQuery: String
+    let onDismiss: () -> Void
     @State private var searchText: String
     @State private var bridgeFromQuery: String = ""
 
-    init(session: AMRSessionStore, initialQuery: String) {
+    init(session: AMRSessionStore, initialQuery: String, onDismiss: @escaping () -> Void) {
         self.session = session
         self.initialQuery = initialQuery
+        self.onDismiss = onDismiss
         self._searchText = State(initialValue: initialQuery)
+    }
+
+    private var showsBookletBackLabel: Bool {
+        let current = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let origin = initialQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !current.isEmpty && current.caseInsensitiveCompare(origin) == .orderedSame
     }
 
     var body: some View {
@@ -962,5 +1012,26 @@ private struct BookletCreditSearchHostView: View {
             initialQuery: initialQuery,
             isDesktopSplit: false
         )
+        .toolbar {
+            if showsBookletBackLabel {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button {
+                        onDismiss()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(AMRLocalization.string("booklet.back", en: "Booklet", ru: "Буклет"))
+                        }
+                    }
+                }
+            } else {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(AMRLocalization.string("common.close", en: "Close", ru: "Закрыть")) {
+                        onDismiss()
+                    }
+                }
+            }
+        }
     }
 }

@@ -790,7 +790,9 @@ struct ModelsAndUtilitiesCoverageTests {
 
         // AppEnum metadata & package
         _ = AMRPlaybackIntentCommand.typeDisplayRepresentation
-        #expect(AMRPlaybackIntentCommand.caseDisplayRepresentations.count == 7)
+        #expect(AMRPlaybackIntentCommand.caseDisplayRepresentations.count == 10)
+        _ = AMRDSPPresetIntentOption.typeDisplayRepresentation
+        #expect(AMRDSPPresetIntentOption.caseDisplayRepresentations.count == 6)
         _ = AMRKitAppIntentsPackage()
         _ = AMRPlaybackCommandIntent.title
         _ = AMRPlaybackCommandIntent.description

@@ -25,7 +25,9 @@ public struct NowPlayingPaneView: View {
     @State private var showSignalPath = false
     @State private var showSystemInfo = false
     #endif
+    @AppStorage("amr.client.showVolumeStepButtons") private var showVolumeStepButtons: Bool = false
     @State private var showTrackActions = false
+    @State private var showSleepTimer = false
     @State private var showAlbumSheet = false
     @State private var resolvedAlbum: AlbumInfo?
     @State private var showArtistSheet = false
@@ -65,7 +67,7 @@ public struct NowPlayingPaneView: View {
     }
 
     private var isAnySheetPresented: Bool {
-        showSignalPath || showSystemInfo || showTrackActions || showAlbumSheet || showArtistSheet
+        showSignalPath || showSystemInfo || showTrackActions || showSleepTimer || showAlbumSheet || showArtistSheet
     }
 
     private var streamLoadingPillText: String? {
@@ -246,6 +248,9 @@ public struct NowPlayingPaneView: View {
                 .environment(\.openInlineBooklet, nil)
             }
         }
+        .sheet(isPresented: $showSleepTimer) {
+            SleepTimerSheetView(session: session)
+        }
         .sheet(isPresented: $showAlbumSheet) {
             if let resolvedAlbum {
                 NavigationStack {
@@ -322,24 +327,6 @@ public struct NowPlayingPaneView: View {
 
             Spacer(minLength: 6)
 
-            if let dr = session.playerStatus.spectralAnalysis?.ttDrScore {
-                let drColor: Color = dr >= 12 ? OLEDTheme.emerald : (dr >= 8 ? Color(red: 1.0, green: 0.84, blue: 0.04) : OLEDTheme.crimsonLive)
-                Button {
-                    HapticsManager.tap()
-                    showSignalPath = true
-                } label: {
-                    Text(verbatim: "DR\(dr)")
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(drColor)
-                        .padding(.horizontal, 8)
-                        .frame(height: 26)
-                        .background(drColor.opacity(0.12), in: Capsule())
-                        .overlay(Capsule().stroke(drColor.opacity(0.32), lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(AMRLocalization.format("signal.dr_badge_a11y", en: "Dynamic Range DR%d, open Signal Path", ru: "Динамический диапазон DR%d, открыть Аудиотракт", dr))
-            }
-
             Button {
                 HapticsManager.tap()
                 showSignalPath = true
@@ -353,6 +340,11 @@ public struct NowPlayingPaneView: View {
                     case .unverified: return OLEDTheme.secondaryText
                     }
                 }()
+                let drScore = session.playerStatus.spectralAnalysis?.ttDrScore
+                let drColor: Color = {
+                    guard let dr = drScore else { return OLEDTheme.secondaryText }
+                    return dr >= 12 ? OLEDTheme.emerald : (dr >= 8 ? Color(red: 1.0, green: 0.84, blue: 0.04) : OLEDTheme.crimsonLive)
+                }()
                 HStack(spacing: 5) {
                     Image(systemName: "play.circle")
                         .font(.system(size: 12.5, weight: .bold))
@@ -365,6 +357,16 @@ public struct NowPlayingPaneView: View {
                         .foregroundStyle(OLEDTheme.secondaryText)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
+
+                    if let drScore {
+                        Text(verbatim: "·")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(OLEDTheme.tertiaryText)
+                        Text(verbatim: "DR\(drScore)")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(drColor)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                 }
                 .padding(.horizontal, 10)
                 .frame(minHeight: 34)
@@ -456,9 +458,43 @@ public struct NowPlayingPaneView: View {
                 .buttonStyle(.plain)
                 .disabled(albumText.isEmpty)
 
-                if session.stopAfterCurrent || session.needsHiResBridgeDriver {
+                if session.stopAfterCurrent || session.needsHiResBridgeDriver || session.sleepTimerMode.isActive {
                     WrappingPillsLayout(spacing: 6) {
-                        if session.stopAfterCurrent {
+                        if session.sleepTimerMode.isActive {
+                            Button {
+                                HapticsManager.tap()
+                                showSleepTimer = true
+                            } label: {
+                                let labelText: String = {
+                                    switch session.sleepTimerMode {
+                                    case .countdown:
+                                        let sec = max(0, session.sleepTimerRemainingSec ?? 0)
+                                        return String(format: "%d:%02d", sec / 60, sec % 60)
+                                    case .endOfTrack:
+                                        return AMRLocalization.string("sleep.pill.track", en: "End of Track", ru: "После трека")
+                                    case .endOfAlbum:
+                                        return AMRLocalization.string("sleep.pill.album", en: "End of Album", ru: "После альбома")
+                                    case .off:
+                                        return ""
+                                    }
+                                }()
+                                HStack(spacing: 4) {
+                                    Image(systemName: "moon.zzz.fill")
+                                        .font(.system(size: 10, weight: .bold))
+                                    Text(verbatim: labelText)
+                                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(OLEDTheme.amberWarn)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(OLEDTheme.amberWarn.opacity(0.14), in: Capsule())
+                                .overlay(Capsule().stroke(OLEDTheme.amberWarn.opacity(0.35), lineWidth: 0.9))
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if session.stopAfterCurrent && session.sleepTimerMode != .endOfTrack {
                             Button {
                                 HapticsManager.tap()
                                 Task { await session.toggleStopAfterCurrent(false) }
@@ -765,8 +801,6 @@ public struct NowPlayingPaneView: View {
         let isExtAmp = session.playerStatus.isExternalAmpActive
         let isInteractive = session.isExternalAmpVolumeInteractive
         let muted = (session.playerStatus.ampMuted ?? false) || (!isExtAmp && intVol == 0)
-        let ampOn = session.playerStatus.ampPoweredOn != false
-        let ampWarming = session.playerStatus.isAmpWarmingUp
 
         let speakerSymbol: String = {
             if muted || intVol == 0 { return "speaker.slash.fill" }
@@ -777,27 +811,6 @@ public struct NowPlayingPaneView: View {
         let levelLabel = "\(intVol)%"
 
         return HStack(spacing: 4) {
-            if isExtAmp {
-                Button {
-                    HapticsManager.transportAction()
-                    Task { await session.toggleAmpPower() }
-                } label: {
-                    let powerTint: Color = ampWarming ? OLEDTheme.amberWarn : (ampOn && session.playerStatus.ampConnected == true ? OLEDTheme.emerald : OLEDTheme.secondaryText)
-                    Image(systemName: "power")
-                        .font(.system(size: 13.5, weight: .bold))
-                        .foregroundStyle(powerTint)
-                        .frame(width: 32, height: 32)
-                        .background(powerTint.opacity(0.14), in: Circle())
-                        .overlay(Circle().stroke(powerTint.opacity(0.35), lineWidth: 1))
-                        .frame(width: 42, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(PWAScaleButtonStyle(pressedScale: 0.90))
-                .disabled(session.playerStatus.ampConnected != true)
-                .opacity(session.playerStatus.ampConnected == true ? 1.0 : 0.45)
-                .accessibilityLabel(AMRLocalization.string("amp.power_btn", en: "Amplifier Power", ru: "Питание усилителя"))
-            }
-
             HStack(spacing: 2) {
                 Button {
                     HapticsManager.tap()
@@ -817,21 +830,23 @@ public struct NowPlayingPaneView: View {
                         : AMRLocalization.string("volume.mute_a11y", en: "Mute", ru: "Выключить звук")
                 )
 
-                Button {
-                    HapticsManager.selection()
-                    Task { await session.stepVolume(by: -1) }
-                } label: {
-                    Image(systemName: "minus")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(OLEDTheme.primaryText)
-                        .frame(width: 28, height: 28)
-                        .background(Color.white.opacity(0.08), in: Circle())
-                        .frame(width: 38, height: 44)
-                        .contentShape(Rectangle())
+                if showVolumeStepButtons {
+                    Button {
+                        HapticsManager.selection()
+                        Task { await session.stepVolume(by: -1) }
+                    } label: {
+                        Image(systemName: "minus")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(OLEDTheme.primaryText)
+                            .frame(width: 28, height: 28)
+                            .background(Color.white.opacity(0.08), in: Circle())
+                            .frame(width: 38, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PWAScaleButtonStyle(pressedScale: 0.88))
+                    .disabled(!isInteractive)
+                    .accessibilityLabel(AMRLocalization.string("volume.step_down", en: "Volume -1%", ru: "Громкость -1%"))
                 }
-                .buttonStyle(PWAScaleButtonStyle(pressedScale: 0.88))
-                .disabled(!isInteractive)
-                .accessibilityLabel(AMRLocalization.string("volume.step_down", en: "Volume -1%", ru: "Громкость -1%"))
 
                 AMRSlimSlider(
                     value: Binding(
@@ -859,26 +874,28 @@ public struct NowPlayingPaneView: View {
                         isDraggingVolume = false
                     }
                 )
-                .padding(.horizontal, 4)
+                .padding(.horizontal, showVolumeStepButtons ? 4 : 8)
                 .disabled(!isInteractive)
                 .accessibilityLabel(AMRLocalization.string("player.volume", en: "Volume", ru: "Громкость"))
                 .accessibilityValue(levelLabel)
 
-                Button {
-                    HapticsManager.selection()
-                    Task { await session.stepVolume(by: 1) }
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(OLEDTheme.primaryText)
-                        .frame(width: 28, height: 28)
-                        .background(Color.white.opacity(0.08), in: Circle())
-                        .frame(width: 38, height: 44)
-                        .contentShape(Rectangle())
+                if showVolumeStepButtons {
+                    Button {
+                        HapticsManager.selection()
+                        Task { await session.stepVolume(by: 1) }
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(OLEDTheme.primaryText)
+                            .frame(width: 28, height: 28)
+                            .background(Color.white.opacity(0.08), in: Circle())
+                            .frame(width: 38, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PWAScaleButtonStyle(pressedScale: 0.88))
+                    .disabled(!isInteractive)
+                    .accessibilityLabel(AMRLocalization.string("volume.step_up", en: "Volume +1%", ru: "Громкость +1%"))
                 }
-                .buttonStyle(PWAScaleButtonStyle(pressedScale: 0.88))
-                .disabled(!isInteractive)
-                .accessibilityLabel(AMRLocalization.string("volume.step_up", en: "Volume +1%", ru: "Громкость +1%"))
 
                 Text(verbatim: levelLabel)
                     .font(.system(size: 11.5, weight: .medium).monospacedDigit())
